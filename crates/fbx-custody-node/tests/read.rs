@@ -14,6 +14,19 @@ struct Chain {
 }
 
 impl Chain {
+    fn bare() -> Self {
+        let mut conf = Conf::default();
+        conf.wallet = Some("miner".to_owned());
+        conf.tmpdir = Some(PathBuf::from("/dev/shm"));
+        let node = Node::with_conf(
+            std::env::var("BITCOIND_EXE")
+                .expect("BITCOIND_EXE names Bitcoin Core 30.2: eval \"$(check/bitcoind.sh)\""),
+            &conf,
+        )
+        .expect("bitcoind starts");
+        Self { node }
+    }
+
     fn start() -> Self {
         let mut conf = Conf::default();
         conf.wallet = Some("miner".to_owned());
@@ -446,6 +459,24 @@ async fn concurrent_asks_give_one_account_one_address() {
         seen.insert(ask.await.expect("the task runs").expect("an address"));
     }
     assert_eq!(seen.len(), 1, "{seen:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chain_shorter_than_finality_has_no_final_deposits_yet() {
+    let chain = Chain::bare();
+    let custody = chain.backend().await;
+    let (none, cursor) = custody.deposits(None).await.expect("a short chain reads");
+    assert_eq!(none, Vec::new());
+    assert_eq!(custody.final_height().await.expect("a height"), 0);
+    chain.mine(101);
+    let to = custody.address(account(1)).await.expect("an address");
+    let txid = chain.pay(to.as_str(), 10_000);
+    chain.mine(6);
+    let (found, _) = custody
+        .deposits(Some(&cursor))
+        .await
+        .expect("the feed reads");
+    assert_eq!(amounts(&found), vec![(txid, 10_000, 0)]);
 }
 
 #[test]
