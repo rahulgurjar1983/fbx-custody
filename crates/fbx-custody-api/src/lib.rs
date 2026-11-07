@@ -5,7 +5,6 @@
 //! status) is spec 3a-2.
 
 use std::fmt;
-use std::future::Future;
 
 /// The networks a backend can serve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -190,8 +189,13 @@ impl fmt::Display for CustodyError {
                 message,
             } => write!(f, "{method} failed with code {code}: {message}"),
             Self::Transport { method, detail } => write!(f, "{method} did not complete: {detail}"),
-            Self::Decode { method, detail } => write!(f, "{method} answered something else: {detail}"),
-            Self::Chain(chain) => write!(f, "the node is on chain {chain}, which this backend may not serve"),
+            Self::Decode { method, detail } => {
+                write!(f, "{method} answered something else: {detail}")
+            }
+            Self::Chain(chain) => write!(
+                f,
+                "the node is on chain {chain}, which this backend may not serve"
+            ),
             Self::Cursor(text) => write!(f, "the cursor {text:?} is not one this backend made"),
         }
     }

@@ -44,7 +44,11 @@ jobs:
           RUSTDOCFLAGS: -D warnings
       - name: lints stop a plain local build
         run: python3 check/lints_deny.py
-      - name: test (against Bitcoin Core 30.2 on regtest, downloaded and hash-checked by corepc-node)
+      - name: Bitcoin Core 30.2, hash-checked
+        run: |
+          out="$(check/bitcoind.sh)"
+          echo "${out#export }" >> "$GITHUB_ENV"
+      - name: test (against Bitcoin Core 30.2 on regtest)
         run: cargo +1.96.0 test --workspace --locked
       - name: cargo-hack
         run: cargo +1.96.0 hack check --workspace --each-feature --locked

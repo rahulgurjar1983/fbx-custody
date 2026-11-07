@@ -36,7 +36,7 @@ amounts come from `corepc-types`' model as `bitcoin::Amount`.
 |---|---|---|
 | Bitcoin Core's RPC types | `corepc-types` 0.12 (rust-bitcoin), its `v30` types and model; 0.12 is the version `corepc-node` uses, so the build has one | maintained; `bitcoincore-rpc` was archived on 2025-11-25 and points here |
 | The RPC transport | `reqwest` 0.13, as fbx-exchange uses | async and bounded; `corepc-client` is blocking and meant for tests |
-| A real node in tests | `corepc-node` 0.12 with `download` and `30_2`: it downloads Bitcoin Core 30.2 and checks its SHA-256 against the sums the crate ships | real chain software in CI, no mock |
+| A real node in tests | `corepc-node` 0.12 (`30_2`) to run it; `check/bitcoind.sh` fetches Bitcoin Core 30.2 from bitcoincore.org and checks a pinned SHA-256 (the same in bitcoincore.org's `SHA256SUMS` and in `corepc-node`'s copy) | real chain software in CI, no mock. `corepc-node`'s own `download` feature pulls in `zip` 8, which has four critical advisories (RUSTSEC-2026-0367, -0368, -0369, -0429) |
 
 ## Tests first (each fails without its code)
 
@@ -57,4 +57,4 @@ Against a real Bitcoin Core 30.2 on regtest, one node per test:
 
 | Command | Expected |
 |---|---|
-| `cargo test --locked --workspace` | all pass (the first run downloads Bitcoin Core 30.2 and checks its hash) |
+| `eval "$(check/bitcoind.sh)" && cargo test --locked --workspace` | `8 passed` in `read`; without `BITCOIND_EXE` every node test fails naming it |
