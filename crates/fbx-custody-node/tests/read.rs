@@ -1,10 +1,11 @@
 //! The Bitcoin node backend's read side against a real Bitcoin Core on regtest (spec 3a-1).
 
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use bitcoin::{Amount, BlockHash, Network as BtcNetwork};
 use corepc_node::{Conf, Node};
-use fbx_custody_api::{AccountId, Custody, Cursor, Deposit, Network};
+use fbx_custody_api::{AccountId, Cursor, Custody, CustodyError, Deposit, Network};
 use fbx_custody_node::{BitcoinNode, Rpc, chain_network};
 use serde_json::{Value, json};
 
@@ -16,28 +17,63 @@ impl Chain {
     fn start() -> Self {
         let mut conf = Conf::default();
         conf.wallet = Some("miner".to_owned());
-        let node = Node::from_downloaded_with_conf(&conf).expect("bitcoind starts");
+        conf.tmpdir = Some(PathBuf::from("/dev/shm"));
+        let node = Node::with_conf(
+            std::env::var("BITCOIND_EXE")
+                .expect("BITCOIND_EXE names Bitcoin Core 30.2: eval \"$(check/bitcoind.sh)\""),
+            &conf,
+        )
+        .expect("bitcoind starts");
+        let info: Value = node
+            .client
+            .call("getnetworkinfo", &[])
+            .expect("the node's version");
+        assert_eq!(
+            info["version"],
+            json!(300_200),
+            "the tests run on Bitcoin Core 30.2"
+        );
         let chain = Self { node };
         chain.mine(101);
         chain
     }
 
     fn mine(&self, blocks: usize) -> Vec<String> {
-        let to = self.node.client.new_address().expect("a fresh miner address");
+        let to = self
+            .node
+            .client
+            .new_address()
+            .expect("a fresh miner address");
         let mined: Vec<String> = self
             .node
             .client
             .call("generatetoaddress", &[json!(blocks), json!(to.to_string())])
             .expect("blocks are mined");
+        self.settle();
         mined
     }
 
+    fn settle(&self) {
+        let synced: Value = self
+            .node
+            .client
+            .call("syncwithvalidationinterfacequeue", &[])
+            .expect("the wallets catch up");
+        assert_eq!(synced, Value::Null);
+    }
+
     fn tip(&self) -> u64 {
-        self.node.client.call("getblockcount", &[]).expect("a height")
+        self.node
+            .client
+            .call("getblockcount", &[])
+            .expect("a height")
     }
 
     fn block_at(&self, height: u64) -> String {
-        self.node.client.call("getblockhash", &[json!(height)]).expect("a block hash")
+        self.node
+            .client
+            .call("getblockhash", &[json!(height)])
+            .expect("a block hash")
     }
 
     fn pay(&self, to: &str, sats: u64) -> String {
@@ -48,8 +84,15 @@ impl Chain {
         let txid: String = self
             .node
             .client
-            .call("sendtoaddress", &[json!(to.to_string()), json!(Amount::from_sat(sats).to_btc())])
+            .call(
+                "sendtoaddress",
+                &[
+                    json!(to.to_string()),
+                    json!(Amount::from_sat(sats).to_btc()),
+                ],
+            )
             .expect("the miner pays");
+        self.settle();
         txid
     }
 
@@ -58,28 +101,55 @@ impl Chain {
             .expect("an address")
             .require_network(BtcNetwork::Regtest)
             .expect("a regtest address");
+        let coins: Vec<Value> = self
+            .node
+            .client
+            .call("listunspent", &[])
+            .expect("the miner's coins");
+        let coin = &coins[0];
+        let held = Amount::from_btc(coin["amount"].as_f64().expect("an amount")).expect("in range");
+        let change = self.node.client.new_address().expect("a change address");
+        let fee = Amount::from_sat(10_000);
+        let paid = Amount::from_sat(sats);
         let out = bitcoin::TxOut {
-            value: Amount::from_sat(sats),
+            value: paid,
             script_pubkey: to.script_pubkey(),
         };
         let tx = bitcoin::Transaction {
             version: bitcoin::transaction::Version::TWO,
             lock_time: bitcoin::absolute::LockTime::ZERO,
-            input: Vec::new(),
-            output: vec![out.clone(), out],
+            input: vec![bitcoin::TxIn {
+                previous_output: bitcoin::OutPoint {
+                    txid: coin["txid"]
+                        .as_str()
+                        .expect("a txid")
+                        .parse()
+                        .expect("a txid"),
+                    vout: u32::try_from(coin["vout"].as_u64().expect("a vout")).expect("in range"),
+                },
+                ..bitcoin::TxIn::default()
+            }],
+            output: vec![
+                out.clone(),
+                out,
+                bitcoin::TxOut {
+                    value: held - paid - paid - fee,
+                    script_pubkey: change.script_pubkey(),
+                },
+            ],
         };
         let hex = bitcoin::consensus::encode::serialize_hex(&tx);
-        let funded: Value = self.node.client.call("fundrawtransaction", &[json!(hex)]).expect("funded");
         let signed: Value = self
             .node
             .client
-            .call("signrawtransactionwithwallet", &[funded["hex"].clone()])
+            .call("signrawtransactionwithwallet", &[json!(hex)])
             .expect("signed");
         let txid: String = self
             .node
             .client
             .call("sendrawtransaction", &[signed["hex"].clone()])
             .expect("sent");
+        self.settle();
         txid
     }
 
@@ -90,6 +160,7 @@ impl Chain {
             .call("invalidateblock", &[json!(block)])
             .expect("the block is invalidated");
         assert_eq!(invalidated, Value::Null);
+        self.settle();
     }
 
     async fn backend(&self) -> BitcoinNode {
@@ -127,11 +198,17 @@ async fn address_is_stable_and_valid() {
     let custody = chain.backend().await;
     assert_eq!(custody.network(), Network::BitcoinRegtest);
     let a = custody.address(account(1)).await.expect("an address");
-    assert_eq!(custody.address(account(1)).await.expect("the same address"), a);
+    assert_eq!(
+        custody.address(account(1)).await.expect("the same address"),
+        a
+    );
     let b = custody.address(account(2)).await.expect("another address");
     assert_ne!(a, b);
     let again = chain.backend().await;
-    assert_eq!(again.address(account(1)).await.expect("after a reconnect"), a);
+    assert_eq!(
+        again.address(account(1)).await.expect("after a reconnect"),
+        a
+    );
     assert!(custody.validate(a.as_str()).await.expect("validates"));
     assert!(
         !custody
@@ -153,11 +230,20 @@ async fn deposit_waits_for_finality() {
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].confirmations, 0);
     let mined = chain.mine(5);
-    let (none, cursor) = custody.deposits(Some(&start)).await.expect("the feed reads");
+    let (none, cursor) = custody
+        .deposits(Some(&start))
+        .await
+        .expect("the feed reads");
     assert_eq!(none, Vec::new(), "5 confirmations are not final");
-    assert_eq!(custody.pending().await.expect("pending")[0].confirmations, 5);
+    assert_eq!(
+        custody.pending().await.expect("pending")[0].confirmations,
+        5
+    );
     chain.mine(1);
-    let (found, next) = custody.deposits(Some(&cursor)).await.expect("the feed reads");
+    let (found, next) = custody
+        .deposits(Some(&cursor))
+        .await
+        .expect("the feed reads");
     assert_eq!(found.len(), 1);
     let d = &found[0];
     assert_eq!(d.identity.network, Network::BitcoinRegtest);
@@ -171,7 +257,10 @@ async fn deposit_waits_for_finality() {
     assert_eq!(custody.pending().await.expect("pending"), Vec::new());
     let (again, _) = custody.deposits(Some(&next)).await.expect("the feed reads");
     assert_eq!(again, Vec::new(), "a deposit is reported once");
-    assert_eq!(custody.final_height().await.expect("a height"), chain.tip() - 5);
+    assert_eq!(
+        custody.final_height().await.expect("a height"),
+        chain.tip() - 5
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -182,7 +271,10 @@ async fn identical_outputs_are_counted() {
     let txid = chain.pay_twice_in_one(to.as_str(), 20_000);
     chain.mine(6);
     let (found, _) = custody.deposits(None).await.expect("the feed reads");
-    assert_eq!(amounts(&found), vec![(txid.clone(), 20_000, 0), (txid, 20_000, 1)]);
+    assert_eq!(
+        amounts(&found),
+        vec![(txid.clone(), 20_000, 0), (txid, 20_000, 1)]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -197,7 +289,10 @@ async fn cursor_never_passes_a_deposit_that_is_not_final() {
     let (found, cursor) = custody.deposits(None).await.expect("the feed reads");
     assert_eq!(amounts(&found), vec![(first, 10_000, 0)]);
     chain.mine(3);
-    let (later, _) = custody.deposits(Some(&cursor)).await.expect("the feed reads");
+    let (later, _) = custody
+        .deposits(Some(&cursor))
+        .await
+        .expect("the feed reads");
     assert_eq!(amounts(&later), vec![(second, 30_000, 0)]);
 }
 
@@ -215,9 +310,23 @@ async fn in_chain_sees_a_replaced_block_at_any_depth() {
     assert!(custody.in_chain(&deep).await.expect("reads"));
     chain.replace(&deep);
     chain.mine(11);
-    assert!(!custody.in_chain(&deep).await.expect("reads"), "10 deep and replaced");
-    let unknown = BlockHash::from_str(&"11".repeat(32)).expect("a hash").to_string();
-    assert!(custody.in_chain(&unknown).await.is_err(), "an unknown hash is an error");
+    assert!(
+        !custody.in_chain(&deep).await.expect("reads"),
+        "10 deep and replaced"
+    );
+    let unknown = BlockHash::from_str(&"11".repeat(32))
+        .expect("a hash")
+        .to_string();
+    assert!(
+        matches!(
+            custody.in_chain(&unknown).await,
+            Err(CustodyError::Rpc {
+                method: "getblockheader",
+                ..
+            })
+        ),
+        "an unknown hash is an error"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -233,11 +342,23 @@ async fn a_replaced_cursor_reads_from_the_fork_point() {
     assert_eq!(found[0].block.hash, block);
     chain.replace(&block);
     chain.mine(10);
-    let (again, _) = custody.deposits(Some(&cursor)).await.expect("the feed reads");
-    assert_eq!(amounts(&again), vec![(txid, 40_000, 0)], "the re-included deposit is reported again");
+    let (again, _) = custody
+        .deposits(Some(&cursor))
+        .await
+        .expect("the feed reads");
+    assert_eq!(
+        amounts(&again),
+        vec![(txid, 40_000, 0)],
+        "the re-included deposit is reported again"
+    );
     assert_ne!(again[0].block.hash, block);
     assert!(custody.in_chain(&again[0].block.hash).await.expect("reads"));
-    assert!(custody.deposits(Some(&Cursor::new("garbage".to_owned()))).await.is_err());
+    assert!(matches!(
+        custody
+            .deposits(Some(&Cursor::new("garbage".to_owned())))
+            .await,
+        Err(CustodyError::Cursor(_))
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -252,7 +373,10 @@ async fn balance_counts_only_blocks_up_to_its_height() {
     chain.mine(1);
     assert_eq!(custody.balance(funded - 1).await.expect("a balance"), 0);
     assert_eq!(custody.balance(funded).await.expect("a balance"), 1_000_000);
-    assert_eq!(custody.balance(funded + 1).await.expect("a balance"), 1_250_000);
+    assert_eq!(
+        custody.balance(funded + 1).await.expect("a balance"),
+        1_250_000
+    );
     assert_eq!(chain.block_at(funded).len(), 64);
 }
 
