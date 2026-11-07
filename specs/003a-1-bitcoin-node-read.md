@@ -18,12 +18,12 @@ format 1 landing (fbx-exchange `specs/001a-record-format-1.md`). Risk tier A (cu
 
 | Method | How |
 |---|---|
-| `address(account)` | the wallet's addresses labelled with the account's 32-hex id; the first such, by address text, if any, else a new bech32 address with that label. The same address every time |
+| `address(account)` | the wallet's addresses labelled with the account's 32-hex id; the first such, by address text, if any, else a new bech32 address with that label. Making one is serialised in the backend, and a `getnewaddress` that times out is followed by a fresh label lookup, so an account never gets two |
 | `validate(address)` | `validateaddress` on the node: valid for the node's own chain, so a mainnet address is refused on testnet4 and regtest |
-| `deposits(after)` | the final height `F` is the tip minus 5 (6 confirmations). From `listsinceblock(after)`, every `receive` in a block at or below `F`, in block order, then block index, then output index. Each carries its identity (network, txid, no token, address, amount in satoshis, `k`) and its block (hash, height). `k` counts earlier outputs of the same transaction to the same address with the same amount. The new cursor is the block at `F`, so the cursor never passes a deposit that is not final. A cursor whose block has left the chain is read from the fork point, so a deposit in a replaced block is reported again |
-| `pending()` | every `receive` with fewer than 6 confirmations, mempool included, for display only |
+| `deposits(after)` | one `listsinceblock(after, 6)` call, so finality and the cursor come from the wallet's own view in one reply (the wallet can lag the node's tip). Every `receive` with 6 or more confirmations in that reply, in block order, then block index, then output index. Each carries its identity (network, txid, no token, address, amount in satoshis, `k`) and its block (hash, height). `k` counts earlier outputs of the same transaction to the same address with the same amount. The new cursor is the reply's `lastblock`, the block 5 below the wallet's tip, so it never passes a deposit that is not final. A cursor whose block has left the chain is read from the fork point, so a deposit in a replaced block is reported again. A final receive with no address, block hash or block index is an error, never skipped |
+| `pending()` | every `receive` with 0 to 5 confirmations, mempool included, for display only; a conflicted one (negative confirmations) is left out |
 | `in_chain(block)` | `getblockheader`: `false` once its confirmations are -1 (off the active chain), at any depth. A hash the node does not know is an error |
-| `final_height()` | the tip minus 5, never below 0 |
+| `final_height()` | the wallet's last processed block minus 5, never below 0 |
 | `balance(at)` | the wallet's receives in blocks at or below `at`, minus its sends and their fees in blocks at or below `at`, in satoshis |
 
 Every RPC call is bounded (`RPC_BOUND`, 10 s) and fails hard past it; a node that answers with an

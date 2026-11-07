@@ -63,6 +63,7 @@ pub struct BitcoinNode {
     http: reqwest::Client,
     rpc: Rpc,
     network: Network,
+    making_address: tokio::sync::Mutex<()>,
 }
 
 #[derive(Deserialize)]
@@ -85,6 +86,17 @@ struct ChainInfo {
 #[derive(Deserialize)]
 struct Header {
     confirmations: i64,
+    height: u64,
+}
+
+#[derive(Deserialize)]
+struct WalletInfo {
+    lastprocessedblock: Processed,
+}
+
+#[derive(Deserialize)]
+struct Processed {
+    height: u64,
 }
 
 #[derive(Deserialize)]
@@ -120,6 +132,7 @@ impl BitcoinNode {
             http,
             rpc,
             network: Network::BitcoinRegtest,
+            making_address: tokio::sync::Mutex::new(()),
         };
         let info: ChainInfo = node.call("getblockchaininfo", json!([]), false).await?;
         node.network = chain_network(&info.chain).ok_or(CustodyError::Chain(info.chain))?;
@@ -182,18 +195,52 @@ impl BitcoinNode {
         serde_json::from_value(reply.result).map_err(decode)
     }
 
-    async fn tip(&self) -> Result<u64, CustodyError> {
-        self.call("getblockcount", json!([]), false).await
+    async fn wallet_tip(&self) -> Result<u64, CustodyError> {
+        let info: WalletInfo = self.call("getwalletinfo", json!([]), true).await?;
+        Ok(info.lastprocessedblock.height)
     }
 
-    async fn since(&self, block: Option<&str>) -> Result<Vec<TransactionItem>, CustodyError> {
-        let params = block.map_or_else(|| json!([]), |b| json!([b]));
+    async fn since(
+        &self,
+        block: Option<&str>,
+    ) -> Result<(Vec<TransactionItem>, String), CustodyError> {
+        let target = FINAL_CONFIRMATIONS;
+        let params = json!([block.unwrap_or(""), target]);
         let list: ListSinceBlock = self.call("listsinceblock", params, true).await?;
         let model = list.into_model().map_err(|e| CustodyError::Decode {
             method: "listsinceblock",
             detail: e.to_string(),
         })?;
-        Ok(model.transactions)
+        Ok((model.transactions, model.last_block.to_string()))
+    }
+
+    async fn make_address(&self, label: &str) -> Result<Address, CustodyError> {
+        let _one_at_a_time = self.making_address.lock().await;
+        if let Some(found) = self.labelled(label).await? {
+            return Ok(found);
+        }
+        match self
+            .call::<String>("getnewaddress", json!([label, "bech32"]), true)
+            .await
+        {
+            Ok(made) => Ok(Address::new(made)),
+            Err(e @ CustodyError::Transport { .. }) => self.labelled(label).await?.ok_or(e),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn labelled(&self, label: &str) -> Result<Option<Address>, CustodyError> {
+        match self
+            .call::<BTreeMap<String, Labelled>>("getaddressesbylabel", json!([label]), true)
+            .await
+        {
+            Ok(found) => Ok(found
+                .into_iter()
+                .find(|(_, l)| l.purpose == "receive")
+                .map(|(address, _)| Address::new(address))),
+            Err(CustodyError::Rpc { code, .. }) if code == NO_SUCH_LABEL => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     fn identity(&self, item: &TransactionItem) -> Result<Option<Identity>, CustodyError> {
@@ -204,9 +251,10 @@ impl BitcoinNode {
         if item.category != TransactionCategory::Receive {
             return Ok(None);
         }
-        let Some(address) = item.address.clone() else {
-            return Ok(None);
-        };
+        let address = item
+            .address
+            .clone()
+            .ok_or_else(|| decode("a receive without an address"))?;
         let txid = item
             .txid
             .ok_or_else(|| decode("a receive without a txid"))?;
@@ -260,22 +308,10 @@ impl Custody for BitcoinNode {
 
     async fn address(&self, account: AccountId) -> Result<Address, CustodyError> {
         let label = account.to_hex();
-        match self
-            .call::<BTreeMap<String, Labelled>>("getaddressesbylabel", json!([label]), true)
-            .await
-        {
-            Ok(found) => {
-                if let Some((address, _)) = found.iter().find(|(_, l)| l.purpose == "receive") {
-                    return Ok(Address::new(address.clone()));
-                }
-            }
-            Err(CustodyError::Rpc { code, .. }) if code == NO_SUCH_LABEL => {}
-            Err(e) => return Err(e),
+        if let Some(found) = self.labelled(&label).await? {
+            return Ok(found);
         }
-        let made: String = self
-            .call("getnewaddress", json!([label, "bech32"]), true)
-            .await?;
-        Ok(Address::new(made))
+        self.make_address(&label).await
     }
 
     async fn validate(&self, address: &str) -> Result<bool, CustodyError> {
@@ -290,52 +326,63 @@ impl Custody for BitcoinNode {
         after: Option<&Cursor>,
     ) -> Result<(Vec<Deposit>, Cursor), CustodyError> {
         let from = after.map(parse_cursor).transpose()?;
-        let last = self.final_height().await?;
-        let last_hash: String = self.call("getblockhash", json!([last]), false).await?;
+        let (items, last) = self.since(from.map(|(_, hash)| hash)).await?;
         let mut found = Vec::new();
-        for item in self.since(from.map(|(_, hash)| hash)).await? {
-            let (Some(height), Some(hash), Some(index)) =
-                (item.block_height, item.block_hash, item.block_index)
-            else {
+        for item in items {
+            let final_here =
+                u64::try_from(item.confirmations).is_ok_and(|c| c >= FINAL_CONFIRMATIONS);
+            if !final_here {
+                continue;
+            }
+            let Some(identity) = self.identity(&item)? else {
                 continue;
             };
-            let height = u64::from(height);
-            if height > last {
-                continue;
-            }
-            if let Some(identity) = self.identity(&item)? {
-                found.push((
-                    (height, index, item.vout),
-                    Deposit {
-                        identity,
-                        block: BlockRef {
-                            hash: hash.to_string(),
-                            height,
-                        },
+            let missing = |what: &str| CustodyError::Decode {
+                method: "listsinceblock",
+                detail: format!("a final receive without its {what}"),
+            };
+            let height = u64::from(item.block_height.ok_or_else(|| missing("block height"))?);
+            let hash = item.block_hash.ok_or_else(|| missing("block hash"))?;
+            let index = item.block_index.ok_or_else(|| missing("block index"))?;
+            found.push((
+                (height, index, item.vout),
+                Deposit {
+                    identity,
+                    block: BlockRef {
+                        hash: hash.to_string(),
+                        height,
                     },
-                ));
-            }
+                },
+            ));
         }
         found.sort_by_key(|(order, _)| *order);
         let mut deposits: Vec<Deposit> = found.into_iter().map(|(_, d)| d).collect();
         count_identical(&mut deposits);
-        Ok((deposits, Cursor::new(format!("{last}:{last_hash}"))))
+        let header: Header = self
+            .call("getblockheader", json!([last, true]), false)
+            .await?;
+        Ok((deposits, Cursor::new(format!("{}:{last}", header.height))))
     }
 
     async fn pending(&self) -> Result<Vec<Pending>, CustodyError> {
-        let last = self.final_height().await?;
-        let last_hash: String = self.call("getblockhash", json!([last]), false).await?;
+        let tip = self.wallet_tip().await?;
+        let from = match tip.checked_sub(FINAL_CONFIRMATIONS) {
+            Some(height) => Some(
+                self.call::<String>("getblockhash", json!([height]), false)
+                    .await?,
+            ),
+            None => None,
+        };
+        let (items, _) = self.since(from.as_deref()).await?;
         let mut out = Vec::new();
-        for item in self.since(Some(&last_hash)).await? {
-            if item.block_height.is_some_and(|h| u64::from(h) <= last) {
+        for item in items {
+            let Ok(confirmations) = u64::try_from(item.confirmations) else {
+                continue;
+            };
+            if confirmations >= FINAL_CONFIRMATIONS {
                 continue;
             }
             if let Some(identity) = self.identity(&item)? {
-                let confirmations =
-                    u64::try_from(item.confirmations).map_err(|e| CustodyError::Decode {
-                        method: "listsinceblock",
-                        detail: format!("a pending receive with negative confirmations: {e}"),
-                    })?;
                 out.push(Pending {
                     identity,
                     confirmations,
@@ -353,13 +400,17 @@ impl Custody for BitcoinNode {
     }
 
     async fn final_height(&self) -> Result<u64, CustodyError> {
-        Ok(self.tip().await?.saturating_sub(FINAL_CONFIRMATIONS - 1))
+        Ok(self
+            .wallet_tip()
+            .await?
+            .saturating_sub(FINAL_CONFIRMATIONS - 1))
     }
 
     async fn balance(&self, at: u64) -> Result<u64, CustodyError> {
         let mut total: i128 = 0;
         let mut fees_counted = std::collections::BTreeSet::new();
-        for item in self.since(None).await? {
+        let (items, _) = self.since(None).await?;
+        for item in items {
             if item.block_height.is_none_or(|h| u64::from(h) > at) {
                 continue;
             }
