@@ -240,11 +240,7 @@ impl Chain {
             .expect("the mempool")
     }
 
-    pub fn coin_value(
-        &self,
-        wallet: &corepc_node::Client,
-        coin: &fbx_custody_api::Outpoint,
-    ) -> u64 {
+    pub fn coin_value(wallet: &corepc_node::Client, coin: &fbx_custody_api::Outpoint) -> u64 {
         let tx: Value = wallet
             .call(
                 "gettransaction",
@@ -263,7 +259,7 @@ impl Chain {
         wallet: &corepc_node::Client,
         coins: &[fbx_custody_api::Outpoint],
     ) -> String {
-        let total: u64 = coins.iter().map(|c| self.coin_value(wallet, c)).sum();
+        let total: u64 = coins.iter().map(|c| Self::coin_value(wallet, c)).sum();
         let inputs: Vec<Value> = coins
             .iter()
             .map(|c| json!({"txid": c.txid, "vout": c.vout}))

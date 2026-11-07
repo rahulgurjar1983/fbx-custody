@@ -304,7 +304,10 @@ async fn cancel_kills_only_when_final() {
     let a = send(&chain, &custody, 200_000, &[]).await;
     custody.broadcast(&a).await.expect("sent");
     chain.settle();
-    let c = custody.cancel(&[a.clone()], 2).await.expect("a cancel");
+    let c = custody
+        .cancel(std::slice::from_ref(&a), 2)
+        .await
+        .expect("a cancel");
     assert_eq!(c.kind, AttemptKind::Cancel);
     assert_eq!(
         c.inputs, a.inputs,
@@ -447,13 +450,13 @@ async fn a_dead_makers_coin_makes_the_attempt_dead() {
         .call("sendtoaddress", &[json!(house.as_str()), json!(0.009)])
         .expect("a maker spends Y to the house");
     chain.settle();
-    let maker_block = chain.mine_with(&[maker.clone()]);
+    let maker_block = chain.mine_with(std::slice::from_ref(&maker));
     chain.mine(6);
     let a = send(&chain, &custody, 300_000, &[]).await;
     assert!(a.inputs.iter().any(|i| i.txid == maker), "{:?}", a.inputs);
     chain.replace(&maker_block);
     let k = chain.conflict(&fbx, std::slice::from_ref(&y));
-    chain.mine_with(&[k.clone()]);
+    chain.mine_with(std::slice::from_ref(&k));
     chain.mine(6);
     let status = custody.status(&a).await.expect("a status");
     let ktxid: Value = chain
@@ -486,13 +489,13 @@ async fn an_outside_makers_double_spend_is_found() {
         .iter()
         .map(common::outpoint)
         .collect();
-    let deposit_block = chain.mine_with(&[deposit.clone()]);
+    let deposit_block = chain.mine_with(std::slice::from_ref(&deposit));
     chain.mine(6);
     let a = send(&chain, &custody, 300_000, &[]).await;
     assert!(a.inputs.iter().all(|i| i.txid == deposit));
     chain.replace(&deposit_block);
     let k = chain.conflict(&miner, &theirs);
-    chain.mine_with(&[k.clone()]);
+    chain.mine_with(std::slice::from_ref(&k));
     chain.mine(6);
     let ktxid: Value = chain
         .node
@@ -561,7 +564,7 @@ async fn a_replaced_final_attempt_is_not_final() {
     let a = send(&chain, &custody, 200_000, &[]).await;
     custody.broadcast(&a).await.expect("sent");
     chain.settle();
-    let block = chain.mine_with(&[a.tx.clone()]);
+    let block = chain.mine_with(std::slice::from_ref(&a.tx));
     chain.mine(5);
     assert!(matches!(
         custody.status(&a).await.expect("a status"),
