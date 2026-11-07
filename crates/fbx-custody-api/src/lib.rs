@@ -236,3 +236,150 @@ pub trait Custody {
     /// The rail's holdings from blocks at or below `at` only, in base units.
     fn balance(&self, at: u64) -> impl Future<Output = Result<u64, CustodyError>> + Send;
 }
+
+/// One coin a transaction spends.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Outpoint {
+    /// The transaction that made the coin.
+    pub txid: String,
+    /// Its output index.
+    pub vout: u32,
+}
+
+/// What an attempt does (spec 3a-2, "Every transaction is an attempt").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AttemptKind {
+    /// Pays the withdrawal.
+    Send,
+    /// Pays it again with a higher fee, over the same coins.
+    Bump,
+    /// Spends the live attempts' coins back to the house, so none of them can pay.
+    Cancel,
+}
+
+/// A signed attempt, made before any broadcast and kept in the journal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Signed {
+    /// The withdrawal's id.
+    pub withdrawal: String,
+    /// The attempt's number within its withdrawal.
+    pub attempt: u32,
+    /// What it does.
+    pub kind: AttemptKind,
+    /// The signed transaction, in the network's own encoding (hex for Bitcoin).
+    pub tx: String,
+    /// Its transaction id.
+    pub txid: String,
+    /// The coins it spends.
+    pub inputs: Vec<Outpoint>,
+    /// Its network fee, in base units: the inputs' total minus the outputs' total.
+    pub fee: u64,
+}
+
+/// What a broadcast did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Broadcast {
+    /// The network has it, now or already.
+    Broadcast,
+    /// The network did not take it; nothing changed. The custody service asks `status` before
+    /// it retries or gives up.
+    Refused {
+        /// The node's error code.
+        code: i64,
+        /// The node's reason.
+        reason: String,
+    },
+    /// The outcome is not known; `status` resolves it.
+    Unknown,
+}
+
+/// A transaction that spends one of an attempt's coins, or a coin its coins came from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Spender {
+    /// Its transaction id.
+    pub txid: String,
+    /// The final block that holds it.
+    pub block: BlockRef,
+}
+
+/// Where an attempt stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Status {
+    /// Not on the network, and every coin it spends is still there.
+    NotSent,
+    /// In the mempool (0 confirmations, still bumpable) or in a block not yet final.
+    InFlight {
+        /// Its transaction id.
+        txid: String,
+        /// Its confirmations so far.
+        confirmations: u64,
+    },
+    /// In a final block.
+    Final {
+        /// Its transaction id.
+        txid: String,
+        /// The block.
+        block: BlockRef,
+        /// The fee it paid, in base units.
+        network_fee: u64,
+    },
+    /// It can never confirm: a coin it spends, or a coin that coin came from, is spent by these
+    /// final transactions.
+    Dead {
+        /// The proof, to be watched like any final block.
+        spenders: Vec<Spender>,
+    },
+}
+
+/// The write half of a rail's custody backend (spec 3a-2). It keeps nothing: the custody service
+/// passes the journal's signed attempts back to it.
+pub trait CustodyWrite: Custody {
+    /// Builds and signs one sending attempt without broadcasting it. `live` is every coin the
+    /// journal's live attempts spend; the backend's coin locks become exactly that first.
+    fn prepare(
+        &self,
+        withdrawal: &str,
+        attempt: u32,
+        to: &Address,
+        amount: u64,
+        live: &[Outpoint],
+    ) -> impl Future<Output = Result<Signed, CustodyError>> + Send;
+
+    /// Signs a replacement of `attempt` with a higher fee over exactly its coins, as attempt
+    /// `next`. Not broadcast.
+    fn bump(
+        &self,
+        attempt: &Signed,
+        next: u32,
+    ) -> impl Future<Output = Result<Signed, CustodyError>> + Send;
+
+    /// Signs a cancel of every live attempt in `attempts`: their unspent coins back to the
+    /// house, as attempt `next`. Not broadcast.
+    fn cancel(
+        &self,
+        attempts: &[Signed],
+        next: u32,
+    ) -> impl Future<Output = Result<Signed, CustodyError>> + Send;
+
+    /// Makes the backend's coin locks exactly `live`.
+    fn relock(&self, live: &[Outpoint]) -> impl Future<Output = Result<(), CustodyError>> + Send;
+
+    /// Hands a signed attempt to the network.
+    fn broadcast(
+        &self,
+        signed: &Signed,
+    ) -> impl Future<Output = Result<Broadcast, CustodyError>> + Send;
+
+    /// Where a signed attempt stands.
+    fn status(&self, signed: &Signed) -> impl Future<Output = Result<Status, CustodyError>> + Send;
+
+    /// Every final attempt among `attempts`, all of one withdrawal's from the journal. Two final
+    /// paying attempts mean the withdrawal paid twice.
+    fn attempts_final(
+        &self,
+        attempts: &[Signed],
+    ) -> impl Future<Output = Result<Vec<(u32, Status)>, CustodyError>> + Send;
+
+    /// The house address of this rail: change and cancels go there.
+    fn house(&self) -> impl Future<Output = Result<Address, CustodyError>> + Send;
+}

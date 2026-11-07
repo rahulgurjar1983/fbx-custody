@@ -209,3 +209,124 @@ impl Chain {
 pub fn account(n: u8) -> AccountId {
     AccountId::new([n; 16])
 }
+
+pub fn outpoint(v: &Value) -> fbx_custody_api::Outpoint {
+    fbx_custody_api::Outpoint {
+        txid: v["txid"].as_str().expect("a txid").to_owned(),
+        vout: u32::try_from(v["vout"].as_u64().expect("a vout")).expect("in range"),
+    }
+}
+
+impl Chain {
+    pub fn fbx(&self) -> corepc_node::Client {
+        self.wallet("fbx")
+    }
+
+    pub fn miner_address(&self) -> bitcoin::Address {
+        self.node.client.new_address().expect("a miner address")
+    }
+
+    pub fn locked(&self) -> Vec<fbx_custody_api::Outpoint> {
+        let locks: Vec<Value> = self.fbx().call("listlockunspent", &[]).expect("the locks");
+        let mut out: Vec<_> = locks.iter().map(outpoint).collect();
+        out.sort();
+        out
+    }
+
+    pub fn mempool(&self) -> Vec<String> {
+        self.node
+            .client
+            .call("getrawmempool", &[])
+            .expect("the mempool")
+    }
+
+    pub fn coin_value(
+        &self,
+        wallet: &corepc_node::Client,
+        coin: &fbx_custody_api::Outpoint,
+    ) -> u64 {
+        let tx: Value = wallet
+            .call(
+                "gettransaction",
+                &[json!(coin.txid), json!(false), json!(true)],
+            )
+            .expect("the coin's transaction");
+        let index = usize::try_from(coin.vout).expect("in range");
+        let btc = tx["decoded"]["vout"][index]["value"]
+            .as_f64()
+            .expect("a value");
+        Amount::from_btc(btc).expect("in range").to_sat()
+    }
+
+    pub fn conflict(
+        &self,
+        wallet: &corepc_node::Client,
+        coins: &[fbx_custody_api::Outpoint],
+    ) -> String {
+        let total: u64 = coins.iter().map(|c| self.coin_value(wallet, c)).sum();
+        let inputs: Vec<Value> = coins
+            .iter()
+            .map(|c| json!({"txid": c.txid, "vout": c.vout}))
+            .collect();
+        let to = self.miner_address();
+        let raw: String = self
+            .node
+            .client
+            .call(
+                "createrawtransaction",
+                &[
+                    json!(inputs),
+                    json!({to.to_string(): Amount::from_sat(total - 50_000).to_btc()}),
+                ],
+            )
+            .expect("a conflict");
+        let signed: Value = wallet
+            .call("signrawtransactionwithwallet", &[json!(raw)])
+            .expect("signed");
+        assert_eq!(signed["complete"], json!(true), "{signed}");
+        signed["hex"].as_str().expect("hex").to_owned()
+    }
+
+    pub fn send_raw(&self, hex: &str) -> String {
+        let txid: String = self
+            .node
+            .client
+            .call("sendrawtransaction", &[json!(hex)])
+            .expect("sent");
+        self.settle();
+        txid
+    }
+
+    pub fn mine_with(&self, txs: &[String]) -> String {
+        let to = self.miner_address();
+        let block: Value = self
+            .node
+            .client
+            .call("generateblock", &[json!(to.to_string()), json!(txs)])
+            .expect("a block");
+        self.settle();
+        block["hash"].as_str().expect("a hash").to_owned()
+    }
+
+    pub fn mine_empty(&self, blocks: usize) {
+        for _ in 0..blocks {
+            self.mine_with(&[]);
+        }
+    }
+
+    pub fn height_of(&self, block: &str) -> u64 {
+        let header: Value = self
+            .node
+            .client
+            .call("getblockheader", &[json!(block)])
+            .expect("a header");
+        header["height"].as_u64().expect("a height")
+    }
+
+    pub fn fund(&self, to: &str, coins: &[u64]) {
+        for sats in coins {
+            self.pay(to, *sats);
+        }
+        self.mine(6);
+    }
+}
