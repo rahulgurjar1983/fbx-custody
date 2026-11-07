@@ -402,7 +402,7 @@ async fn balance_counts_only_blocks_up_to_its_height() {
     assert_eq!(chain.block_at(funded).len(), 64);
     let wallet = chain.wallet("fbx");
     let back = chain.node.client.new_address().expect("a miner address");
-    let sent: String = wallet
+    let payment_txid: String = wallet
         .call(
             "sendtoaddress",
             &[
@@ -412,20 +412,20 @@ async fn balance_counts_only_blocks_up_to_its_height() {
         )
         .expect("the backend's wallet pays");
     chain.settle();
-    let send: Value = wallet
-        .call("gettransaction", &[json!(sent)])
+    let payment: Value = wallet
+        .call("gettransaction", &[json!(payment_txid)])
         .expect("the send");
-    let fee = Amount::from_btc(-send["fee"].as_f64().expect("a fee"))
+    let fee = Amount::from_btc(-payment["fee"].as_f64().expect("a fee"))
         .expect("in range")
         .to_sat();
     chain.mine(1);
-    let spent = chain.tip();
+    let paid_at = chain.tip();
     assert_eq!(
-        custody.balance(spent - 1).await.expect("a balance"),
+        custody.balance(paid_at - 1).await.expect("a balance"),
         1_250_000
     );
     assert_eq!(
-        custody.balance(spent).await.expect("a balance"),
+        custody.balance(paid_at).await.expect("a balance"),
         1_250_000 - 300_000 - fee,
         "a send and its fee, the fee counted once"
     );
