@@ -108,3 +108,9 @@ This slice amends spec 3 ("The `Custody` interface" and "Records"), and the amen
 
 - The fee rate on testnet4 (a setting; certification chooses it).
 - One house address per rail for change and cancels (as here), or a rotating one.
+
+## Verify
+
+| Command | Expected |
+|---|---|
+| `eval "$(check/bitcoind.sh)" && cargo test --locked --workspace` | `10 passed` in `read`, `22 passed` in `write` |

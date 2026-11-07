@@ -118,7 +118,7 @@ A backend implements, per rail:
   a deposit's.
 - **`Dead` per rail**, the only proof that lets an attempt be abandoned. A signed attempt in the
   journal can be broadcast by anyone who reads it, so "never broadcast" is never proof:
-  - Bitcoin: every input of the attempt is spent by a final transaction that is not the attempt;
+  - Bitcoin (amended by 3a-2): **any** input of the attempt is gone for good: spent by a final transaction that is not the attempt, or made by a transaction itself dead by this rule;
     to abandon an attempt the backend broadcasts a **cancel** that spends the same inputs back to
     the house's own address, and the attempt is dead once the cancel is final;
   - Ethereum: the attempt's nonce is used by a final transaction that is not the attempt; the
@@ -159,16 +159,19 @@ success, never a second.
 | `suspense_credited {identity, occurrence, account}` | (identity, occurrence) | The operator credits a suspense entry to an account, an unassigned-address deposit included, after checking whose it is. On-chain returns of suspense and foreign inventory are 3e. |
 | `withdrawal_requested {id, client_id, account, rail, to, amount, fee}` | (account, client_id) | Moves `amount + fee` from free balance into a hold. A repeat with the same `client_id` returns the first id. |
 | `withdrawal_cancelled {id}` | id | Only from `requested`; the hold returns. |
-| `withdrawal_prepared {id, attempt, tx, fee, expiry}` | (id, attempt) | `requested` or `in flight` → `sending`: the signed attempt is stored before any broadcast. Cancelling is refused from here on. |
+| `withdrawal_prepared {id, attempt, kind, tx, fee, expiry}` | (id, attempt) | `requested` or `in flight` → `sending`: the signed attempt is stored before any broadcast. Cancelling is refused from here on. `kind` is `send`, `bump` or `cancel`: every bump and cancel is an attempt with its own number (3a-2). |
 | `withdrawal_sent {id, attempt, txid}` | (id, attempt) | `sending` → `in flight`. |
 | `withdrawal_completed {id, attempt, occurrence, txid, block, network_fee}` | (id, attempt, occurrence) | The hold becomes paid; the fee goes to the asset's fee account; the network fee is taken from the house of the coin that paid it. |
 | `withdrawal_reopened {id, attempt, occurrence}` | (id, attempt, occurrence) | A completed attempt's block left the chain: the paid amount and the fee return to the hold, and the network fee to its house; the withdrawal is `in flight` again and waits for the attempt's re-inclusion (a new occurrence), for `Dead`, or a new attempt. |
 | `withdrawal_paid_twice {id, attempt, txid, block, amount}` | (id, attempt) | A second attempt of a withdrawal also became final: the amount is taken from the account (a negative balance freezes it and pages); the network fee from its house. |
 | `withdrawal_broadcast {id, attempt, result}` | (id, attempt, seq) | Every broadcast and its result (`broadcast`, `refused`, `unknown`), so a restart knows what was tried. |
-| `withdrawal_failed {id, proof}` | id | Only from `sending` or `in flight`, with every prepared attempt `Dead` by a final conflicting spend or nonce use (a cancel, on Bitcoin and Ethereum): the hold returns to the account. |
+| `withdrawal_failed {id, occurrence, proof}` | (id, occurrence) | Only from `sending` or `in flight`, with every prepared attempt `Dead` by a final conflicting spend or nonce use (a cancel, on Bitcoin and Ethereum): the hold returns to the account. The proof carries its spenders' blocks, which are watched (3a-2). |
+| `withdrawal_failure_reversed {id, occurrence}` | (id, occurrence) | A spender in that failure's proof left the chain and no other is final: the hold is taken back from the account (a negative balance freezes it and pages) and the withdrawal is `in flight` again (3a-2). |
 | `house_adjusted {asset, amount, reason, evidence, operators}` | (asset, seq) | An operator's signed adjustment of the house account, plus or minus, with no change to holdings: books a loss (an unexplained outflow) or a gain (an inflow the feed missed) once its cause is recorded, so reconciliation can be brought to zero. Two operators sign it, as spec 1's operator events. |
 | `custody_cursor {rail, feed, position}` | (rail, feed, position) | The custody service's cursors, advanced only per the backup rule. |
 | `reconciliation {asset, cut, heights, held, owed, final_unjournaled_in, final_unjournaled_out, difference}` | (asset, cut) | Below. |
+
+**3a-2 also changes the interface:** `cancel`, `bump`, `status` and `attempts_final` take the journal's signed attempts, and `prepare` takes the live attempts' coins, so a backend remembers nothing.
 
 The withdrawal state machine: requested → cancelled; requested → sending (prepared) → in flight
 (sent) → completed; completed → in flight (reopened); in flight → sending (a bump or a new attempt,

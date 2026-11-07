@@ -4,6 +4,10 @@
 //! It serves regtest (CI) and testnet4 (certification) only and refuses any other chain, so it
 //! never holds a coin of value.
 
+mod write;
+
+pub use write::{FEE_RATE, SCAN_BLOCKS};
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
