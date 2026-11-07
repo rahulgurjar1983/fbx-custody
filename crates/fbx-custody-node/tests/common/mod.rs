@@ -218,6 +218,16 @@ pub fn outpoint(v: &Value) -> fbx_custody_api::Outpoint {
 }
 
 impl Chain {
+    pub fn base(&self) -> corepc_node::Client {
+        corepc_node::Client::new_with_auth(
+            &self.node.rpc_url(),
+            corepc_node::client::client_sync::Auth::CookieFile(
+                self.node.params.cookie_file.clone(),
+            ),
+        )
+        .expect("a node client")
+    }
+
     pub fn fbx(&self) -> corepc_node::Client {
         self.wallet("fbx")
     }

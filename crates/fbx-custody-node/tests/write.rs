@@ -135,13 +135,11 @@ async fn a_node_restart_keeps_the_locks_the_journal_names() {
         .find(|o| !a.inputs.contains(o))
         .expect("a coin the attempt does not spend");
     let _: Value = chain
-        .node
-        .client
+        .base()
         .call("unloadwallet", &[json!("fbx")])
         .expect("the wallet unloads, and its locks with it");
     let _: Value = chain
-        .node
-        .client
+        .base()
         .call("loadwallet", &[json!("fbx")])
         .expect("the wallet loads");
     assert_eq!(
