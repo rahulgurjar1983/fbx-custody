@@ -1,0 +1,23 @@
+[graph]
+targets = ["x86_64-unknown-linux-gnu"]
+all-features = true
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+allow-wildcard-paths = true
+skip = [
+    { crate = "base64@0.21.7", reason = "bitcoin 0.32 (under corepc-types) uses base64 0.21 for PSBTs; reqwest's hyper-util uses 0.23." },
+]
+
+[advisories]
+yanked = "deny"
+
+[licenses]
+allow = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "CC0-1.0"]
+exceptions = [
+    { crate = "hex_lit", allow = ["MITNFA"] },
+]
+
+[licenses.private]
+ignore = true
