@@ -274,6 +274,9 @@ pub struct Signed {
     pub inputs: Vec<Outpoint>,
     /// Its network fee, in base units: the inputs' total minus the outputs' total.
     pub fee: u64,
+    /// The output that carries change back to the house, if any; a bump takes its higher fee
+    /// from this output only.
+    pub change: Option<u32>,
 }
 
 /// What a broadcast did.

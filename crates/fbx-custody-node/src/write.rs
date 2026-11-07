@@ -1,7 +1,7 @@
 //! The write half for one Bitcoin rail (spec 3a-2): Bitcoin Core picks coins and bumps fees; this
 //! signs, never broadcasts on its own, and remembers nothing the journal does not hand back.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fbx_custody_api::{
     Address, AttemptKind, BlockRef, Broadcast, CustodyError, CustodyWrite, Outpoint, Signed,
@@ -19,8 +19,9 @@ pub const FEE_RATE: u64 = 2;
 /// blocks, the watch window spec 3 sets for removals.
 pub const SCAN_BLOCKS: u64 = 1008;
 
-/// How many makers back a dead coin is followed.
-const MAKER_DEPTH: u32 = 3;
+/// The most coins one `status` follows up a dead maker's inputs before it gives up with an error,
+/// never a wrong `NotSent`.
+const MAX_COINS_WALKED: usize = 256;
 
 const NOT_IN_WALLET: i64 = -5;
 const ALREADY_IN_CHAIN: i64 = -27;
@@ -34,6 +35,7 @@ const BYTES_OVERHEAD: u64 = 11;
 #[derive(Deserialize)]
 struct Funded {
     psbt: String,
+    changepos: i64,
 }
 
 #[derive(Deserialize)]
@@ -51,6 +53,8 @@ struct Finalized {
 #[derive(Deserialize)]
 struct Decoded {
     txid: String,
+    #[serde(default)]
+    vsize: u64,
     vin: Vec<Input>,
     vout: Vec<Output>,
 }
@@ -64,13 +68,6 @@ struct Input {
 #[derive(Deserialize)]
 struct Output {
     value: f64,
-    #[serde(rename = "scriptPubKey")]
-    script: Script,
-}
-
-#[derive(Deserialize)]
-struct Script {
-    address: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -170,6 +167,7 @@ impl BitcoinNode {
         attempt: u32,
         kind: AttemptKind,
         hex: String,
+        change: Option<u32>,
     ) -> Result<Signed, CustodyError> {
         let tx = self.decode(&hex).await?;
         let inputs = inputs("decoderawtransaction", &tx)?;
@@ -196,6 +194,7 @@ impl BitcoinNode {
             txid: tx.txid,
             inputs,
             fee,
+            change,
         })
     }
 
@@ -243,14 +242,21 @@ impl BitcoinNode {
         coin: &Outpoint,
         from: u64,
         not: &str,
+        blocks: &mut BTreeMap<u64, Block>,
     ) -> Result<Option<Spender>, CustodyError> {
         let tip = self.tip().await?;
         let Some(last) = tip.checked_sub(FINAL_CONFIRMATIONS - 1) else {
             return Ok(None);
         };
         for height in from..=last {
-            let hash: String = self.call("getblockhash", json!([height]), false).await?;
-            let block: Block = self.call("getblock", json!([hash, 2]), false).await?;
+            if let std::collections::btree_map::Entry::Vacant(slot) = blocks.entry(height) {
+                let hash: String = self.call("getblockhash", json!([height]), false).await?;
+                let block: Block = self.call("getblock", json!([hash, 2]), false).await?;
+                slot.insert(block);
+            }
+            let Some(block) = blocks.get(&height) else {
+                continue;
+            };
             for tx in &block.tx {
                 if tx.txid != not
                     && tx
@@ -271,27 +277,43 @@ impl BitcoinNode {
         Ok(None)
     }
 
-    async fn gone(&self, coin: &Outpoint, not: &str) -> Result<Vec<Spender>, CustodyError> {
+    async fn gone(
+        &self,
+        coin: &Outpoint,
+        not: &str,
+        blocks: &mut BTreeMap<u64, Block>,
+    ) -> Result<Vec<Spender>, CustodyError> {
         let mut spenders = Vec::new();
-        let mut frontier = vec![(coin.clone(), 0u32)];
-        while let Some((at, depth)) = frontier.pop() {
+        let mut seen = BTreeSet::new();
+        let mut frontier = vec![coin.clone()];
+        while let Some(at) = frontier.pop() {
+            if !seen.insert(at.clone()) {
+                continue;
+            }
+            if seen.len() > MAX_COINS_WALKED {
+                return Err(CustodyError::Decode {
+                    method: "status",
+                    detail: format!(
+                        "more than {MAX_COINS_WALKED} coins behind {}:{}; the walk stops rather than guess",
+                        coin.txid, coin.vout
+                    ),
+                });
+            }
             let maker = self.wallet_tx(&at.txid).await?;
+            let in_chain = maker.as_ref().is_some_and(|m| m.confirmations >= 1);
             let from = match maker.as_ref().and_then(|m| m.blockheight) {
-                Some(h) if maker.as_ref().is_some_and(|m| m.confirmations >= 1) => h,
+                Some(h) if in_chain => h,
                 _ => self.tip().await?.saturating_sub(SCAN_BLOCKS),
             };
-            if let Some(s) = self.final_spender(&at, from, not).await? {
+            if let Some(s) = self.final_spender(&at, from, not, blocks).await? {
                 spenders.push(s);
                 continue;
             }
-            let Some(m) = maker else { continue };
-            if m.confirmations >= 1 || depth >= MAKER_DEPTH {
+            if in_chain {
                 continue;
             }
-            if let Some(decoded) = &m.decoded {
-                for parent in inputs("gettransaction", decoded)? {
-                    frontier.push((parent, depth + 1));
-                }
+            if let Some(decoded) = maker.as_ref().and_then(|m| m.decoded.as_ref()) {
+                frontier.extend(inputs("gettransaction", decoded)?);
             }
         }
         Ok(spenders)
@@ -342,8 +364,9 @@ impl BitcoinNode {
                 true,
             )
             .await?;
+        let change = u32::try_from(funded.changepos).ok();
         let hex = self.sign(funded.psbt).await?;
-        self.signed(withdrawal, attempt, AttemptKind::Send, hex)
+        self.signed(withdrawal, attempt, AttemptKind::Send, hex, change)
             .await
     }
 }
@@ -367,34 +390,45 @@ impl CustodyWrite for BitcoinNode {
         self.relock(live).await?;
         match self.prepare_locked(withdrawal, attempt, to, amount).await {
             Ok(signed) => Ok(signed),
-            Err(e) => {
-                self.relock(live).await?;
-                Err(e)
-            }
+            Err(failed) => match self.relock(live).await {
+                Ok(()) => Err(failed),
+                Err(unlock) => Err(CustodyError::Decode {
+                    method: "prepare",
+                    detail: format!("{failed}; and its coins could not be unlocked: {unlock}"),
+                }),
+            },
         }
     }
 
     async fn bump(&self, attempt: &Signed, next: u32) -> Result<Signed, CustodyError> {
-        let house = self.house().await?;
+        let change = attempt.change.ok_or_else(|| CustodyError::Decode {
+            method: "psbtbumpfee",
+            detail: format!("{} has no change to pay a higher fee from", attempt.txid),
+        })?;
         let tx = self.decode(&attempt.tx).await?;
-        let change = tx
-            .vout
-            .iter()
-            .position(|o| o.script.address.as_deref() == Some(house.as_str()))
-            .ok_or_else(|| CustodyError::Decode {
-                method: "psbtbumpfee",
-                detail: format!("{} has no change to pay a higher fee from", attempt.txid),
-            })?;
+        if tx.vsize == 0 {
+            return Err(CustodyError::Decode {
+                method: "decoderawtransaction",
+                detail: format!("{} has no size", attempt.txid),
+            });
+        }
+        let rate = attempt.fee.div_ceil(tx.vsize) + FEE_RATE;
         let bumped: Bumped = self
             .call(
                 "psbtbumpfee",
-                json!([attempt.txid, {"fee_rate": FEE_RATE * 2, "original_change_index": change}]),
+                json!([attempt.txid, {"fee_rate": rate, "original_change_index": change}]),
                 true,
             )
             .await?;
         let hex = self.sign(bumped.psbt).await?;
         let signed = self
-            .signed(&attempt.withdrawal, next, AttemptKind::Bump, hex)
+            .signed(
+                &attempt.withdrawal,
+                next,
+                AttemptKind::Bump,
+                hex,
+                Some(change),
+            )
             .await?;
         let mut theirs = attempt.inputs.clone();
         let mut ours = signed.inputs.clone();
@@ -434,11 +468,9 @@ impl CustodyWrite for BitcoinNode {
         }
         let mut replaced = 0u64;
         for a in attempts {
-            if self.in_mempool(&a.txid).await? {
-                replaced = replaced
-                    .checked_add(a.fee)
-                    .ok_or_else(|| overflow("the replaced fees"))?;
-            }
+            replaced = replaced
+                .checked_add(a.fee)
+                .ok_or_else(|| overflow("the replaced fees"))?;
         }
         let count = u64::try_from(coins.len()).map_err(|_e| overflow("the coin count"))?;
         let size = BYTES_OVERHEAD + BYTES_PER_OUTPUT + BYTES_PER_INPUT * count;
@@ -472,7 +504,7 @@ impl CustodyWrite for BitcoinNode {
                 });
             }
         };
-        self.signed(&first.withdrawal, next, AttemptKind::Cancel, hex)
+        self.signed(&first.withdrawal, next, AttemptKind::Cancel, hex, None)
             .await
     }
 
@@ -481,9 +513,15 @@ impl CustodyWrite for BitcoinNode {
         let have = self.locks().await?;
         let release: Vec<Outpoint> = have.difference(&want).cloned().collect();
         if !release.is_empty() {
-            let _: bool = self
+            let done: bool = self
                 .call("lockunspent", json!([true, outpoints(&release)]), true)
                 .await?;
+            if !done {
+                return Err(CustodyError::Decode {
+                    method: "lockunspent",
+                    detail: "the node did not release the locks".to_owned(),
+                });
+            }
         }
         let unspent = self.unspent().await?;
         let take: Vec<Outpoint> = want
@@ -492,9 +530,15 @@ impl CustodyWrite for BitcoinNode {
             .cloned()
             .collect();
         if !take.is_empty() {
-            let _: bool = self
+            let done: bool = self
                 .call("lockunspent", json!([false, outpoints(&take)]), true)
                 .await?;
+            if !done {
+                return Err(CustodyError::Decode {
+                    method: "lockunspent",
+                    detail: "the node did not take the locks".to_owned(),
+                });
+            }
         }
         Ok(())
     }
@@ -537,16 +581,23 @@ impl CustodyWrite for BitcoinNode {
                     network_fee: signed.fee,
                 });
             }
-            if confirmations >= 1 || self.in_mempool(&signed.txid).await? {
+            if confirmations >= 1 {
                 return Ok(Status::InFlight {
                     txid: signed.txid.clone(),
                     confirmations,
                 });
             }
         }
+        if self.in_mempool(&signed.txid).await? {
+            return Ok(Status::InFlight {
+                txid: signed.txid.clone(),
+                confirmations: 0,
+            });
+        }
         let mut spenders = Vec::new();
+        let mut blocks = BTreeMap::new();
         for coin in &signed.inputs {
-            spenders.extend(self.gone(coin, &signed.txid).await?);
+            spenders.extend(self.gone(coin, &signed.txid, &mut blocks).await?);
         }
         if spenders.is_empty() {
             Ok(Status::NotSent)
