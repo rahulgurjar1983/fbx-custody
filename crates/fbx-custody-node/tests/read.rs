@@ -153,6 +153,16 @@ impl Chain {
         txid
     }
 
+    fn wallet(&self, name: &str) -> corepc_node::Client {
+        corepc_node::Client::new_with_auth(
+            &self.node.rpc_url_with_wallet(name),
+            corepc_node::client::client_sync::Auth::CookieFile(
+                self.node.params.cookie_file.clone(),
+            ),
+        )
+        .expect("a wallet client")
+    }
+
     fn replace(&self, block: &str) {
         let invalidated: Value = self
             .node
@@ -270,11 +280,23 @@ async fn identical_outputs_are_counted() {
     let to = custody.address(account(1)).await.expect("an address");
     let txid = chain.pay_twice_in_one(to.as_str(), 20_000);
     chain.mine(6);
-    let (found, _) = custody.deposits(None).await.expect("the feed reads");
+    let (found, cursor) = custody.deposits(None).await.expect("the feed reads");
     assert_eq!(
         amounts(&found),
-        vec![(txid.clone(), 20_000, 0), (txid, 20_000, 1)]
+        vec![(txid.clone(), 20_000, 0), (txid.clone(), 20_000, 1)]
     );
+    chain.replace(&found[0].block.hash);
+    chain.mine(10);
+    let (again, _) = custody
+        .deposits(Some(&cursor))
+        .await
+        .expect("the feed reads");
+    assert_eq!(
+        amounts(&again),
+        vec![(txid.clone(), 20_000, 0), (txid, 20_000, 1)],
+        "the same identities after the block is replaced"
+    );
+    assert_ne!(again[0].block.hash, found[0].block.hash);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -378,6 +400,52 @@ async fn balance_counts_only_blocks_up_to_its_height() {
         1_250_000
     );
     assert_eq!(chain.block_at(funded).len(), 64);
+    let wallet = chain.wallet("fbx");
+    let back = chain.node.client.new_address().expect("a miner address");
+    let sent: String = wallet
+        .call(
+            "sendtoaddress",
+            &[
+                json!(back.to_string()),
+                json!(Amount::from_sat(300_000).to_btc()),
+            ],
+        )
+        .expect("the backend's wallet pays");
+    chain.settle();
+    let send: Value = wallet
+        .call("gettransaction", &[json!(sent)])
+        .expect("the send");
+    let fee = Amount::from_btc(-send["fee"].as_f64().expect("a fee"))
+        .expect("in range")
+        .to_sat();
+    chain.mine(1);
+    let spent = chain.tip();
+    assert_eq!(
+        custody.balance(spent - 1).await.expect("a balance"),
+        1_250_000
+    );
+    assert_eq!(
+        custody.balance(spent).await.expect("a balance"),
+        1_250_000 - 300_000 - fee,
+        "a send and its fee, the fee counted once"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_asks_give_one_account_one_address() {
+    let chain = Chain::start();
+    let custody = std::sync::Arc::new(chain.backend().await);
+    let asks: Vec<_> = (0..16)
+        .map(|_| {
+            let custody = std::sync::Arc::clone(&custody);
+            tokio::spawn(async move { custody.address(account(7)).await })
+        })
+        .collect();
+    let mut seen = std::collections::BTreeSet::new();
+    for ask in asks {
+        seen.insert(ask.await.expect("the task runs").expect("an address"));
+    }
+    assert_eq!(seen.len(), 1, "{seen:?}");
 }
 
 #[test]
