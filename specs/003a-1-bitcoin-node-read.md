@@ -20,7 +20,7 @@ format 1 landing (fbx-exchange `specs/001a-record-format-1.md`). Risk tier A (cu
 |---|---|
 | `address(account)` | the wallet's addresses labelled with the account's 32-hex id; the first such, by address text, if any, else a new bech32 address with that label. Making one is serialised in the backend, and a `getnewaddress` that times out is followed by a fresh label lookup, so an account never gets two |
 | `validate(address)` | `validateaddress` on the node: valid for the node's own chain, so a mainnet address is refused on testnet4 and regtest |
-| `deposits(after)` | one `listsinceblock(after, 6)` call, so finality and the cursor come from the wallet's own view in one reply (the wallet can lag the node's tip). Every `receive` with 6 or more confirmations in that reply, in block order, then block index, then output index. Each carries its identity (network, txid, no token, address, amount in satoshis, `k`) and its block (hash, height). `k` counts earlier outputs of the same transaction to the same address with the same amount. The new cursor is the reply's `lastblock`, the block 5 below the wallet's tip, so it never passes a deposit that is not final. A cursor whose block has left the chain is read from the fork point, so a deposit in a replaced block is reported again. A final receive with no address, block hash or block index is an error, never skipped |
+| `deposits(after)` | one `listsinceblock(after, 6)` call, so finality and the cursor come from the wallet's own view in one reply (the wallet can lag the node's tip). Every `receive` with 6 or more confirmations in that reply, in block order, then block index, then output index. Each carries its identity (network, txid, no token, address, amount in satoshis, `k`) and its block (hash, height). `k` counts earlier outputs of the same transaction to the same address with the same amount. The new cursor is the reply's `lastblock`, the block 5 below the tip, and its height is fetched first and is the boundary: a receive above it waits for the next call, and one at or below it with fewer than 6 confirmations is an error to read again, so the cursor never passes a deposit it did not report. A cursor whose block has left the chain is read from the fork point, so a deposit in a replaced block is reported again. A final receive with no address, block hash or block index is an error, never skipped |
 | `pending()` | every `receive` with 0 to 5 confirmations, mempool included, for display only; a conflicted one (negative confirmations) is left out |
 | `in_chain(block)` | `getblockheader`: `false` once its confirmations are -1 (off the active chain), at any depth. A hash the node does not know is an error |
 | `final_height()` | the wallet's last processed block minus 5, never below 0 |
@@ -50,11 +50,13 @@ Against a real Bitcoin Core 30.2 on regtest, one node per test:
 | The cursor stops before a deposit that is not final, which a later call reports | `cursor_never_passes_a_deposit_that_is_not_final` |
 | A deposit's block is in the chain until it is replaced, at 1 block deep and at 10 | `in_chain_sees_a_replaced_block_at_any_depth` |
 | After the cursor's block is replaced, the next call reports the deposits of the new chain from the fork point | `a_replaced_cursor_reads_from_the_fork_point` |
-| `balance(at)` counts only blocks at or below `at` | `balance_counts_only_blocks_up_to_its_height` |
+| `balance(at)` counts only blocks at or below `at`, and a send from the wallet lowers it by the amount and its fee, counted once | `balance_counts_only_blocks_up_to_its_height` |
+| Two at once: 16 concurrent asks for one account get one address | `concurrent_asks_give_one_account_one_address` |
+| A chain shorter than finality reads as no final deposits yet, and its cursor works once the chain grows | `a_chain_shorter_than_finality_has_no_final_deposits_yet` |
 | A backend pointed at a mainnet node refuses to start | `refuses_a_chain_other_than_regtest_and_testnet4` (a fake chain name from `getblockchaininfo` is not possible with a real node, so this test checks the chain rule on its own: `main` and `signet` refused, `regtest` and `testnet4` taken) |
 
 ## Verify
 
 | Command | Expected |
 |---|---|
-| `eval "$(check/bitcoind.sh)" && cargo test --locked --workspace` | `8 passed` in `read`; without `BITCOIND_EXE` every node test fails naming it |
+| `eval "$(check/bitcoind.sh)" && cargo test --locked --workspace` | `10 passed` in `read`; without `BITCOIND_EXE` every node test fails naming it |

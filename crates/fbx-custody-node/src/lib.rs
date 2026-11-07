@@ -327,12 +327,22 @@ impl Custody for BitcoinNode {
     ) -> Result<(Vec<Deposit>, Cursor), CustodyError> {
         let from = after.map(parse_cursor).transpose()?;
         let (items, last) = self.since(from.map(|(_, hash)| hash)).await?;
+        let header: Header = self
+            .call("getblockheader", json!([last, true]), false)
+            .await?;
+        let boundary = header.height;
         let mut found = Vec::new();
         for item in items {
-            let final_here =
-                u64::try_from(item.confirmations).is_ok_and(|c| c >= FINAL_CONFIRMATIONS);
-            if !final_here {
+            if item.confirmations < 1 || item.block_height.is_none_or(|h| u64::from(h) > boundary) {
                 continue;
+            }
+            if u64::try_from(item.confirmations).is_ok_and(|c| c < FINAL_CONFIRMATIONS) {
+                return Err(CustodyError::Decode {
+                    method: "listsinceblock",
+                    detail: format!(
+                        "a receive at or below the cursor's height {boundary} is not final; read again"
+                    ),
+                });
             }
             let Some(identity) = self.identity(&item)? else {
                 continue;
@@ -358,10 +368,7 @@ impl Custody for BitcoinNode {
         found.sort_by_key(|(order, _)| *order);
         let mut deposits: Vec<Deposit> = found.into_iter().map(|(_, d)| d).collect();
         count_identical(&mut deposits);
-        let header: Header = self
-            .call("getblockheader", json!([last, true]), false)
-            .await?;
-        Ok((deposits, Cursor::new(format!("{}:{last}", header.height))))
+        Ok((deposits, Cursor::new(format!("{boundary}:{last}"))))
     }
 
     async fn pending(&self) -> Result<Vec<Pending>, CustodyError> {
