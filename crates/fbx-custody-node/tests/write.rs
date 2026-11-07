@@ -539,20 +539,99 @@ async fn restart_rebroadcasts_the_bump_and_the_cancel() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn attempts_final_finds_both() {
-    let (chain, custody) = funded(&[COIN, COIN]).await;
+    let (chain, custody) = funded(&[COIN, COIN, COIN]).await;
     let a = send(&chain, &custody, 200_000, &[]).await;
     let b = custody
         .prepare("w1", 2, &payee(&chain), 200_000, &live(&[&a]))
         .await
         .expect("a second attempt from other coins");
+    let never = custody
+        .prepare("w1", 3, &payee(&chain), 100_000, &live(&[&a, &b]))
+        .await
+        .expect("a third attempt, never sent");
     custody.broadcast(&a).await.expect("sent");
     custody.broadcast(&b).await.expect("sent");
     chain.settle();
     chain.mine(6);
-    let finals = custody.attempts_final(&[a, b]).await.expect("finals");
+    let finals = custody
+        .attempts_final(&[a, b, never])
+        .await
+        .expect("finals");
     assert_eq!(
         finals.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
-        vec![1, 2]
+        vec![1, 2],
+        "only final attempts"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bump_can_be_bumped_and_never_cuts_the_payment() {
+    let (chain, custody) = funded(&[COIN]).await;
+    let to = payee(&chain);
+    let a = custody
+        .prepare("w1", 1, &to, 200_000, &[])
+        .await
+        .expect("an attempt");
+    custody.broadcast(&a).await.expect("sent");
+    chain.settle();
+    let b = custody.bump(&a, 2).await.expect("a bump");
+    custody.broadcast(&b).await.expect("the bump is sent");
+    chain.settle();
+    let c = custody.bump(&b, 3).await.expect("a bump of the bump");
+    assert!(c.fee > b.fee && b.fee > a.fee);
+    assert_eq!(c.inputs, a.inputs);
+    custody
+        .broadcast(&c)
+        .await
+        .expect("the second bump is sent");
+    chain.settle();
+    for attempt in [&b, &c] {
+        let decoded: Value = chain
+            .node
+            .client
+            .call("decoderawtransaction", &[json!(attempt.tx)])
+            .expect("decoded");
+        let paid: Vec<String> = decoded["vout"]
+            .as_array()
+            .expect("outputs")
+            .iter()
+            .filter(|o| o["scriptPubKey"]["address"] == json!(to.as_str()))
+            .map(|o| o["value"].to_string())
+            .collect();
+        assert_eq!(
+            paid,
+            vec!["0.002".to_owned()],
+            "the payee still gets exactly 200,000 satoshis"
+        );
+    }
+    chain.mine(6);
+    assert!(matches!(
+        custody.status(&c).await.expect("a status"),
+        Status::Final { .. }
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_reads_the_node_not_only_the_wallet() {
+    let (chain, custody) = funded(&[COIN]).await;
+    let a = send(&chain, &custody, 200_000, &[]).await;
+    let c = custody
+        .cancel(std::slice::from_ref(&a), 2)
+        .await
+        .expect("a cancel");
+    let txid: String = chain
+        .node
+        .client
+        .call("sendrawtransaction", &[json!(c.tx)])
+        .expect("the cancel is sent straight to the node");
+    assert_eq!(txid, c.txid);
+    assert_eq!(
+        custody.status(&c).await.expect("a status"),
+        Status::InFlight {
+            txid: c.txid.clone(),
+            confirmations: 0
+        },
+        "in the node's mempool, whatever the wallet has seen yet"
     );
 }
 
