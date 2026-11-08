@@ -700,7 +700,7 @@ async fn a_cancel_covers_every_attempt_s_coins() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bump_with_no_change_to_cut_is_refused() {
-    let (chain, custody) = funded(&[COIN]).await;
+    let (chain, custody) = funded(&[COIN, COIN]).await;
     let fbx = chain.fbx();
     let coins: Vec<Value> = fbx.call("listunspent", &[]).expect("coins");
     let coin = common::outpoint(&coins[0]);
@@ -715,7 +715,19 @@ async fn a_bump_with_no_change_to_cut_is_refused() {
     custody
         .bump(&a, 2)
         .await
-        .expect_err("a bump may not add coins or cut the payment");
+        .expect_err("with no change a bump is refused, though a spare coin could pay");
+    let thin = custody
+        .prepare("w2", 1, &payee(&chain), COIN - 282 - 400, &live(&[&a]))
+        .await
+        .expect("an attempt whose change is thinner than a bump needs");
+    custody.broadcast(&thin).await.expect("sent");
+    chain.settle();
+    if let Ok(bumped) = custody.bump(&thin, 2).await {
+        assert_eq!(
+            bumped.inputs, thin.inputs,
+            "a bump never adds a coin the journal did not name"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -820,5 +832,47 @@ async fn an_old_outside_double_spend_is_found_from_the_coin_s_own_height() {
         spenders(&custody.status(&a).await.expect("a status")),
         vec![ktxid["txid"].as_str().expect("a txid").to_owned()],
         "found though it is more than a week of blocks deep"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_refuses_to_leave_out_a_mined_attempt() {
+    let (chain, custody) = funded(&[COIN, COIN]).await;
+    let a = send(&chain, &custody, 200_000, &[]).await;
+    custody.broadcast(&a).await.expect("sent");
+    chain.settle();
+    chain.mine(3);
+    let b = custody
+        .prepare("w1", 2, &payee(&chain), 200_000, &live(&[&a]))
+        .await
+        .expect("a second attempt from other coins");
+    custody.broadcast(&b).await.expect("sent");
+    chain.settle();
+    custody
+        .cancel(&[a, b], 3)
+        .await
+        .expect_err("a mined attempt cannot be cancelled, so no cancel may claim it");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_without_a_transaction_index_is_refused() {
+    let chain = Chain::without_index();
+    let cookie = chain
+        .node
+        .params
+        .get_cookie_values()
+        .expect("the cookie reads")
+        .expect("a cookie");
+    let refused = BitcoinNode::connect(fbx_custody_node::Rpc {
+        url: chain.node.rpc_url(),
+        user: cookie.user,
+        password: cookie.password,
+        wallet: "fbx".to_owned(),
+    })
+    .await
+    .expect_err("the backend needs -txindex to place coins");
+    assert!(
+        matches!(refused, fbx_custody_api::CustodyError::Chain(ref why) if why.contains("txindex")),
+        "{refused:?}"
     );
 }

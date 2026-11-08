@@ -16,6 +16,19 @@ pub struct Chain {
 }
 
 impl Chain {
+    pub fn without_index() -> Self {
+        let mut conf = Conf::default();
+        conf.wallet = Some("miner".to_owned());
+        conf.tmpdir = Some(PathBuf::from("/dev/shm"));
+        let node = Node::with_conf(
+            std::env::var("BITCOIND_EXE")
+                .expect("BITCOIND_EXE names Bitcoin Core 30.2: eval \"$(check/bitcoind.sh)\""),
+            &conf,
+        )
+        .expect("bitcoind starts");
+        Self { node }
+    }
+
     pub fn bare() -> Self {
         let mut conf = Conf::default();
         conf.args.push("-txindex=1");
