@@ -390,6 +390,30 @@ impl BitcoinNode {
         Ok(spenders)
     }
 
+    /// Whether the transaction `txid` pays every payment `attempt` makes: the same scripts and
+    /// amounts, change aside. A bump does; a cancel to the house does not.
+    async fn pays_like(&self, attempt: &Signed, txid: &str) -> Result<bool, CustodyError> {
+        let ours = self.decode(&attempt.tx).await?;
+        let change = attempt.change.and_then(|c| usize::try_from(c).ok());
+        let payments: Vec<(&str, String)> = ours
+            .vout
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| Some(*i) != change)
+            .map(|(_, o)| (o.script.hex.as_str(), format!("{:.8}", o.value)))
+            .collect();
+        let Some(theirs) = self.placed(txid).await? else {
+            return Ok(false);
+        };
+        let paid: Vec<(&str, String)> = theirs
+            .decoded
+            .vout
+            .iter()
+            .map(|o| (o.script.hex.as_str(), format!("{:.8}", o.value)))
+            .collect();
+        Ok(!payments.is_empty() && payments.iter().all(|p| paid.contains(p)))
+    }
+
     async fn locks(&self) -> Result<BTreeSet<Outpoint>, CustodyError> {
         let locked: Vec<Coin> = self.call("listlockunspent", json!([]), true).await?;
         Ok(locked
@@ -571,19 +595,34 @@ impl CustodyWrite for BitcoinNode {
                     coins.insert(coin.clone());
                 }
             }
-            if left_out {
-                match self.status(a).await? {
-                    Status::Dead { .. } => {}
-                    other => {
-                        return Err(CustodyError::Decode {
-                            method: "cancel",
-                            detail: format!(
-                                "attempt {} is {other:?}, with coins a confirmed transaction spent: a cancel cannot replace it, so it may not claim to",
-                                a.attempt
-                            ),
-                        });
+            let refused = |detail: String| CustodyError::Decode {
+                method: "cancel",
+                detail,
+            };
+            match self.status(a).await? {
+                Status::Final { txid, .. } => {
+                    return Err(refused(format!(
+                        "attempt {} is final ({txid}): the withdrawal has paid",
+                        a.attempt
+                    )));
+                }
+                Status::Dead { spenders } if left_out => {
+                    for spender in &spenders {
+                        if self.pays_like(a, &spender.txid).await? {
+                            return Err(refused(format!(
+                                "attempt {}'s coins went to {}, which pays its payee: the withdrawal has paid",
+                                a.attempt, spender.txid
+                            )));
+                        }
                     }
                 }
+                other if left_out => {
+                    return Err(refused(format!(
+                        "attempt {} is {other:?}, with coins a confirmed transaction spent: a cancel cannot replace it, so it may not claim to",
+                        a.attempt
+                    )));
+                }
+                _ => {}
             }
         }
         let coins: Vec<Outpoint> = coins.into_iter().collect();
