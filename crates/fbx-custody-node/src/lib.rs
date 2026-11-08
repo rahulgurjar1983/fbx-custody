@@ -4,6 +4,10 @@
 //! It serves regtest (CI) and testnet4 (certification) only and refuses any other chain, so it
 //! never holds a coin of value.
 
+mod write;
+
+pub use write::{FEE_RATE, SCAN_BLOCKS};
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
@@ -136,6 +140,12 @@ impl BitcoinNode {
         };
         let info: ChainInfo = node.call("getblockchaininfo", json!([]), false).await?;
         node.network = chain_network(&info.chain).ok_or(CustodyError::Chain(info.chain))?;
+        let indexes: Value = node.call("getindexinfo", json!([]), false).await?;
+        if indexes.get("txindex").is_none() {
+            return Err(CustodyError::Chain(
+                "the node runs without -txindex, which the backend needs to place coins".to_owned(),
+            ));
+        }
         let loaded: Vec<String> = node.call("listwallets", json!([]), false).await?;
         if !loaded.contains(&node.rpc.wallet) {
             let wallet = node.rpc.wallet.clone();

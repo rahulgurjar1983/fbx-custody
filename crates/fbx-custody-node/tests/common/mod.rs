@@ -1,0 +1,378 @@
+//! Shared regtest helpers for the node backend's tests.
+
+#![allow(dead_code, reason = "each test file uses part of these helpers")]
+
+use std::path::PathBuf;
+use std::str::FromStr;
+
+use bitcoin::{Amount, Network as BtcNetwork};
+use corepc_node::{Conf, Node};
+use fbx_custody_api::AccountId;
+use fbx_custody_node::{BitcoinNode, Rpc};
+use serde_json::{Value, json};
+
+pub struct Chain {
+    pub node: Node,
+}
+
+impl Chain {
+    pub fn without_index() -> Self {
+        let mut conf = Conf::default();
+        conf.wallet = Some("miner".to_owned());
+        conf.tmpdir = Some(PathBuf::from("/dev/shm"));
+        let node = Node::with_conf(
+            std::env::var("BITCOIND_EXE")
+                .expect("BITCOIND_EXE names Bitcoin Core 30.2: eval \"$(check/bitcoind.sh)\""),
+            &conf,
+        )
+        .expect("bitcoind starts");
+        Self { node }
+    }
+
+    pub fn bare() -> Self {
+        let mut conf = Conf::default();
+        conf.args.push("-txindex=1");
+        conf.wallet = Some("miner".to_owned());
+        conf.tmpdir = Some(PathBuf::from("/dev/shm"));
+        let node = Node::with_conf(
+            std::env::var("BITCOIND_EXE")
+                .expect("BITCOIND_EXE names Bitcoin Core 30.2: eval \"$(check/bitcoind.sh)\""),
+            &conf,
+        )
+        .expect("bitcoind starts");
+        Self { node }
+    }
+
+    pub fn start() -> Self {
+        let mut conf = Conf::default();
+        conf.args.push("-txindex=1");
+        conf.wallet = Some("miner".to_owned());
+        conf.tmpdir = Some(PathBuf::from("/dev/shm"));
+        let node = Node::with_conf(
+            std::env::var("BITCOIND_EXE")
+                .expect("BITCOIND_EXE names Bitcoin Core 30.2: eval \"$(check/bitcoind.sh)\""),
+            &conf,
+        )
+        .expect("bitcoind starts");
+        let info: Value = node
+            .client
+            .call("getnetworkinfo", &[])
+            .expect("the node's version");
+        assert_eq!(
+            info["version"],
+            json!(300_200),
+            "the tests run on Bitcoin Core 30.2"
+        );
+        let chain = Self { node };
+        chain.mine(101);
+        chain
+    }
+
+    pub fn mine(&self, blocks: usize) -> Vec<String> {
+        let to = self
+            .node
+            .client
+            .new_address()
+            .expect("a fresh miner address");
+        let mined: Vec<String> = self
+            .node
+            .client
+            .call("generatetoaddress", &[json!(blocks), json!(to.to_string())])
+            .expect("blocks are mined");
+        self.settle();
+        mined
+    }
+
+    pub fn settle(&self) {
+        let synced: Value = self
+            .node
+            .client
+            .call("syncwithvalidationinterfacequeue", &[])
+            .expect("the wallets catch up");
+        assert_eq!(synced, Value::Null);
+    }
+
+    pub fn tip(&self) -> u64 {
+        self.node
+            .client
+            .call("getblockcount", &[])
+            .expect("a height")
+    }
+
+    pub fn block_at(&self, height: u64) -> String {
+        self.node
+            .client
+            .call("getblockhash", &[json!(height)])
+            .expect("a block hash")
+    }
+
+    pub fn pay(&self, to: &str, sats: u64) -> String {
+        let to = bitcoin::Address::from_str(to)
+            .expect("an address")
+            .require_network(BtcNetwork::Regtest)
+            .expect("a regtest address");
+        let txid: String = self
+            .node
+            .client
+            .call(
+                "sendtoaddress",
+                &[
+                    json!(to.to_string()),
+                    json!(Amount::from_sat(sats).to_btc()),
+                ],
+            )
+            .expect("the miner pays");
+        self.settle();
+        txid
+    }
+
+    pub fn pay_twice_in_one(&self, to: &str, sats: u64) -> String {
+        let to = bitcoin::Address::from_str(to)
+            .expect("an address")
+            .require_network(BtcNetwork::Regtest)
+            .expect("a regtest address");
+        let coins: Vec<Value> = self
+            .node
+            .client
+            .call("listunspent", &[])
+            .expect("the miner's coins");
+        let coin = &coins[0];
+        let held = Amount::from_btc(coin["amount"].as_f64().expect("an amount")).expect("in range");
+        let change = self.node.client.new_address().expect("a change address");
+        let fee = Amount::from_sat(10_000);
+        let paid = Amount::from_sat(sats);
+        let out = bitcoin::TxOut {
+            value: paid,
+            script_pubkey: to.script_pubkey(),
+        };
+        let tx = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn {
+                previous_output: bitcoin::OutPoint {
+                    txid: coin["txid"]
+                        .as_str()
+                        .expect("a txid")
+                        .parse()
+                        .expect("a txid"),
+                    vout: u32::try_from(coin["vout"].as_u64().expect("a vout")).expect("in range"),
+                },
+                ..bitcoin::TxIn::default()
+            }],
+            output: vec![
+                out.clone(),
+                out,
+                bitcoin::TxOut {
+                    value: held - paid - paid - fee,
+                    script_pubkey: change.script_pubkey(),
+                },
+            ],
+        };
+        let hex = bitcoin::consensus::encode::serialize_hex(&tx);
+        let signed: Value = self
+            .node
+            .client
+            .call("signrawtransactionwithwallet", &[json!(hex)])
+            .expect("signed");
+        let txid: String = self
+            .node
+            .client
+            .call("sendrawtransaction", &[signed["hex"].clone()])
+            .expect("sent");
+        self.settle();
+        txid
+    }
+
+    pub fn wallet(&self, name: &str) -> corepc_node::Client {
+        corepc_node::Client::new_with_auth(
+            &self.node.rpc_url_with_wallet(name),
+            corepc_node::client::client_sync::Auth::CookieFile(
+                self.node.params.cookie_file.clone(),
+            ),
+        )
+        .expect("a wallet client")
+    }
+
+    pub fn replace(&self, block: &str) {
+        let invalidated: Value = self
+            .node
+            .client
+            .call("invalidateblock", &[json!(block)])
+            .expect("the block is invalidated");
+        assert_eq!(invalidated, Value::Null);
+        self.settle();
+    }
+
+    pub async fn backend(&self) -> BitcoinNode {
+        let cookie = self
+            .node
+            .params
+            .get_cookie_values()
+            .expect("the cookie reads")
+            .expect("a cookie");
+        BitcoinNode::connect(Rpc {
+            url: self.node.rpc_url(),
+            user: cookie.user,
+            password: cookie.password,
+            wallet: "fbx".to_owned(),
+        })
+        .await
+        .expect("the backend connects")
+    }
+}
+
+pub fn account(n: u8) -> AccountId {
+    AccountId::new([n; 16])
+}
+
+pub fn outpoint(v: &Value) -> fbx_custody_api::Outpoint {
+    fbx_custody_api::Outpoint {
+        txid: v["txid"].as_str().expect("a txid").to_owned(),
+        vout: u32::try_from(v["vout"].as_u64().expect("a vout")).expect("in range"),
+    }
+}
+
+impl Chain {
+    pub fn base(&self) -> corepc_node::Client {
+        corepc_node::Client::new_with_auth(
+            &self.node.rpc_url(),
+            corepc_node::client::client_sync::Auth::CookieFile(
+                self.node.params.cookie_file.clone(),
+            ),
+        )
+        .expect("a node client")
+    }
+
+    pub fn fbx(&self) -> corepc_node::Client {
+        self.wallet("fbx")
+    }
+
+    pub fn miner_address(&self) -> bitcoin::Address {
+        self.node.client.new_address().expect("a miner address")
+    }
+
+    pub fn locked(&self) -> Vec<fbx_custody_api::Outpoint> {
+        let locks: Vec<Value> = self.fbx().call("listlockunspent", &[]).expect("the locks");
+        let mut out: Vec<_> = locks.iter().map(outpoint).collect();
+        out.sort();
+        out
+    }
+
+    pub fn mempool(&self) -> Vec<String> {
+        self.node
+            .client
+            .call("getrawmempool", &[])
+            .expect("the mempool")
+    }
+
+    pub fn coin_value(wallet: &corepc_node::Client, coin: &fbx_custody_api::Outpoint) -> u64 {
+        let tx: Value = wallet
+            .call(
+                "gettransaction",
+                &[json!(coin.txid), json!(false), json!(true)],
+            )
+            .expect("the coin's transaction");
+        let index = usize::try_from(coin.vout).expect("in range");
+        let btc = tx["decoded"]["vout"][index]["value"]
+            .as_f64()
+            .expect("a value");
+        Amount::from_btc(btc).expect("in range").to_sat()
+    }
+
+    pub fn conflict(
+        &self,
+        wallet: &corepc_node::Client,
+        coins: &[fbx_custody_api::Outpoint],
+    ) -> String {
+        let total: u64 = coins.iter().map(|c| Self::coin_value(wallet, c)).sum();
+        let inputs: Vec<Value> = coins
+            .iter()
+            .map(|c| json!({"txid": c.txid, "vout": c.vout}))
+            .collect();
+        let to = self.miner_address();
+        let raw: String = self
+            .node
+            .client
+            .call(
+                "createrawtransaction",
+                &[
+                    json!(inputs),
+                    json!({to.to_string(): Amount::from_sat(total - 50_000).to_btc()}),
+                ],
+            )
+            .expect("a conflict");
+        let signed: Value = wallet
+            .call("signrawtransactionwithwallet", &[json!(raw)])
+            .expect("signed");
+        assert_eq!(signed["complete"], json!(true), "{signed}");
+        signed["hex"].as_str().expect("hex").to_owned()
+    }
+
+    pub fn send_raw(&self, hex: &str) -> String {
+        let txid: String = self
+            .node
+            .client
+            .call("sendrawtransaction", &[json!(hex)])
+            .expect("sent");
+        self.settle();
+        txid
+    }
+
+    pub fn mine_with(&self, txs: &[String]) -> String {
+        let to = self.miner_address();
+        let block: Value = self
+            .node
+            .client
+            .call("generateblock", &[json!(to.to_string()), json!(txs)])
+            .expect("a block");
+        self.settle();
+        block["hash"].as_str().expect("a hash").to_owned()
+    }
+
+    pub fn mine_empty(&self, blocks: usize) {
+        for _ in 0..blocks {
+            self.mine_with(&[]);
+        }
+    }
+
+    pub fn height_of(&self, block: &str) -> u64 {
+        let header: Value = self
+            .node
+            .client
+            .call("getblockheader", &[json!(block)])
+            .expect("a header");
+        header["height"].as_u64().expect("a height")
+    }
+
+    pub fn spend_to(
+        &self,
+        wallet: &corepc_node::Client,
+        coin: &fbx_custody_api::Outpoint,
+        to: &str,
+    ) -> String {
+        let value = Self::coin_value(wallet, coin);
+        let raw: String = self
+            .node
+            .client
+            .call(
+                "createrawtransaction",
+                &[
+                    json!([{"txid": coin.txid, "vout": coin.vout}]),
+                    json!({to: Amount::from_sat(value - 10_000).to_btc()}),
+                ],
+            )
+            .expect("a spend");
+        let signed: Value = wallet
+            .call("signrawtransactionwithwallet", &[json!(raw)])
+            .expect("signed");
+        assert_eq!(signed["complete"], json!(true), "{signed}");
+        self.send_raw(signed["hex"].as_str().expect("hex"))
+    }
+
+    pub fn fund(&self, to: &str, coins: &[u64]) {
+        for sats in coins {
+            self.pay(to, *sats);
+        }
+        self.mine(6);
+    }
+}
