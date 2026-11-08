@@ -573,12 +573,12 @@ impl CustodyWrite for BitcoinNode {
             }
             if left_out {
                 match self.status(a).await? {
-                    Status::Dead { .. } | Status::NotSent => {}
+                    Status::Dead { .. } => {}
                     other => {
                         return Err(CustodyError::Decode {
                             method: "cancel",
                             detail: format!(
-                                "attempt {} is {other:?}: a cancel cannot replace it, so it may not claim to",
+                                "attempt {} is {other:?}, with coins a confirmed transaction spent: a cancel cannot replace it, so it may not claim to",
                                 a.attempt
                             ),
                         });
