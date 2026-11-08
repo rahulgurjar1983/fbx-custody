@@ -888,3 +888,40 @@ async fn a_node_without_a_transaction_index_is_refused() {
         "{refused:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_refuses_once_a_bump_has_paid_whether_or_not_it_is_named() {
+    let (chain, custody) = funded(&[COIN, COIN]).await;
+    let a = send(&chain, &custody, 200_000, &[]).await;
+    custody.broadcast(&a).await.expect("sent");
+    chain.settle();
+    let b = custody.bump(&a, 2).await.expect("a bump");
+    custody.broadcast(&b).await.expect("the bump is sent");
+    chain.settle();
+    chain.mine(6);
+    assert!(matches!(
+        custody.status(&b).await.expect("a status"),
+        Status::Final { .. }
+    ));
+    let c = custody
+        .prepare("w1", 3, &payee(&chain), 200_000, &live(&[&a, &b]))
+        .await
+        .expect("an attempt from other coins");
+    custody.broadcast(&c).await.expect("sent");
+    chain.settle();
+    assert!(matches!(
+        custody.status(&c).await.expect("a status"),
+        Status::InFlight {
+            confirmations: 0,
+            ..
+        }
+    ));
+    custody
+        .cancel(&[a.clone(), c.clone()], 4)
+        .await
+        .expect_err("the first attempt's coins paid the withdrawal through its bump");
+    custody
+        .cancel(&[a, b, c], 4)
+        .await
+        .expect_err("a final paying attempt means the withdrawal has paid");
+}
