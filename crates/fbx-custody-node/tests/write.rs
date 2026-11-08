@@ -921,7 +921,11 @@ async fn a_cancel_refuses_once_a_bump_has_paid_whether_or_not_it_is_named() {
         .await
         .expect_err("the first attempt's coins paid the withdrawal through its bump");
     custody
-        .cancel(&[a, b, c], 4)
+        .cancel(&[b.clone(), c.clone()], 4)
         .await
         .expect_err("a final paying attempt means the withdrawal has paid");
+    custody
+        .cancel(&[a, b, c], 4)
+        .await
+        .expect_err("and so does every attempt named together");
 }
