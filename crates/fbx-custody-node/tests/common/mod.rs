@@ -18,6 +18,7 @@ pub struct Chain {
 impl Chain {
     pub fn bare() -> Self {
         let mut conf = Conf::default();
+        conf.args.push("-txindex=1");
         conf.wallet = Some("miner".to_owned());
         conf.tmpdir = Some(PathBuf::from("/dev/shm"));
         let node = Node::with_conf(
@@ -31,6 +32,7 @@ impl Chain {
 
     pub fn start() -> Self {
         let mut conf = Conf::default();
+        conf.args.push("-txindex=1");
         conf.wallet = Some("miner".to_owned());
         conf.tmpdir = Some(PathBuf::from("/dev/shm"));
         let node = Node::with_conf(
@@ -327,6 +329,31 @@ impl Chain {
             .call("getblockheader", &[json!(block)])
             .expect("a header");
         header["height"].as_u64().expect("a height")
+    }
+
+    pub fn spend_to(
+        &self,
+        wallet: &corepc_node::Client,
+        coin: &fbx_custody_api::Outpoint,
+        to: &str,
+    ) -> String {
+        let value = Self::coin_value(wallet, coin);
+        let raw: String = self
+            .node
+            .client
+            .call(
+                "createrawtransaction",
+                &[
+                    json!([{"txid": coin.txid, "vout": coin.vout}]),
+                    json!({to: Amount::from_sat(value - 10_000).to_btc()}),
+                ],
+            )
+            .expect("a spend");
+        let signed: Value = wallet
+            .call("signrawtransactionwithwallet", &[json!(raw)])
+            .expect("signed");
+        assert_eq!(signed["complete"], json!(true), "{signed}");
+        self.send_raw(signed["hex"].as_str().expect("hex"))
     }
 
     pub fn fund(&self, to: &str, coins: &[u64]) {

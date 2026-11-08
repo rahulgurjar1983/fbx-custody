@@ -657,3 +657,168 @@ async fn a_replaced_final_attempt_is_not_final() {
         } | Status::NotSent
     ));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_covers_every_attempt_s_coins() {
+    let (chain, custody) = funded(&[COIN, COIN]).await;
+    let a = send(&chain, &custody, 200_000, &[]).await;
+    let b = custody
+        .prepare("w1", 2, &payee(&chain), 200_000, &live(&[&a]))
+        .await
+        .expect("a second attempt from other coins");
+    custody.broadcast(&a).await.expect("sent");
+    custody.broadcast(&b).await.expect("sent");
+    chain.settle();
+    let c = custody
+        .cancel(&[a.clone(), b.clone()], 3)
+        .await
+        .expect("a cancel of both");
+    let mut both = live(&[&a, &b]);
+    both.sort();
+    let mut theirs = c.inputs.clone();
+    theirs.sort();
+    assert_eq!(theirs, both, "the cancel spends every live attempt's coins");
+    assert_eq!(
+        custody.broadcast(&c).await.expect("sent"),
+        Broadcast::Broadcast
+    );
+    chain.settle();
+    chain.mine(6);
+    for attempt in [&a, &b] {
+        assert!(is_dead(&custody.status(attempt).await.expect("a status")));
+    }
+    let finals = custody
+        .attempts_final(&[a, b, c.clone()])
+        .await
+        .expect("finals");
+    assert_eq!(finals.len(), 1);
+    assert_eq!(
+        finals[0].0, c.attempt,
+        "the final cancel is the failure's proof"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bump_with_no_change_to_cut_is_refused() {
+    let (chain, custody) = funded(&[COIN]).await;
+    let fbx = chain.fbx();
+    let coins: Vec<Value> = fbx.call("listunspent", &[]).expect("coins");
+    let coin = common::outpoint(&coins[0]);
+    let all = Chain::coin_value(&fbx, &coin) - 300;
+    let a = custody
+        .prepare("w1", 1, &payee(&chain), all, &[])
+        .await
+        .expect("an attempt that leaves no change");
+    assert_eq!(a.change, None);
+    custody.broadcast(&a).await.expect("sent");
+    chain.settle();
+    custody
+        .bump(&a, 2)
+        .await
+        .expect_err("a bump may not add coins or cut the payment");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_maker_chain_four_deep_is_followed_to_its_conflict() {
+    let (chain, custody) = funded(&[COIN]).await;
+    let fbx = chain.fbx();
+    let house = custody.house().await.expect("the house");
+    let coins: Vec<Value> = fbx.call("listunspent", &[]).expect("coins");
+    let root = common::outpoint(&coins[0]);
+    let mut coin = root.clone();
+    let mut makers = Vec::new();
+    for _ in 0..4 {
+        let txid = chain.spend_to(&fbx, &coin, house.as_str());
+        makers.push(txid.clone());
+        coin = Outpoint { txid, vout: 0 };
+    }
+    let block = chain.mine_with(&makers);
+    chain.mine(6);
+    let a = send(&chain, &custody, 300_000, &[]).await;
+    assert_eq!(a.inputs, vec![coin]);
+    chain.replace(&block);
+    let k = chain.conflict(&fbx, std::slice::from_ref(&root));
+    chain.mine_with(std::slice::from_ref(&k));
+    chain.mine(6);
+    let ktxid: Value = chain
+        .node
+        .client
+        .call("decoderawtransaction", &[json!(k)])
+        .expect("decoded");
+    assert_eq!(
+        spenders(&custody.status(&a).await.expect("a status")),
+        vec![ktxid["txid"].as_str().expect("a txid").to_owned()]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_walk_past_its_bound_is_an_error_not_a_guess() {
+    let chain = Chain::start();
+    let custody = chain.backend().await;
+    let fbx = chain.fbx();
+    let mut outputs = serde_json::Map::new();
+    for _ in 0..300 {
+        let to: String = fbx.call("getnewaddress", &[]).expect("an address");
+        outputs.insert(to, json!(0.001));
+    }
+    let miner = chain.wallet("miner");
+    let _: String = miner
+        .call("sendmany", &[json!(""), Value::Object(outputs)])
+        .expect("300 coins");
+    chain.settle();
+    chain.mine(6);
+    let house = custody.house().await.expect("the house");
+    let all: String = fbx
+        .call("sendall", &[json!([house.as_str()])])
+        .map(|v: Value| v["txid"].as_str().expect("a txid").to_owned())
+        .expect("one coin from 300");
+    chain.settle();
+    let block = chain.mine_with(std::slice::from_ref(&all));
+    chain.mine(6);
+    let a = send(&chain, &custody, 50_000, &[]).await;
+    assert!(a.inputs.iter().all(|i| i.txid == all));
+    chain.replace(&block);
+    chain.mine_empty(7);
+    custody
+        .status(&a)
+        .await
+        .expect_err("past 256 coins the walk stops with an error");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_outside_double_spend_is_found_from_the_coin_s_own_height() {
+    let chain = Chain::start();
+    let custody = chain.backend().await;
+    let to = custody.address(account(1)).await.expect("an address");
+    let miner = chain.wallet("miner");
+    let deposit = chain.pay(to.as_str(), COIN);
+    let deposit_tx: Value = miner
+        .call(
+            "gettransaction",
+            &[json!(deposit), json!(false), json!(true)],
+        )
+        .expect("the deposit");
+    let theirs: Vec<Outpoint> = deposit_tx["decoded"]["vin"]
+        .as_array()
+        .expect("inputs")
+        .iter()
+        .map(common::outpoint)
+        .collect();
+    let deposit_block = chain.mine_with(std::slice::from_ref(&deposit));
+    chain.mine(6);
+    let a = send(&chain, &custody, 300_000, &[]).await;
+    chain.replace(&deposit_block);
+    let k = chain.conflict(&miner, &theirs);
+    chain.mine_with(std::slice::from_ref(&k));
+    chain.mine(1100);
+    let ktxid: Value = chain
+        .node
+        .client
+        .call("decoderawtransaction", &[json!(k)])
+        .expect("decoded");
+    assert_eq!(
+        spenders(&custody.status(&a).await.expect("a status")),
+        vec![ktxid["txid"].as_str().expect("a txid").to_owned()],
+        "found though it is more than a week of blocks deep"
+    );
+}
