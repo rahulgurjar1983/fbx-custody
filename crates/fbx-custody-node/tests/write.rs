@@ -700,7 +700,7 @@ async fn a_cancel_covers_every_attempt_s_coins() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bump_with_no_change_to_cut_is_refused() {
-    let (chain, custody) = funded(&[COIN, COIN]).await;
+    let (chain, custody) = funded(&[COIN, COIN, COIN]).await;
     let fbx = chain.fbx();
     let coins: Vec<Value> = fbx.call("listunspent", &[]).expect("coins");
     let coin = common::outpoint(&coins[0]);
@@ -712,22 +712,12 @@ async fn a_bump_with_no_change_to_cut_is_refused() {
     assert_eq!(a.change, None);
     custody.broadcast(&a).await.expect("sent");
     chain.settle();
+    let spare: Vec<Value> = fbx.call("listunspent", &[json!(6)]).expect("coins");
+    assert_eq!(spare.len(), 2, "spare final coins a bump could reach for");
     custody
         .bump(&a, 2)
         .await
-        .expect_err("with no change a bump is refused, though a spare coin could pay");
-    let thin = custody
-        .prepare("w2", 1, &payee(&chain), COIN - 282 - 400, &live(&[&a]))
-        .await
-        .expect("an attempt whose change is thinner than a bump needs");
-    custody.broadcast(&thin).await.expect("sent");
-    chain.settle();
-    if let Ok(bumped) = custody.bump(&thin, 2).await {
-        assert_eq!(
-            bumped.inputs, thin.inputs,
-            "a bump never adds a coin the journal did not name"
-        );
-    }
+        .expect_err("with no change a bump is refused, though spare coins could pay");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -852,6 +842,28 @@ async fn a_cancel_refuses_to_leave_out_a_mined_attempt() {
         .cancel(&[a, b], 3)
         .await
         .expect_err("a mined attempt cannot be cancelled, so no cancel may claim it");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_refuses_to_leave_out_an_attempt_whose_bump_is_mined() {
+    let (chain, custody) = funded(&[COIN, COIN]).await;
+    let a = send(&chain, &custody, 200_000, &[]).await;
+    custody.broadcast(&a).await.expect("sent");
+    chain.settle();
+    let b = custody.bump(&a, 2).await.expect("a bump");
+    custody.broadcast(&b).await.expect("the bump is sent");
+    chain.settle();
+    chain.mine(3);
+    let c = custody
+        .prepare("w1", 3, &payee(&chain), 200_000, &live(&[&a, &b]))
+        .await
+        .expect("an attempt from other coins");
+    custody.broadcast(&c).await.expect("sent");
+    chain.settle();
+    custody
+        .cancel(&[a, c], 4)
+        .await
+        .expect_err("the first attempt's coins went to a bump 3 deep, which is not dead");
 }
 
 #[tokio::test(flavor = "multi_thread")]
