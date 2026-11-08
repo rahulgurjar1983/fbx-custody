@@ -24,6 +24,7 @@ pub const SCAN_BLOCKS: u64 = 1008;
 const MAX_COINS_WALKED: usize = 256;
 
 const NOT_IN_WALLET: i64 = -5;
+const NO_SUCH_TX: i64 = -5;
 const ALREADY_IN_CHAIN: i64 = -27;
 const MISSING_INPUTS: i64 = -25;
 const REJECTED: i64 = -26;
@@ -68,13 +69,18 @@ struct Input {
 #[derive(Deserialize)]
 struct Output {
     value: f64,
+    #[serde(rename = "scriptPubKey")]
+    script: Script,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+struct Script {
+    hex: String,
+    address: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct WalletTx {
-    confirmations: i64,
-    blockhash: Option<String>,
-    blockheight: Option<u64>,
     decoded: Option<Decoded>,
 }
 
@@ -89,6 +95,30 @@ struct Block {
     hash: String,
     height: u64,
     tx: Vec<Decoded>,
+}
+
+#[derive(Deserialize)]
+struct NodeTx {
+    #[serde(flatten)]
+    decoded: Decoded,
+    #[serde(default)]
+    confirmations: u64,
+    blockhash: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Header {
+    height: u64,
+}
+
+#[derive(Deserialize)]
+struct Index {
+    synced: bool,
+}
+
+#[derive(Deserialize)]
+struct Indexes {
+    txindex: Option<Index>,
 }
 
 #[derive(Deserialize)]
@@ -228,6 +258,37 @@ impl BitcoinNode {
         to_sats("gettransaction", out.value)
     }
 
+    async fn placed(&self, txid: &str) -> Result<Option<NodeTx>, CustodyError> {
+        match self
+            .call::<NodeTx>("getrawtransaction", json!([txid, 1]), false)
+            .await
+        {
+            Ok(tx) => Ok(Some(tx)),
+            Err(CustodyError::Rpc { code, .. }) if code == NO_SUCH_TX => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn height_of(&self, block: &str) -> Result<u64, CustodyError> {
+        let header: Header = self
+            .call("getblockheader", json!([block, true]), false)
+            .await?;
+        Ok(header.height)
+    }
+
+    async fn index_synced(&self) -> Result<(), CustodyError> {
+        let indexes: Indexes = self.call("getindexinfo", json!([]), false).await?;
+        match indexes.txindex {
+            Some(Index { synced: true }) => Ok(()),
+            Some(_) => Err(CustodyError::Chain(
+                "the node's transaction index is still catching up".to_owned(),
+            )),
+            None => Err(CustodyError::Chain(
+                "the node runs without -txindex".to_owned(),
+            )),
+        }
+    }
+
     async fn in_mempool(&self, txid: &str) -> Result<bool, CustodyError> {
         let pool: Vec<String> = self.call("getrawmempool", json!([]), false).await?;
         Ok(pool.iter().any(|t| t == txid))
@@ -277,15 +338,11 @@ impl BitcoinNode {
         Ok(None)
     }
 
-    async fn gone(
-        &self,
-        coin: &Outpoint,
-        not: &str,
-        blocks: &mut BTreeMap<u64, Block>,
-    ) -> Result<Vec<Spender>, CustodyError> {
-        let mut spenders = Vec::new();
+    async fn gone(&self, coins: &[Outpoint], not: &str) -> Result<Vec<Spender>, CustodyError> {
+        let mut blocks = BTreeMap::new();
+        let mut spenders: Vec<Spender> = Vec::new();
         let mut seen = BTreeSet::new();
-        let mut frontier = vec![coin.clone()];
+        let mut frontier = coins.to_vec();
         while let Some(at) = frontier.pop() {
             if !seen.insert(at.clone()) {
                 continue;
@@ -294,27 +351,41 @@ impl BitcoinNode {
                 return Err(CustodyError::Decode {
                     method: "status",
                     detail: format!(
-                        "more than {MAX_COINS_WALKED} coins behind {}:{}; the walk stops rather than guess",
-                        coin.txid, coin.vout
+                        "more than {MAX_COINS_WALKED} coins behind attempt {not}; the walk stops rather than guess"
                     ),
                 });
             }
-            let maker = self.wallet_tx(&at.txid).await?;
-            let in_chain = maker.as_ref().is_some_and(|m| m.confirmations >= 1);
-            let from = match maker.as_ref().and_then(|m| m.blockheight) {
-                Some(h) if in_chain => h,
-                _ => self.tip().await?.saturating_sub(SCAN_BLOCKS),
+            let maker = self.placed(&at.txid).await?;
+            if let Some(NodeTx {
+                confirmations,
+                blockhash: Some(block),
+                ..
+            }) = &maker
+                && *confirmations >= 1
+            {
+                let from = self.height_of(block).await?;
+                if let Some(s) = self.final_spender(&at, from, not, &mut blocks).await?
+                    && !spenders.iter().any(|known| known.txid == s.txid)
+                {
+                    spenders.push(s);
+                }
+                continue;
+            }
+            let decoded = match maker {
+                Some(tx) => tx.decoded,
+                None => self
+                    .wallet_tx(&at.txid)
+                    .await?
+                    .and_then(|w| w.decoded)
+                    .ok_or_else(|| CustodyError::Decode {
+                        method: "status",
+                        detail: format!(
+                            "neither the node nor the wallet can place {}, which made a coin it needs",
+                            at.txid
+                        ),
+                    })?,
             };
-            if let Some(s) = self.final_spender(&at, from, not, blocks).await? {
-                spenders.push(s);
-                continue;
-            }
-            if in_chain {
-                continue;
-            }
-            if let Some(decoded) = maker.as_ref().and_then(|m| m.decoded.as_ref()) {
-                frontier.extend(inputs("gettransaction", decoded)?);
-            }
+            frontier.extend(inputs("getrawtransaction", &decoded)?);
         }
         Ok(spenders)
     }
@@ -349,6 +420,12 @@ impl BitcoinNode {
         amount: u64,
     ) -> Result<Signed, CustodyError> {
         let house = self.house().await?;
+        if to == &house {
+            return Err(CustodyError::Decode {
+                method: "prepare",
+                detail: "a withdrawal may not pay the house's own address".to_owned(),
+            });
+        }
         let options = json!({
             "minconf": FINAL_CONFIRMATIONS,
             "include_unsafe": false,
@@ -401,18 +478,21 @@ impl CustodyWrite for BitcoinNode {
     }
 
     async fn bump(&self, attempt: &Signed, next: u32) -> Result<Signed, CustodyError> {
-        let change = attempt.change.ok_or_else(|| CustodyError::Decode {
+        let refused = |detail: String| CustodyError::Decode {
             method: "psbtbumpfee",
-            detail: format!("{} has no change to pay a higher fee from", attempt.txid),
+            detail,
+        };
+        let change = attempt.change.ok_or_else(|| {
+            refused(format!(
+                "{} has no change to pay a higher fee from",
+                attempt.txid
+            ))
         })?;
-        let tx = self.decode(&attempt.tx).await?;
-        if tx.vsize == 0 {
-            return Err(CustodyError::Decode {
-                method: "decoderawtransaction",
-                detail: format!("{} has no size", attempt.txid),
-            });
+        let before = self.decode(&attempt.tx).await?;
+        if before.vsize == 0 {
+            return Err(refused(format!("{} has no size", attempt.txid)));
         }
-        let rate = attempt.fee.div_ceil(tx.vsize) + FEE_RATE;
+        let rate = attempt.fee.div_ceil(before.vsize) + FEE_RATE;
         let bumped: Bumped = self
             .call(
                 "psbtbumpfee",
@@ -421,13 +501,44 @@ impl CustodyWrite for BitcoinNode {
             )
             .await?;
         let hex = self.sign(bumped.psbt).await?;
+        let after = self.decode(&hex).await?;
+        let change_script = usize::try_from(change)
+            .ok()
+            .and_then(|i| before.vout.get(i))
+            .map(|o| &o.script)
+            .ok_or_else(|| refused(format!("{} has no output {change}", attempt.txid)))?;
+        let changes: Vec<usize> = after
+            .vout
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| &o.script == change_script)
+            .map(|(i, _)| i)
+            .collect();
+        let [new_change] = changes[..] else {
+            return Err(refused("the bump has no single change output".to_owned()));
+        };
+        let others = |tx: &Decoded, skip: &Script| {
+            let mut v: Vec<(String, String)> = tx
+                .vout
+                .iter()
+                .filter(|o| &o.script != skip)
+                .map(|o| (o.script.hex.clone(), format!("{:.8}", o.value)))
+                .collect();
+            v.sort();
+            v
+        };
+        if others(&before, change_script) != others(&after, change_script) {
+            return Err(refused(
+                "the bump changes a payment, not only the change".to_owned(),
+            ));
+        }
         let signed = self
             .signed(
                 &attempt.withdrawal,
                 next,
                 AttemptKind::Bump,
                 hex,
-                Some(change),
+                u32::try_from(new_change).ok(),
             )
             .await?;
         let mut theirs = attempt.inputs.clone();
@@ -435,10 +546,9 @@ impl CustodyWrite for BitcoinNode {
         theirs.sort();
         ours.sort();
         if theirs != ours {
-            return Err(CustodyError::Decode {
-                method: "psbtbumpfee",
-                detail: "the bump does not spend exactly the attempt's coins".to_owned(),
-            });
+            return Err(refused(
+                "the bump does not spend exactly the attempt's coins".to_owned(),
+            ));
         }
         Ok(signed)
     }
@@ -566,39 +676,32 @@ impl CustodyWrite for BitcoinNode {
     }
 
     async fn status(&self, signed: &Signed) -> Result<Status, CustodyError> {
-        if let Some(tx) = self.wallet_tx(&signed.txid).await? {
-            let confirmations = u64::try_from(tx.confirmations).unwrap_or(0);
-            if confirmations >= FINAL_CONFIRMATIONS {
-                let (Some(hash), Some(height)) = (tx.blockhash, tx.blockheight) else {
-                    return Err(CustodyError::Decode {
-                        method: "gettransaction",
-                        detail: format!("a final {} without its block", signed.txid),
+        self.index_synced().await?;
+        if let Some(tx) = self.placed(&signed.txid).await? {
+            if let Some(hash) = tx.blockhash
+                && tx.confirmations >= 1
+            {
+                if tx.confirmations >= FINAL_CONFIRMATIONS {
+                    let height = self.height_of(&hash).await?;
+                    return Ok(Status::Final {
+                        txid: signed.txid.clone(),
+                        block: BlockRef { hash, height },
+                        network_fee: signed.fee,
                     });
-                };
-                return Ok(Status::Final {
-                    txid: signed.txid.clone(),
-                    block: BlockRef { hash, height },
-                    network_fee: signed.fee,
-                });
-            }
-            if confirmations >= 1 {
+                }
                 return Ok(Status::InFlight {
                     txid: signed.txid.clone(),
-                    confirmations,
+                    confirmations: tx.confirmations,
+                });
+            }
+            if self.in_mempool(&signed.txid).await? {
+                return Ok(Status::InFlight {
+                    txid: signed.txid.clone(),
+                    confirmations: 0,
                 });
             }
         }
-        if self.in_mempool(&signed.txid).await? {
-            return Ok(Status::InFlight {
-                txid: signed.txid.clone(),
-                confirmations: 0,
-            });
-        }
-        let mut spenders = Vec::new();
-        let mut blocks = BTreeMap::new();
-        for coin in &signed.inputs {
-            spenders.extend(self.gone(coin, &signed.txid, &mut blocks).await?);
-        }
+        let spenders = self.gone(&signed.inputs, &signed.txid).await?;
         if spenders.is_empty() {
             Ok(Status::NotSent)
         } else {
