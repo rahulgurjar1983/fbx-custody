@@ -560,12 +560,29 @@ impl CustodyWrite for BitcoinNode {
         })?;
         let mut coins = BTreeSet::new();
         for a in attempts {
+            let mut left_out = false;
             for coin in &a.inputs {
                 let out: Value = self
                     .call("gettxout", json!([coin.txid, coin.vout, false]), false)
                     .await?;
-                if !out.is_null() {
+                if out.is_null() {
+                    left_out = true;
+                } else {
                     coins.insert(coin.clone());
+                }
+            }
+            if left_out {
+                match self.status(a).await? {
+                    Status::Dead { .. } | Status::NotSent => {}
+                    other => {
+                        return Err(CustodyError::Decode {
+                            method: "cancel",
+                            detail: format!(
+                                "attempt {} is {other:?}: a cancel cannot replace it, so it may not claim to",
+                                a.attempt
+                            ),
+                        });
+                    }
                 }
             }
         }
