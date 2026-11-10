@@ -374,6 +374,8 @@ async fn a_failed_state_write_broadcasts_nothing_and_a_stopped_node_changes_noth
         chain.mempool().is_empty(),
         "nothing broadcast without the record"
     );
+    drop(d);
+    let mut d = drill(&chain, &dir).await;
     d.record_send("w0", "alice", &chain.miner_address(), 10_000)
         .await
         .expect("recorded");
