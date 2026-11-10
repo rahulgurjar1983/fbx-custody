@@ -67,6 +67,11 @@ def action_problems(action, name):
     runs = action.get("runs") if isinstance(action, dict) else None
     if not isinstance(runs, dict):
         return [f"{name}: no runs"]
+    if str(runs.get("using", "")).lower() == "docker":
+        image = runs.get("image")
+        if not (isinstance(image, str) and image.startswith("docker://") and DIGEST.search(image)):
+            return [f"{name}: Docker action image {image!r} is not a docker:// image pinned to a digest"]
+        return []
     return step_problems(runs.get("steps"), name)
 
 

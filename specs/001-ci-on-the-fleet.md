@@ -18,13 +18,18 @@ fleet the same way (its spec 1f), and this spec follows it.
   systemd service of its own, so one job of this repo runs at a time. m93p-3's fbx-exchange
   runner is stopped (its disk is too slow for fbx-exchange's Compose bounds); this job has no
   such bound, and its time limit is 60 minutes, since the box's first build is cold.
-- The repo keeps its own Cargo and rustup homes and tools under `~/.cache/fbx-custody-ci`, so it
-  never shares a tool with fbx-exchange's runs on the same user.
+- The repo keeps its own Cargo and rustup homes, tools and cache (`XDG_CACHE_HOME`, where
+  `check/bitcoind.sh` keeps Bitcoin Core) under `~/.cache/fbx-custody-ci`, so it never shares a
+  tool with another repo's runs on the same user. `check/bitcoind.sh` keeps the release tarball,
+  checks its pinned SHA-256 on every call and unpacks it again, so a binary changed in the cache
+  is never used; `check/bitcoind_selftest.sh` swaps the binary and changes the tarball to prove
+  it.
 - No step uses a `setup-*` action (they install only builds made for GitHub's images) or a cache
   action (the box keeps the Cargo target; a cache restored across branches would carry one
   branch's files into another's run). Every action is pinned to a full commit SHA and every image
   to a digest. `check/ci_jobs.py` holds these rules for every workflow file and local action,
-  from fbx-exchange; its self-test refuses 22 planted breaches.
+  from fbx-exchange, which also requires a local Docker action's image to be `docker://` with a
+  digest; its self-test refuses 24 planted breaches.
 
 ## 2. The tools
 
@@ -38,9 +43,13 @@ from `taiki-e/install-action` into its own Cargo home, both pinned as before.
 
 ## 3. A cancelled run
 
-`check/ci_cleanup.sh` runs first and again as the last step, `if: always()`. It stops any
-`bitcoind` of this user whose data directory is under `/dev/shm` (the tests' regtest nodes) and
-removes those directories. Nothing else on the box runs `bitcoind` from `/dev/shm`.
+The tests make their regtest nodes under `TEMPDIR_ROOT` (corepc-node's own variable; `/dev/shm`
+when it is unset), and the job sets it to `/dev/shm/fbx-custody-ci`. `check/ci_cleanup.sh` runs
+first and again as the last step, `if: always()`. It stops each process of this user named
+exactly `bitcoind` whose `-datadir` is under `TEMPDIR_ROOT`, then empties that directory. It
+refuses to run without `TEMPDIR_ROOT` or with one outside `/dev/shm/fbx-custody-ci*`, and fails
+if it cannot list processes or a node does not stop. `check/ci_cleanup_selftest.sh` plants a node
+inside and one outside, and checks only the inside one goes.
 
 ## 4. What it trusts
 
@@ -62,8 +71,9 @@ drill's testnet4 node on that box (test coins only, nothing of value).
 ## Done when
 
 1. `python3 check/ci_jobs.py` passes on this repo's workflows and `python3
-   check/ci_jobs_selftest.py` refuses its 22 planted breaches, and the check failed on the hosted
-   workflow before this change.
+   check/ci_jobs_selftest.py` refuses its 24 planted breaches, and the check failed on the hosted
+   workflow before this change; `check/ci_cleanup_selftest.sh` and `check/bitcoind_selftest.sh`
+   pass.
 2. The `check` job of this pull request runs on `fbx-custody-m93p-3` and passes, with every step
    it had before (rustfmt, clippy, docs, lints, Bitcoin Core, tests, cargo-hack, cargo-udeps,
    cargo-audit, cargo-deny).
@@ -72,5 +82,5 @@ drill's testnet4 node on that box (test coins only, nothing of value).
 
 | Claim | Command | Pass |
 |---|---|---|
-| Item 1 | `python3 check/ci_jobs.py && python3 check/ci_jobs_selftest.py` (needs PyYAML) | two `PASS` lines, exit 0 |
+| Item 1 | `python3 check/ci_jobs.py && python3 check/ci_jobs_selftest.py` (needs PyYAML), then `check/ci_cleanup_selftest.sh && check/bitcoind_selftest.sh` | four `PASS` lines, exit 0 |
 | Item 2 | `gh run view <run> --json jobs -q '.jobs[].runnerName'` | `fbx-custody-m93p-3`, conclusion `success` |

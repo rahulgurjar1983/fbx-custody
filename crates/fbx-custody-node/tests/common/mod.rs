@@ -19,7 +19,7 @@ impl Chain {
     pub fn without_index() -> Self {
         let mut conf = Conf::default();
         conf.wallet = Some("miner".to_owned());
-        conf.tmpdir = Some(PathBuf::from("/dev/shm"));
+        conf.tmpdir = Some(regtest_root());
         let node = Node::with_conf(
             std::env::var("BITCOIND_EXE")
                 .expect("BITCOIND_EXE names Bitcoin Core 30.2: eval \"$(check/bitcoind.sh)\""),
@@ -33,7 +33,7 @@ impl Chain {
         let mut conf = Conf::default();
         conf.args.push("-txindex=1");
         conf.wallet = Some("miner".to_owned());
-        conf.tmpdir = Some(PathBuf::from("/dev/shm"));
+        conf.tmpdir = Some(regtest_root());
         let node = Node::with_conf(
             std::env::var("BITCOIND_EXE")
                 .expect("BITCOIND_EXE names Bitcoin Core 30.2: eval \"$(check/bitcoind.sh)\""),
@@ -47,7 +47,7 @@ impl Chain {
         let mut conf = Conf::default();
         conf.args.push("-txindex=1");
         conf.wallet = Some("miner".to_owned());
-        conf.tmpdir = Some(PathBuf::from("/dev/shm"));
+        conf.tmpdir = Some(regtest_root());
         let node = Node::with_conf(
             std::env::var("BITCOIND_EXE")
                 .expect("BITCOIND_EXE names Bitcoin Core 30.2: eval \"$(check/bitcoind.sh)\""),
@@ -375,4 +375,8 @@ impl Chain {
         }
         self.mine(6);
     }
+}
+
+fn regtest_root() -> PathBuf {
+    std::env::var_os("TEMPDIR_ROOT").map_or_else(|| PathBuf::from("/dev/shm"), PathBuf::from)
 }
