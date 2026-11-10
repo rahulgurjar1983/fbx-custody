@@ -581,6 +581,7 @@ impl Drill {
     }
 
     fn save(&self) -> Result<(), DrillError> {
+        self.usable()?;
         let saved = write_state(&self.path, &self.state);
         if saved.is_err() {
             self.broken.store(true, Ordering::SeqCst);
@@ -938,6 +939,7 @@ impl Drill {
     pub async fn report_with(&mut self, mut between: impl FnMut()) -> Result<Report, DrillError> {
         self.usable()?;
         for snapshots in 1..=REPORT_TRIES {
+            self.usable()?;
             let tips = self.raw.call(false, "getchaintips", json!([])).await?;
             let height = self.node.final_height().await.map_err(backend)?;
             let hash = self
