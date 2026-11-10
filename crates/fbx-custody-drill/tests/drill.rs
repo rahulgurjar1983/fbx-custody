@@ -508,6 +508,40 @@ async fn a_drill_whose_state_write_failed_refuses_everything_until_it_is_opened_
 }
 
 #[tokio::test]
+async fn a_report_whose_deposit_save_failed_never_saves_on_its_retry() {
+    let chain = Chain::start();
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut d = drill(&chain, &dir).await;
+    let alice = d.address("alice").await.expect("an address");
+    chain.pay(&alice, 100_000);
+    chain.mine(6);
+    let before = std::fs::read(state_in(&dir)).expect("the state");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).expect("chmod");
+    let mut moved = false;
+    let r = d
+        .report_with(|| {
+            if !moved {
+                moved = true;
+                std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                    .expect("chmod");
+                chain.mine(1);
+            }
+        })
+        .await;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    assert!(moved, "the report reached its retry");
+    assert!(
+        !matches!(&r, Ok(r) if r.reconciled),
+        "not reconciled after a failed write: {r:?}"
+    );
+    assert_eq!(
+        std::fs::read(state_in(&dir)).expect("the state"),
+        before,
+        "nothing written after the failed write"
+    );
+}
+
+#[tokio::test]
 async fn a_deposit_reorganised_out_is_listed_once_as_pending() {
     let chain = Chain::start();
     let dir = tempfile::tempdir().expect("a directory");
