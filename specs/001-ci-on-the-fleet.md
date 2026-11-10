@@ -30,7 +30,7 @@ fleet the same way (its spec 1f), and this spec follows it.
 
 `check/ci_tools.sh` provisions what `setup-python` did, into `~/.cache/fbx-custody-ci`, and
 fails hard on a mismatch or a failed download: uv from its release tarball, checked against a
-pinned SHA-256; Python 3.14.10 through uv; and a virtual environment with PyYAML (for
+pinned SHA-256; Python 3.14.9 through uv (uv 0.13.5, fbx-exchange's pin, has no 3.14.10 build, which `setup-python` gave; `check/lints_deny.py` uses only the standard library); and a virtual environment with PyYAML (for
 `check/ci_jobs.py`) from `check/ci-requirements.txt`, installed with `--require-hashes`. It keeps
 one Cargo target for `main` and one for pull requests, and removes either once it passes 40 GB.
 Rust comes from `dtolnay/rust-toolchain` into the repo's own rustup home, and the Cargo tools

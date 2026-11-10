@@ -14,12 +14,23 @@ concurrency:
 
 jobs:
   check:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    runs-on: [self-hosted, fbx-custody]
+    timeout-minutes: 60
+    env:
+      UV_VERSION: 0.13.5
+      UV_SHA256: f68d291c75783122dad58ab77def0e13f3233f358731db5d6d7e8715603b928f
+      PYTHON_VERSION: 3.14.9
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
+      - name: this repo's own Rust, Cargo and tool homes on the box (spec 1)
+        run: |
+          echo "CARGO_HOME=$HOME/.cache/fbx-custody-ci/cargo" >> "$GITHUB_ENV"
+          echo "RUSTUP_HOME=$HOME/.cache/fbx-custody-ci/rustup" >> "$GITHUB_ENV"
+          echo "$HOME/.cache/fbx-custody-ci/cargo/bin" >> "$GITHUB_PATH"
+      - name: stop what an earlier cancelled run left (spec 1)
+        run: check/ci_cleanup.sh
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.96.0
@@ -27,10 +38,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: nightly-2026-08-04
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
-        with:
-          python-version: 3.14.10
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - name: uv, Python and PyYAML, pinned and hash-checked (spec 1)
+        run: check/ci_tools.sh
+        env:
+          FBX_CI_TARGET: ${{ github.event_name == 'push' && 'main' || 'pr' }}
+      - name: every job runs on the fleet with no setup or cache action (spec 1)
+        run: |
+          python3 check/ci_jobs.py
+          python3 check/ci_jobs_selftest.py
       - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2
         with:
           tool: cargo-audit@0.22.2,cargo-deny@0.20.2,cargo-hack@0.6.46,cargo-udeps@0.1.61
@@ -58,3 +73,6 @@ jobs:
         run: cargo audit --deny warnings
       - name: cargo-deny (one version of each crate, licences, sources)
         run: cargo deny check
+      - name: stop what this run started, even when it was cancelled (spec 1)
+        if: always()
+        run: check/ci_cleanup.sh
