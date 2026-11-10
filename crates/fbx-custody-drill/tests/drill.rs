@@ -467,6 +467,45 @@ async fn a_bump_whose_state_write_fails_broadcasts_nothing() {
 }
 
 #[tokio::test]
+async fn a_drill_whose_state_write_failed_refuses_everything_until_it_is_opened_again() {
+    let chain = Chain::start();
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut d = drill(&chain, &dir).await;
+    let alice = d.address("alice").await.expect("an address");
+    chain.pay(&alice, 100_000);
+    chain.mine(6);
+    d.deposits().await.expect("deposits");
+    let first = d
+        .send("w1", "alice", &chain.miner_address(), 30_000)
+        .await
+        .expect("sent");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).expect("chmod");
+    let failed = d.bump("w1").await;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    failed.expect_err("the bump fails on the state write");
+    d.address("bob")
+        .await
+        .expect_err("an address after a failed write");
+    d.deposits()
+        .await
+        .expect_err("deposits after a failed write");
+    d.status().await.expect_err("status after a failed write");
+    d.report().await.expect_err("a report after a failed write");
+    d.broadcast("w1")
+        .await
+        .expect_err("a broadcast after a failed write");
+    d.send("w2", "alice", &chain.miner_address(), 10_000)
+        .await
+        .expect_err("a send after a failed write");
+    drop(d);
+    let mut d = drill(&chain, &dir).await;
+    let st = d.status().await.expect("status once opened again");
+    assert_eq!(st.len(), 1, "{st:?}");
+    assert_eq!(st[0].txid, first.txid);
+    assert_eq!(chain.mempool(), vec![first.txid]);
+}
+
+#[tokio::test]
 async fn a_deposit_reorganised_out_is_listed_once_as_pending() {
     let chain = Chain::start();
     let dir = tempfile::tempdir().expect("a directory");
