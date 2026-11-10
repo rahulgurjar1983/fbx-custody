@@ -94,6 +94,30 @@ impl Chain {
         self.settle();
     }
 
+    pub fn reconsider(&self, block: &str) {
+        let done: Value = self
+            .node
+            .client
+            .call("reconsiderblock", &[json!(block)])
+            .expect("the block is reconsidered");
+        assert_eq!(done, Value::Null);
+        self.settle();
+    }
+
+    pub fn tip(&self) -> String {
+        self.node
+            .client
+            .call("getbestblockhash", &[])
+            .expect("the tip")
+    }
+
+    pub fn raw_transaction(&self, txid: &str) -> String {
+        self.node
+            .client
+            .call("getrawtransaction", &[json!(txid)])
+            .expect("the transaction")
+    }
+
     pub fn mempool(&self) -> Vec<String> {
         self.node
             .client

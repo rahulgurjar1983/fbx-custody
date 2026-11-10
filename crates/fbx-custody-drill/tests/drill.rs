@@ -476,14 +476,60 @@ async fn a_deposit_reorganised_out_is_listed_once_as_pending() {
     chain.mine(6);
     d.deposits().await.expect("deposits");
     chain.invalidate(&chain.block_of(&txid));
-    let listed = d.deposits().await;
-    let listed = listed.unwrap_or_default();
+    let listed = d
+        .deposits()
+        .await
+        .expect("deposits after the reorganisation");
     let mine: Vec<_> = listed.iter().filter(|l| l.txid == txid).collect();
-    assert!(mine.len() <= 1, "listed once at most: {listed:?}");
-    assert!(
-        mine.iter().all(|l| l.block.is_none()),
-        "not shown final: {listed:?}"
-    );
+    assert_eq!(mine.len(), 1, "listed once: {listed:?}");
+    assert!(mine[0].block.is_none(), "shown pending: {listed:?}");
+}
+
+#[tokio::test]
+async fn a_chain_that_moves_away_and_back_during_the_report_makes_it_start_over() {
+    let chain = Chain::start();
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut d = drill(&chain, &dir).await;
+    let alice = d.address("alice").await.expect("alice");
+    chain.pay(&alice, 50_000);
+    chain.mine(6);
+    let tip = chain.mine(1).remove(0);
+    let mut moved = false;
+    let r = d
+        .report_with(|| {
+            if !moved {
+                moved = true;
+                chain.invalidate(&tip);
+                let away = chain.mine(1).remove(0);
+                chain.invalidate(&away);
+                chain.reconsider(&tip);
+            }
+        })
+        .await
+        .expect("a report");
+    assert_eq!(chain.tip(), tip, "the chain is back where it was");
+    assert_eq!(r.snapshots, 2, "it started over once: {:?}", r.lines);
+    assert!(r.reconciled, "{:?}", r.lines);
+}
+
+#[tokio::test]
+async fn a_drills_debug_output_carries_no_signed_transaction_or_cookie() {
+    let chain = Chain::start();
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut d = drill(&chain, &dir).await;
+    let alice = d.address("alice").await.expect("alice");
+    chain.pay(&alice, 100_000);
+    chain.mine(6);
+    let sent = d
+        .send("w1", "alice", &chain.miner_address(), 30_000)
+        .await
+        .expect("sent");
+    let signed = chain.raw_transaction(&sent.txid);
+    let cookie = std::fs::read_to_string(&chain.node.params.cookie_file).expect("the cookie");
+    let (_, password) = cookie.trim().split_once(':').expect("user:password");
+    let shown = format!("{d:?}");
+    assert!(!shown.contains(&signed), "{shown}");
+    assert!(!shown.contains(password), "{shown}");
 }
 
 #[test]
