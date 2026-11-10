@@ -49,6 +49,8 @@ runs:
 COMPOSITE_PLANTS = {
     "a composite action using setup-python": COMPOSITE_GOOD + f"    - uses: actions/setup-python@{PIN}\n",
     "a composite action using a cache": COMPOSITE_GOOD + f"    - uses: actions/cache@{PIN}\n",
+    "a docker action by tag": "runs:\n  using: docker\n  image: docker://alpine:3.20\n",
+    "a docker action built from a Dockerfile": "runs:\n  using: docker\n  image: Dockerfile\n",
 }
 
 
