@@ -10,6 +10,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bitcoin::hashes::{Hash, sha256};
 use fbx_custody_api::{
@@ -464,6 +465,7 @@ pub struct Drill {
     raw: Raw,
     path: PathBuf,
     state: State,
+    broken: AtomicBool,
     _lock: File,
 }
 
@@ -573,12 +575,27 @@ impl Drill {
             raw,
             path: settings.state.clone(),
             state,
+            broken: AtomicBool::new(false),
             _lock: lock,
         })
     }
 
     fn save(&self) -> Result<(), DrillError> {
-        write_state(&self.path, &self.state)
+        let saved = write_state(&self.path, &self.state);
+        if saved.is_err() {
+            self.broken.store(true, Ordering::SeqCst);
+        }
+        saved
+    }
+
+    fn usable(&self) -> Result<(), DrillError> {
+        if self.broken.load(Ordering::SeqCst) {
+            return Err(DrillError::State(
+                "a state write failed, so the state on disk is unknown; open the drill again"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     /// The tester's deposit address, the same every time.
@@ -588,6 +605,7 @@ impl Drill {
     /// A bad name, a name whose account collides with another tester's, or a node or state
     /// failure.
     pub async fn address(&mut self, tester: &str) -> Result<String, DrillError> {
+        self.usable()?;
         if !name_ok(tester) {
             return Err(DrillError::Refused(format!(
                 "tester {tester:?}: 1 to 32 of a-z, 0-9 and -"
@@ -664,6 +682,7 @@ impl Drill {
     ///
     /// A node or state failure.
     pub async fn deposits(&mut self) -> Result<Vec<DepositLine>, DrillError> {
+        self.usable()?;
         self.refresh().await?;
         let mut out = Vec::new();
         for k in &self.state.deposits {
@@ -733,6 +752,7 @@ impl Drill {
         to: &str,
         satoshis: u64,
     ) -> Result<AttemptLine, DrillError> {
+        self.usable()?;
         if !name_ok(withdrawal) {
             return Err(DrillError::Refused(format!(
                 "withdrawal {withdrawal:?}: 1 to 32 of a-z, 0-9 and -"
@@ -796,6 +816,7 @@ impl Drill {
     ///
     /// No such withdrawal, or a node failure.
     pub async fn broadcast(&mut self, withdrawal: &str) -> Result<AttemptLine, DrillError> {
+        self.usable()?;
         let last = self.last(withdrawal)?;
         let s = signed(withdrawal, &last)?;
         let result = match self.state_of(&s).await? {
@@ -831,6 +852,7 @@ impl Drill {
     /// No such withdrawal, a last attempt that is not in flight unconfirmed, or a node or state
     /// failure; on a state failure nothing is broadcast.
     pub async fn record_bump(&mut self, withdrawal: &str) -> Result<AttemptLine, DrillError> {
+        self.usable()?;
         let last = self.last(withdrawal)?;
         let s = signed(withdrawal, &last)?;
         if self.state_of(&s).await? != AttemptState::InFlight(0) {
@@ -874,6 +896,7 @@ impl Drill {
     ///
     /// A node failure; nothing is guessed.
     pub async fn status(&mut self) -> Result<Vec<StatusLine>, DrillError> {
+        self.usable()?;
         let mut out = Vec::new();
         for (id, w) in &self.state.withdrawals {
             let all: Vec<Signed> = w
@@ -913,6 +936,7 @@ impl Drill {
     ///
     /// A node failure, or a chain that kept moving through every try.
     pub async fn report_with(&mut self, mut between: impl FnMut()) -> Result<Report, DrillError> {
+        self.usable()?;
         for snapshots in 1..=REPORT_TRIES {
             let tips = self.raw.call(false, "getchaintips", json!([])).await?;
             let height = self.node.final_height().await.map_err(backend)?;

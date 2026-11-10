@@ -44,7 +44,8 @@ creates it). It holds the network and the wallet's name it was made for, the tes
 addresses, the deposit cursor and kept deposits, and every withdrawal with every signed attempt.
 A write goes to a temporary file in the same directory, which is synced, renamed over the state,
 and then the directory is synced, so after a crash or a power loss the state is the old one or
-the new one, whole.
+the new one, whole. A write that fails leaves the state on disk unknown (the rename may have
+happened), so the drill then refuses every action until it is opened again and reads the file.
 
 - **Made only for an empty wallet.** With no state file, the drill makes one only if the wallet
   holds nothing and has no transactions; otherwise it refuses, since history it never recorded
@@ -133,7 +134,8 @@ Tests on regtest, as the backend's, through the drill's library functions and it
 9. Restart and failure: after a restart, a send still sees a not-sent attempt's coins as live and
    does not spend them; a send whose state write fails (a read-only directory) broadcasts nothing;
    with the node stopped, `status` and `send` exit 1 and change nothing; a deposit re-mined in a
-   different block after `invalidateblock` is kept once with its new block.
+   different block after `invalidateblock` is kept once with its new block; after a failed state
+   write, every action is refused until the drill is opened again, which reads what is on disk.
 
 ## Verify
 
