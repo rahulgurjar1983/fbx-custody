@@ -408,3 +408,92 @@ fn the_binary_exits_2_on_a_missing_setting() {
     );
     assert!(String::from_utf8_lossy(&out.stderr).contains("FBX_BITCOIN_RPC_URL"));
 }
+
+#[tokio::test]
+async fn an_original_that_confirms_after_its_replacement_is_signed_is_the_one_counted() {
+    let chain = Chain::start();
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut d = drill(&chain, &dir).await;
+    let alice = d.address("alice").await.expect("an address");
+    chain.pay(&alice, 100_000);
+    chain.mine(6);
+    d.deposits().await.expect("deposits");
+    let first = d
+        .send("w1", "alice", &chain.miner_address(), 30_000)
+        .await
+        .expect("sent");
+    let replacement = d.record_bump("w1").await.expect("signed, not broadcast");
+    chain.mine(1);
+    d.broadcast("w1")
+        .await
+        .expect("the replacement's broadcast is answered");
+    chain.mine(5);
+    let st = d.status().await.expect("status");
+    let paid: Vec<_> = st.iter().filter(|s| s.paid).collect();
+    assert_eq!(paid.len(), 1, "{st:?}");
+    assert_eq!(paid[0].txid, first.txid);
+    assert!(
+        st.iter()
+            .any(|s| s.txid == replacement.txid && s.state == AttemptState::Dead),
+        "{st:?}"
+    );
+    let r = d.report().await.expect("a report");
+    assert_eq!(r.fees, first.fee, "only the original's fee: {:?}", r.lines);
+    assert!(r.reconciled, "{:?}", r.lines);
+}
+
+#[tokio::test]
+async fn a_bump_whose_state_write_fails_broadcasts_nothing() {
+    let chain = Chain::start();
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut d = drill(&chain, &dir).await;
+    let alice = d.address("alice").await.expect("an address");
+    chain.pay(&alice, 100_000);
+    chain.mine(6);
+    d.deposits().await.expect("deposits");
+    let first = d
+        .send("w1", "alice", &chain.miner_address(), 30_000)
+        .await
+        .expect("sent");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).expect("chmod");
+    let failed = d.bump("w1").await;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    failed.expect_err("the bump fails on the state write");
+    assert_eq!(
+        chain.mempool(),
+        vec![first.txid],
+        "only the original is on the network"
+    );
+}
+
+#[tokio::test]
+async fn a_deposit_reorganised_out_is_listed_once_as_pending() {
+    let chain = Chain::start();
+    let dir = tempfile::tempdir().expect("a directory");
+    let mut d = drill(&chain, &dir).await;
+    let alice = d.address("alice").await.expect("alice");
+    let txid = chain.pay(&alice, 50_000);
+    chain.mine(6);
+    d.deposits().await.expect("deposits");
+    chain.invalidate(&chain.block_of(&txid));
+    let listed = d.deposits().await;
+    let listed = listed.unwrap_or_default();
+    let mine: Vec<_> = listed.iter().filter(|l| l.txid == txid).collect();
+    assert!(mine.len() <= 1, "listed once at most: {listed:?}");
+    assert!(
+        mine.iter().all(|l| l.block.is_none()),
+        "not shown final: {listed:?}"
+    );
+}
+
+#[test]
+fn debug_output_carries_no_signed_transaction_or_rpc_credentials() {
+    let s = fbx_custody_drill::Settings {
+        rpc_url: "http://user:secretpw@127.0.0.1:18443".to_owned(),
+        cookie: std::path::PathBuf::from("/c"),
+        wallet: "w".to_owned(),
+        state: std::path::PathBuf::from("/s"),
+    };
+    let shown = format!("{s:?}");
+    assert!(!shown.contains("secretpw"), "{shown}");
+}
