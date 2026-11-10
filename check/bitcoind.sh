@@ -7,13 +7,15 @@ dir="${XDG_CACHE_HOME:-$HOME/.cache}/fbx/bitcoin-$version"
 exe="$dir/bitcoin-$version/bin/bitcoind"
 command -v curl >/dev/null || { echo "curl is required" >&2; exit 1; }
 command -v sha256sum >/dev/null || { echo "sha256sum is required" >&2; exit 1; }
-if [ ! -x "$exe" ]; then
-  mkdir -p "$dir"
-  curl -sSfL -o "$dir/$file" "https://bitcoincore.org/bin/bitcoin-core-$version/$file"
-  echo "$sha256  $dir/$file" | sha256sum -c --quiet - \
-    || { rm -f "$dir/$file"; echo "$file does not have the pinned SHA-256" >&2; exit 1; }
-  tar -xzf "$dir/$file" -C "$dir"
-  rm -f "$dir/$file"
+mkdir -p "$dir"
+if [ ! -f "$dir/$file" ]; then
+  curl -sSfL -o "$dir/$file.part" "https://bitcoincore.org/bin/bitcoin-core-$version/$file" \
+    || { rm -f "$dir/$file.part"; echo "could not download $file" >&2; exit 1; }
+  mv "$dir/$file.part" "$dir/$file"
 fi
+echo "$sha256  $dir/$file" | sha256sum -c --quiet - \
+  || { rm -f "$dir/$file"; echo "$file does not have the pinned SHA-256" >&2; exit 1; }
+rm -rf "$dir/bitcoin-$version"
+tar -xzf "$dir/$file" -C "$dir"
 "$exe" -version | head -n 1 | grep -qF "v$version" || { echo "$exe is not Bitcoin Core $version" >&2; exit 1; }
 echo "export BITCOIND_EXE=$exe"
