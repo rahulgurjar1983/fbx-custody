@@ -6,9 +6,10 @@ python="$(command -v python3)" || { echo "python3 is required" >&2; exit 1; }
 work="$(mktemp -d)"
 root="/dev/shm/fbx-custody-ci-selftest-$$"
 outside="/dev/shm/fbx-custody-selftest-outside-$$"
-pids=()
 finish() {
-  kill -KILL "${pids[@]}" 2>/dev/null || true
+  if [ -f "$work/pids" ]; then
+    xargs -r kill -KILL < "$work/pids" 2>/dev/null || true
+  fi
   rm -rf "$work" "$root" "$outside"
 }
 trap finish EXIT
@@ -17,7 +18,7 @@ fails=0
 
 node() {
   "$work/bitcoind" -I -S -c 'import time; time.sleep(600)' "-datadir=$1" </dev/null >/dev/null 2>&1 &
-  pids+=("$!")
+  echo "$!" >> "$work/pids"
   echo "$!"
 }
 
