@@ -2,7 +2,9 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
-python="$(command -v python3)" || { echo "python3 is required" >&2; exit 1; }
+for t in mkfifo cp; do
+  command -v "$t" >/dev/null || { echo "$t is required" >&2; exit 1; }
+done
 work="$(mktemp -d)"
 root="/dev/shm/fbx-custody-ci-selftest-$$"
 outside="/dev/shm/fbx-custody-selftest-outside-$$"
@@ -13,11 +15,12 @@ finish() {
   rm -rf "$work" "$root" "$outside"
 }
 trap finish EXIT
-cp "$python" "$work/bitcoind"
+cp /bin/sh "$work/bitcoind"
+mkfifo "$work/fifo"
 fails=0
 
 node() {
-  "$work/bitcoind" -I -S -c 'import time; time.sleep(600)' "-datadir=$1" </dev/null >/dev/null 2>&1 &
+  "$work/bitcoind" -c 'exec 3<>"$1"; read -r _ <&3' "-datadir=$1" "$work/fifo" </dev/null >/dev/null 2>&1 &
   echo "$!" >> "$work/pids"
   echo "$!"
 }
