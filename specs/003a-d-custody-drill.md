@@ -24,7 +24,7 @@ its last write, so two runs never interleave.
 | Action | What it does | Prints |
 |---|---|---|
 | `address <tester>` | The tester's deposit address. A tester name is 1 to 32 characters of `a-z`, `0-9` and `-`; anything else is refused. The account id is the first 16 bytes of SHA-256 of the name; a second name with the same id is refused. The same name always gets the same address. | `<tester> <address>` |
-| `deposits` | Reads final deposits after the state's cursor, keeps those paid to a tester's address (any other receive, such as the house's change, is not a deposit). A deposit already kept, by its identity, is kept once; if it comes back in a different block (re-mined after a reorganisation), its block is updated and the old one is kept in its history. Lists every kept deposit and every pending one to a tester. | tester, txid, `k`, amount in satoshis, `final at <height> <block>` or `<n> confirmations` |
+| `deposits` | Lists a kept deposit as final only while its block is in the chain (otherwise it shows as pending, once). Reads final deposits after the state's cursor, keeps those paid to a tester's address (any other receive, such as the house's change, is not a deposit). A deposit already kept, by its identity, is kept once; if it comes back in a different block (re-mined after a reorganisation), its block is updated and the old one is kept in its history. Lists every kept deposit and every pending one to a tester. | tester, txid, `k`, amount in satoshis, `final at <height> <block>` or `<n> confirmations` |
 | `send <withdrawal> <tester> <address> <satoshis>` | `<withdrawal>` is the caller's id (1 to 32 of `a-z`, `0-9`, `-`). An id the state already has is refused: a retry never becomes a second payment; `rebroadcast` and `status` handle it. The address must be valid and not the wallet's own (`getaddressinfo` says `ismine`), so no withdrawal pays the drill. It works out the live coins (below), prepares attempt 1, **writes the signed attempt to the state and syncs it to disk before it broadcasts**, then broadcasts. | `<withdrawal> attempt 1 <txid> <broadcast result>` |
 | `bump <withdrawal>` | Refuses unless the withdrawal's last attempt is in flight unconfirmed. Signs a replacement over its coins, writes and syncs it, then broadcasts. | `<withdrawal> attempt <k> <txid> <broadcast result>` |
 | `rebroadcast <withdrawal>` | Broadcasts the same bytes of the withdrawal's last attempt again, if it is not sent; never signs anything new. This is how a crash or an `Unknown` broadcast is resolved. | as above |
@@ -63,7 +63,10 @@ new deposits as `deposits` does and keeps them; the feed reaches at least the sn
 deposit final at it is counted. Everything is judged at that snapshot: an attempt counts as final only if its
 final block is at or below the snapshot height and still in the chain, and the same for a
 deposit. At the end it reads the height and hash again; if either changed, the report starts
-over (at most three times, then exits 1). Over final transactions at the snapshot:
+over (at most three times, then exits 1). A reorganisation away and back between those reads
+could mix what it saw; since every count also needs its block in the chain at the snapshot, a mix
+can only make the report fail, never pass, and it is then run again. Over final transactions at
+the snapshot:
 
 - **in**: the sum of kept deposits whose block is still in the chain. A kept deposit whose block
   is not (a reorganisation deeper than finality) is listed as displaced, and the report is

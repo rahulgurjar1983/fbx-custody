@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 const REPORT_TRIES: u32 = 3;
 
 /// Where the drill finds its node, wallet and state.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Settings {
     /// The node's RPC URL; its host must be localhost.
     pub rpc_url: String,
@@ -33,6 +33,30 @@ pub struct Settings {
     pub wallet: String,
     /// The drill's state file.
     pub state: PathBuf,
+}
+
+fn redacted(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(mut u) => {
+            if !u.username().is_empty() || u.password().is_some() {
+                let _ = u.set_username("");
+                let _ = u.set_password(None);
+            }
+            u.to_string()
+        }
+        Err(_) => "an unparsable URL".to_owned(),
+    }
+}
+
+impl fmt::Debug for Settings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Settings")
+            .field("rpc_url", &redacted(&self.rpc_url))
+            .field("cookie", &self.cookie)
+            .field("wallet", &self.wallet)
+            .field("state", &self.state)
+            .finish()
+    }
 }
 
 impl Settings {
@@ -330,11 +354,12 @@ fn result_text(b: &Broadcast) -> String {
 
 fn local_host(url: &str) -> Result<(), DrillError> {
     let parsed = reqwest::Url::parse(url)
-        .map_err(|e| DrillError::Setting(format!("FBX_BITCOIN_RPC_URL {url}: {e}")))?;
+        .map_err(|e| DrillError::Setting(format!("FBX_BITCOIN_RPC_URL: {e}")))?;
     match parsed.host_str() {
         Some("127.0.0.1" | "localhost" | "[::1]" | "::1") => Ok(()),
         _ => Err(DrillError::Setting(format!(
-            "FBX_BITCOIN_RPC_URL {url}: the node's RPC must be on localhost"
+            "FBX_BITCOIN_RPC_URL {}: the node's RPC must be on localhost",
+            redacted(url)
         ))),
     }
 }
@@ -350,7 +375,7 @@ struct Raw {
 impl fmt::Debug for Raw {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Raw")
-            .field("url", &self.url)
+            .field("url", &redacted(&self.url))
             .field("wallet", &self.wallet)
             .finish_non_exhaustive()
     }
@@ -409,10 +434,14 @@ fn write_state(path: &Path, state: &State) -> Result<(), DrillError> {
     let mut temp = path.as_os_str().to_owned();
     temp.push(".tmp");
     let temp = PathBuf::from(temp);
+    match std::fs::remove_file(&temp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(state_err(e)),
+    }
     let mut f = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(&temp)
         .map_err(state_err)?;
@@ -430,13 +459,23 @@ fn write_state(path: &Path, state: &State) -> Result<(), DrillError> {
 }
 
 /// The drill, holding its state file's lock until it is dropped.
-#[derive(Debug)]
 pub struct Drill {
     node: BitcoinNode,
     raw: Raw,
     path: PathBuf,
     state: State,
     _lock: File,
+}
+
+impl fmt::Debug for Drill {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Drill")
+            .field("path", &self.path)
+            .field("wallet", &self.state.wallet)
+            .field("testers", &self.state.testers.len())
+            .field("withdrawals", &self.state.withdrawals.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Drill {
@@ -626,19 +665,19 @@ impl Drill {
     /// A node or state failure.
     pub async fn deposits(&mut self) -> Result<Vec<DepositLine>, DrillError> {
         self.refresh().await?;
-        let mut out: Vec<DepositLine> = self
-            .state
-            .deposits
-            .iter()
-            .map(|k| DepositLine {
-                tester: k.tester.clone(),
-                txid: k.txid.clone(),
-                k: k.k,
-                amount: k.amount,
-                block: Some((k.height, k.block.clone())),
-                confirmations: 0,
-            })
-            .collect();
+        let mut out = Vec::new();
+        for k in &self.state.deposits {
+            if self.node.in_chain(&k.block).await.map_err(backend)? {
+                out.push(DepositLine {
+                    tester: k.tester.clone(),
+                    txid: k.txid.clone(),
+                    k: k.k,
+                    amount: k.amount,
+                    block: Some((k.height, k.block.clone())),
+                    confirmations: 0,
+                });
+            }
+        }
         for p in self.node.pending().await.map_err(backend)? {
             if let Some(tester) = self.tester_at(p.identity.to.as_str()) {
                 out.push(DepositLine {
@@ -784,14 +823,14 @@ impl Drill {
         self.broadcast(withdrawal).await
     }
 
-    /// Signs a replacement of the withdrawal's last attempt with a higher fee, writes it, then
-    /// broadcasts it.
+    /// Signs a replacement of the withdrawal's last attempt with a higher fee and writes it to the
+    /// state, without broadcasting.
     ///
     /// # Errors
     ///
     /// No such withdrawal, a last attempt that is not in flight unconfirmed, or a node or state
-    /// failure.
-    pub async fn bump(&mut self, withdrawal: &str) -> Result<AttemptLine, DrillError> {
+    /// failure; on a state failure nothing is broadcast.
+    pub async fn record_bump(&mut self, withdrawal: &str) -> Result<AttemptLine, DrillError> {
         let last = self.last(withdrawal)?;
         let s = signed(withdrawal, &last)?;
         if self.state_of(&s).await? != AttemptState::InFlight(0) {
@@ -805,9 +844,9 @@ impl Drill {
             .checked_add(1)
             .ok_or_else(|| DrillError::Refused("too many attempts".to_owned()))?;
         let bumped = self.node.bump(&s, next).await.map_err(backend)?;
-        let kept = stored(&bumped);
+        let kept_line = stored(&bumped);
         if let Some(w) = self.state.withdrawals.get_mut(withdrawal) {
-            w.attempts.push(kept);
+            w.attempts.push(kept_line.clone());
         }
         if let Err(e) = self.save() {
             if let Some(w) = self.state.withdrawals.get_mut(withdrawal) {
@@ -815,6 +854,17 @@ impl Drill {
             }
             return Err(e);
         }
+        Ok(line(withdrawal, &kept_line, None))
+    }
+
+    /// Signs a replacement of the withdrawal's last attempt with a higher fee, writes it, then
+    /// broadcasts it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Drill::record_bump`] and [`Drill::broadcast`].
+    pub async fn bump(&mut self, withdrawal: &str) -> Result<AttemptLine, DrillError> {
+        self.record_bump(withdrawal).await?;
         self.broadcast(withdrawal).await
     }
 

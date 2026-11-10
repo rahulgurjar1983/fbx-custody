@@ -26,4 +26,4 @@ reconciliation of what the wallet holds against what moved. It never runs in pro
   (an empty wallet the first time) and `FBX_DRILL_STATE` (its owner-only state file).
 - Actions: `address <tester>`, `deposits`, `send <withdrawal> <tester> <address> <satoshis>`,
   `bump <withdrawal>`, `rebroadcast <withdrawal>`, `status`, `report`.
-- Verify: `eval "$(check/bitcoind.sh)"`, then `cargo test --locked -p fbx-custody-drill`: 15 passed.
+- Verify: `eval "$(check/bitcoind.sh)"`, then `cargo test --locked -p fbx-custody-drill`: 19 passed.
