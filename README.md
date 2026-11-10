@@ -15,3 +15,15 @@ with no `setup-*` or cache action, its own Cargo and rustup homes under
   four `PASS` lines, the second refusing 24 planted breaches.
 - Tests make their regtest nodes under `TEMPDIR_ROOT` (default `/dev/shm`); CI sets it to
   `/dev/shm/fbx-custody-ci`.
+
+## The custody drill (spec 3a-D, certification only)
+
+`fbx-custody-drill` runs the node backend on testnet4 or regtest for testers: a deposit address
+per tester, their final deposits, withdrawals recorded before they are broadcast, fee bumps, and a
+reconciliation of what the wallet holds against what moved. It never runs in production.
+
+- Settings: `FBX_BITCOIN_RPC_URL` (localhost only), `FBX_BITCOIN_RPC_COOKIE`, `FBX_BITCOIN_WALLET`
+  (an empty wallet the first time) and `FBX_DRILL_STATE` (its owner-only state file).
+- Actions: `address <tester>`, `deposits`, `send <withdrawal> <tester> <address> <satoshis>`,
+  `bump <withdrawal>`, `rebroadcast <withdrawal>`, `status`, `report`.
+- Verify: `eval "$(check/bitcoind.sh)"`, then `cargo test --locked -p fbx-custody-drill`: 23 passed.

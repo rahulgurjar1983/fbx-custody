@@ -1,0 +1,24 @@
+[package]
+name = "fbx-custody-drill"
+description = "A certification-only drill of FBX custody's node backend on Bitcoin testnet4: deposit addresses, sends, bumps and a reconciliation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fbx-custody-api = { path = "../fbx-custody-api" }
+fbx-custody-node = { path = "../fbx-custody-node" }
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+bitcoin = { version = "0.32", default-features = false, features = ["std", "serde"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs"] }
+
+[dev-dependencies]
+corepc-node = { version = "0.12", features = ["30_2"] }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
