@@ -914,6 +914,7 @@ impl Drill {
     /// A node failure, or a chain that kept moving through every try.
     pub async fn report_with(&mut self, mut between: impl FnMut()) -> Result<Report, DrillError> {
         for snapshots in 1..=REPORT_TRIES {
+            let tips = self.raw.call(false, "getchaintips", json!([])).await?;
             let height = self.node.final_height().await.map_err(backend)?;
             let hash = self
                 .raw
@@ -928,9 +929,7 @@ impl Drill {
             let (inn, displaced) = self.count_deposits(height, &mut lines).await?;
             let (out, fees, double_paid) = self.count_withdrawals(height, &mut lines).await?;
             let held = self.node.balance(height).await.map_err(backend)?;
-            let again = self.node.final_height().await.map_err(backend)?;
-            let hash_again = self.raw.call(false, "getblockhash", json!([again])).await?;
-            if again != height || hash_again != hash {
+            if self.raw.call(false, "getchaintips", json!([])).await? != tips {
                 continue;
             }
             let expected = i128::from(inn) - i128::from(out) - i128::from(fees);

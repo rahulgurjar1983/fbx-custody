@@ -1,6 +1,6 @@
 # Spec 3a-D: the custody drill, a testnet4 demonstration of the node backend
 
-Status: draft 4 (tier A: it moves coins, test coins only), after three Codex rounds. From the 12-hour certification plan
+Status: draft 5 (tier A: it moves coins, test coins only), after four Codex rounds. From the 12-hour certification plan
 of 10 Nov (Claude Doc, tab "Certify in 12 hours", section 2). Certification only: it serves
 testnet4 and regtest, as the backend does, and nothing in production ever runs it.
 
@@ -11,7 +11,9 @@ balances (spec 3a's exchange side, days away). The node backend (3a-1, 3a-2) alr
 deposit addresses, sees final deposits, and signs, sends, bumps and checks withdrawals; nothing
 runs it outside its tests. This is the smallest tool that does, with a reconciliation a tester
 can add up. It is a demonstration of the backend, not the custody service: there is no ledger
-and no journal, so it keep## The command
+and no journal, so it keeps only what the reconciliation needs.
+
+## The command
 
 `fbx-custody-drill <action>` in a new crate `crates/fbx-custody-drill`. It reads
 `FBX_BITCOIN_RPC_URL` (the node's RPC, parsed as a URL: its host must be `127.0.0.1`, `[::1]` or
@@ -58,15 +60,16 @@ the new one, whole.
 
 ## The reconciliation
 
-`report` first takes a snapshot: the final height and the hash of the block at it. It then reads
-new deposits as `deposits` does and keeps them; the feed reaches at least the snapshot, so every
-deposit final at it is counted. Everything is judged at that snapshot: an attempt counts as final only if its
-final block is at or below the snapshot height and still in the chain, and the same for a
-deposit. At the end it reads the height and hash again; if either changed, the report starts
-over (at most three times, then exits 1). A reorganisation away and back between those reads
-could mix what it saw; since every count also needs its block in the chain at the snapshot, a mix
-can only make the report fail, never pass, and it is then run again. Over final transactions at
-the snapshot:
+`report` first reads the node's chain tips (`getchaintips`: every branch the node knows, with
+its tip and status), then takes a snapshot: the final height and the hash of the block at it. It
+then reads new deposits as `deposits` does and keeps them; the feed reaches at least the snapshot,
+so every deposit final at it is counted. Everything is judged at that snapshot: an attempt counts
+as final only if its final block is at or below the snapshot height and still in the chain, and
+the same for a deposit. At the end it reads the chain tips again; if they changed, the report
+starts over (at most three times, then exits 1). Any block the node learns of, on any branch,
+changes a tip, and a branch the node left stays listed, so a chain that moves away and back
+during the report also starts it over: every read in a report that is kept saw one chain. Over
+final transactions at the snapshot:
 
 - **in**: the sum of kept deposits whose block is still in the chain. A kept deposit whose block
   is not (a reorganisation deeper than finality) is listed as displaced, and the report is
@@ -83,9 +86,6 @@ wallet's, so it nets out of `held` and appears in no total; unconfirmed change i
 until final, and neither is its attempt's fee, so both sides wait for the same block. Sends to
 the drill's own addresses are refused, so no withdrawal pays the wallet. A coin that reaches the
 wallet outside a tester's address shows as a mismatch, which is what the check is for.
-
-hat the
-check is for.
 
 ## What it is not
 
@@ -125,7 +125,8 @@ Tests on regtest, as the backend's, through the drill's library functions and it
    setting exits 2; an RPC URL whose host is not localhost is refused; two runs at once never
    interleave: the second waits for the lock while the first writes and renames its state.
 8. The report's snapshot: a block mined between the report's first and last reads makes it start
-   over, and it then reconciles; a send to another of the wallet's own addresses is refused.
+   over, and it then reconciles, and so does a chain that moves to another branch and back to the
+   same tip; a send to another of the wallet's own addresses is refused.
 9. Restart and failure: after a restart, a send still sees a not-sent attempt's coins as live and
    does not spend them; a send whose state write fails (a read-only directory) broadcasts nothing;
    with the node stopped, `status` and `send` exit 1 and change nothing; a deposit re-mined in a
