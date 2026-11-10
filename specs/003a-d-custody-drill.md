@@ -68,8 +68,11 @@ as final only if its final block is at or below the snapshot height and still in
 the same for a deposit. At the end it reads the chain tips again; if they changed, the report
 starts over (at most three times, then exits 1). Any block the node learns of, on any branch,
 changes a tip, and a branch the node left stays listed, so a chain that moves away and back
-during the report also starts it over: every read in a report that is kept saw one chain. Over
-final transactions at the snapshot:
+during the report also starts it over: every read in a report that is kept saw one chain. A node
+leaves its branch on its own only for a branch with more work, which takes a new block. The
+report trusts its node's operator, who can also switch between known branches with no new block
+(`invalidateblock`, `reconsiderblock`, `preciousblock`), and who holds the state file too; it checks
+the backend and the bookkeeping, not that operator. Over final transactions at the snapshot:
 
 - **in**: the sum of kept deposits whose block is still in the chain. A kept deposit whose block
   is not (a reorganisation deeper than finality) is listed as displaced, and the report is
