@@ -12,7 +12,7 @@ with no `setup-*` or cache action, its own Cargo and rustup homes under
 
 - Verify: `python3 check/ci_jobs.py && python3 check/ci_jobs_selftest.py` (needs PyYAML, which
   `check/ci_tools.sh` provides), then `check/ci_cleanup_selftest.sh && check/bitcoind_selftest.sh`:
-  four `PASS` lines, the second refusing 24 planted breaches.
+  four `PASS` lines.
 - Tests make their regtest nodes under `TEMPDIR_ROOT` (default `/dev/shm`); CI sets it to
   `/dev/shm/fbx-custody-ci`.
 
@@ -26,4 +26,6 @@ reconciliation of what the wallet holds against what moved. It never runs in pro
   (an empty wallet the first time) and `FBX_DRILL_STATE` (its owner-only state file).
 - Actions: `address <tester>`, `deposits`, `send <withdrawal> <tester> <address> <satoshis>`,
   `bump <withdrawal>`, `rebroadcast <withdrawal>`, `status`, `report`.
-- Verify: `eval "$(check/bitcoind.sh)"`, then `cargo test --locked -p fbx-custody-drill`: 23 passed.
+- Verify: `eval "$(check/bitcoind.sh)"`, then `cargo test --workspace --locked 2>&1 | tee test.log`, then
+  `python3 check/test_inventory.py test.log`: `PASS`, with every test binary's count (CI writes the same
+  table to its job summary).
