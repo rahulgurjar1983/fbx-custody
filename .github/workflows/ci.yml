@@ -48,6 +48,7 @@ jobs:
         run: |
           python3 check/ci_jobs.py
           python3 check/ci_jobs_selftest.py
+          python3 check/test_inventory_selftest.py
       - name: the cleanup touches only this run's regtest nodes (spec 1)
         run: check/ci_cleanup_selftest.sh
       - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2
@@ -68,8 +69,11 @@ jobs:
           out="$(check/bitcoind.sh)"
           echo "${out#export }" >> "$GITHUB_ENV"
           check/bitcoind_selftest.sh
-      - name: test (against Bitcoin Core 30.2 on regtest)
-        run: cargo +1.96.0 test --workspace --locked
+      - name: test (against Bitcoin Core 30.2 on regtest), every binary reported and nothing failed, ignored or filtered out
+        run: |
+          set -o pipefail
+          cargo +1.96.0 test --workspace --locked 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"
+          python3 check/test_inventory.py "$RUNNER_TEMP/cargo-test.log" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: cargo-hack
         run: cargo +1.96.0 hack check --workspace --each-feature --locked
       - name: cargo-udeps
