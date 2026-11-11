@@ -71,6 +71,7 @@ jobs:
           check/bitcoind_selftest.sh
       - name: test (against Bitcoin Core 30.2 on regtest), every binary reported and nothing failed, ignored or filtered out
         run: |
+          set -o pipefail
           cargo +1.96.0 test --workspace --locked 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"
           python3 check/test_inventory.py "$RUNNER_TEMP/cargo-test.log" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: cargo-hack
