@@ -22,7 +22,8 @@ impl Anvil {
     pub async fn start() -> Self {
         let exe = std::env::var_os("ANVIL_EXE")
             .expect("ANVIL_EXE is required: eval \"$(check/anvil.sh)\"");
-        let mut child = Command::new(exe)
+        let rpc = Rpc::new(String::new());
+        let child = Command::new(exe)
             .args([
                 "--host",
                 "127.0.0.1",
@@ -37,7 +38,8 @@ impl Anvil {
             .stderr(Stdio::null())
             .spawn()
             .expect("start anvil");
-        let stdout = child.stdout.take().expect("anvil's standard output");
+        let mut anvil = Self { child, rpc };
+        let stdout = anvil.child.stdout.take().expect("anvil's standard output");
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut reader = std::io::BufReader::new(stdout);
@@ -52,13 +54,9 @@ impl Anvil {
             let _ = std::io::copy(&mut reader, &mut std::io::sink());
         });
         let Ok(address) = receiver.recv_timeout(ANVIL_START) else {
-            let _ = child.kill();
             panic!("anvil did not report the address it listens on");
         };
-        let mut anvil = Self {
-            child,
-            rpc: Rpc::new(format!("http://{address}")),
-        };
+        anvil.rpc.url = format!("http://{address}");
         for _ in 0..100 {
             if let Some(status) = anvil.child.try_wait().expect("check anvil process") {
                 panic!("anvil exited during startup: {status}");
