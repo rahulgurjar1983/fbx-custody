@@ -1,6 +1,6 @@
 # Spec 3b: Ethereum USDT custody
 
-Status: draft, 2026-11-13. Slice 7 of Rahul's approved pilot plan. Risk tier A. This designs spec 3 phase 3b and the Ethereum parts of exchange spec 1m. Spec 1m remains a draft at gate 1. Mainnet use waits for its approval and controls.
+Status: draft, 2026-11-13. Slice 7 of Rahul's approved pilot plan. Risk tier A. This designs spec 3 phase 3b and the Ethereum parts of exchange spec 1m. Spec 1m was approved at gate 1 on 2026-11-13. Mainnet use waits for its funding gates and controls.
 
 ## What it adds
 
@@ -12,7 +12,7 @@ The service holds the lease and reconstructs state from the exchange journal. Pr
 
 ## Keys and addresses
 
-The service derives keys from a BIP-39 seed at `m/44'/60'/0'/0/<index>`. The seed is an SSM SecureString protected by KMS, as in 1m. Alloy derives and signs locally. Never send seed or private keys to a provider.
+The service derives keys from a BIP-39 seed at `m/44'/60'/0'/0/<index>`. The seed is an SSM SecureString protected by KMS, as in 1m. The service derives with the BIP-32 and secp256k1 code the custody workspace already has (the `bitcoin` crate) and signs locally. Never send seed or private keys to a provider.
 
 Spec 1m wins: index 0 is the house on each Ethereum network. Account indices start at 1. The exchange owns allocation. Its `address_requests` read supplies the index the writer will take; the backend only derives that index and keeps no counter. Replay requires each new account `deposit_address` to use the next unused index on that network, starting at 1, and refuses index 0, reuse, collisions and changed assignments. The writer serializes requests; stale proposed indices are refused and reread. Repeats return the recorded address. Verify derivation on restore. Back up and restore the seed under 1m before funding.
 
@@ -108,13 +108,13 @@ fn address(&self, account: AccountId, index: u32) -> impl Future<Output = Result
 fn final_height(&self) -> impl Future<Output = Result<BlockRef, CustodyError>> + Send;
 fn in_chain(&self, height: u64, hash: &str) -> impl Future<Output = Result<bool, CustodyError>> + Send;
 fn holdings(&self) -> impl Future<Output = Result<Holdings, CustodyError>> + Send;
-fn origin(&self, deposit: &Deposit) -> impl Future<Output = Result<Vec<Address>, CustodyError>> + Send;
+fn origin(&self, deposit: &Deposit) -> impl Future<Output = Result<Vec<Option<Address>>, CustodyError>> + Send;
 fn plan(&self, operation: &str, attempt: u32, to: &Address, amount: u128, live: &[Terms]) -> impl Future<Output = Result<Terms, CustodyError>> + Send;
 fn sign(&self, terms: &Terms, replaces: &[Signed], fee_cap: u128) -> impl Future<Output = Result<Signed, CustodyError>> + Send;
 fn spenders(&self, reserved: &Reservation) -> impl Future<Output = Result<Vec<Spender>, CustodyError>> + Send;
 ```
 
-`Terms` retains 3a-3's withdrawal/operation id, attempt, kind, destination, amount and `reserved`. `Reservation` has `Bitcoin { outpoints, fee }` and `Ethereum { sender, nonce, fee_bound }` arms. Ethereum terms also carry chain id, `to`, ETH value, calldata, gas limit, max fee per gas and max priority fee per gas; `fee_bound` is checked `gas_limit × max_fee_per_gas` and is the authorized `network_fee` bound. `Signed` carries the same rail arm and terms, transaction bytes and txid. `plan_bump` and `plan_cancel` return `Terms`; `sign` verifies every field and replacement fee rules before signing. `spenders` accepts authorized-only reservations as well as signed ones. `Status::Final` adds `outcome` (`Succeeded` or `Reverted` for Ethereum) and actual `network_fee` (`gas_used × effective_gas_price`); Bitcoin returns `Succeeded` and its existing fixed fee. `Holdings` carries the cut, per-address final amounts and pending views. `origin` is sorted and distinct.
+`Terms` retains 3a-3's withdrawal/operation id, attempt, kind, destination, amount and `reserved`. `Reservation` has `Bitcoin { outpoints, fee }` and `Ethereum { sender, nonce, fee_bound }` arms. Ethereum terms also carry chain id, `to`, ETH value, calldata, gas limit, max fee per gas and max priority fee per gas; `fee_bound` is checked `gas_limit × max_fee_per_gas` and is the authorized `network_fee` bound. `Signed` carries the same rail arm and terms, transaction bytes and txid. `plan_bump` and `plan_cancel` return `Terms`; `sign` verifies every field and replacement fee rules before signing. `spenders` accepts authorized-only reservations as well as signed ones. `Status::Final` adds `outcome` (`Succeeded` or `Reverted` for Ethereum) and actual `network_fee` (`gas_used × effective_gas_price`); Bitcoin returns `Succeeded` and its existing fixed fee. `Holdings` carries the cut, per-address final amounts and pending views. `origin` is sorted and distinct; `None` is an input with no address form (Bitcoin only, spec 1c's `null` origin), and the Ethereum backend never returns it.
 
 Bitcoin `final_height` returns its existing final height and the canonical hash at that height. Bitcoin `in_chain` checks the supplied hash at the supplied height, including deep blocks; unknown blocks remain errors. Bitcoin `address` ignores the new index and retains its existing account derivation. Its outpoint locks, fee, signing and existing tests retain their behavior. Use `u128` for ledger amounts and fees in the shared interface, with checked conversion from 256-bit RPC values. Bitcoin widens its current `u64` values losslessly; refuse values outside the journal's bounds.
 
@@ -122,7 +122,8 @@ Bitcoin `final_height` returns its existing final height and the canonical hash 
 
 | Need | Considered | Choice |
 | --- | --- | --- |
-| Rust Ethereum RPC, ABI and signing | Alloy, ethers-rs, web3 libraries | Alloy. Spec 1m selects it; its typed transactions and signing avoid hand-written encoding. Ethers-rs and Rust web3 add a second stack without a pilot benefit. |
+| Rust Ethereum types, encoding and signing | Alloy (meta-crate, or sub-crates), ethers-rs, web3 libraries | Alloy, narrow: `alloy-primitives` (addresses, EIP-55, U256, Keccak-256) and `alloy-rlp` (RLP), default features off. Measured 2026-11-14 against this workspace's lockfile (123 crates, `deny.toml` refuses duplicate versions): the `alloy` 2.5.0 meta-crate with signer, consensus and RPC types gives 390 crates and duplicate versions of a dozen crates (base64, digest, sha3, syn, thiserror, secp256k1 and more); `alloy-consensus` plus `alloy-signer-local` gives 375; the narrow set gives 315 with two new duplicates, `syn` 2 and 3 and `secp256k1` 0.29 and 0.31, each a `deny.toml` skip with this reason. The EIP-1559 envelope (its fields, signing hash and the y-parity signature over it) is written here, about a hundred lines, and is proved three ways: anvil accepts and mines it, the txid it computes equals the node's, and spec 1m step 0's independent Python parser decodes the vectors. Ethers-rs is unmaintained in favour of Alloy; web3 crates add a second stack. |
+| JSON-RPC client | `alloy-provider`, `jsonrpsee`, the workspace's `reqwest` | The workspace's `reqwest` 0.13 (already used for Bitcoin Core RPC) with typed request and answer structs: the paired-provider rules (agreement, pagination, bounds) are ours either way, and `alloy-provider` brings the full Alloy tree. |
 | Sweep mechanism | Existing sweeper contracts, EOAs | EOAs derived from the seed. They need gas top-ups but require no deployed sweep contract or contract custody assumptions. Existing contracts add deployment, audit and compatibility risks with Tether. |
 | Chain data | Own node, hosted RPC | Two independent hosted providers, as 1m requires. Both must provide the required historical state and logs. Traces are optional. |
 
@@ -178,7 +179,7 @@ Each row names the Tests first tests it turns green. Dependencies include the pr
 
 | Slice | Builds | Tests first | Needs |
 | --- | --- | --- | --- |
-| 7a | Harness, capped test token and reproducible artifact. Pin Foundry v1.9.0 anvil and forge from the release tarball; new `check/anvil.sh` verifies SHA-256 in the style of `check/bitcoind.sh`. Alloy 2.5.0 from crates.io has default features off. Static solc only proves the checked-in artifact reproducible; the reviewer pins it in 7a. | `mint_stops_at_the_cap` | No format amendment; no provider accounts |
+| 7a | Harness, capped test token and reproducible artifact. Pin Foundry v1.9.0 anvil and forge from `foundry_v1.9.0_linux_amd64.tar.gz` (SHA-256 `8d17599b42e3139f1a9c171be3798c4ed8e743ae17b84cc3435e57bf2a51ae99`); new `check/anvil.sh` verifies it in the style of `check/bitcoind.sh`. `alloy-primitives` 1.7.3 and `alloy-rlp` 0.3.17, default features off (Build or buy). Solc v0.8.38 `solc-static-linux` (SHA-256 `65c3180a336eabb6bdc4bbd49cc405aeb233976964ae6c11fba2a6c8be8f3243`) only proves the checked-in artifact reproducible; forge is pointed at it and never downloads a compiler. | `mint_stops_at_the_cap` | No format amendment; no provider accounts |
 | 7b | Pure index derivation and address validation | `derivation_uses_supplied_index` | No format amendment; anvil |
 | 7c | Paired RPC, finality, block identity and fault proxy | `in_chain_detects_a_deep_reorg`, `provider_disagreement_pauses_the_rail`, `missing_provider_data_stops_progress` | No format amendment; anvil |
 | 7d | Address requests and journal bindings, startup checks and provider spike integration | `addresses_survive_concurrency_and_restore`, `wrong_chain_or_contract_cannot_start`, `account_index_zero_and_gaps_are_refused`, `provider_pin_matches_spec_1m` | Format gate, 1o and 1c amendments, owner provider accounts and spike |
