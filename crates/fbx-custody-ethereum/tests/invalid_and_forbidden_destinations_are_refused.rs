@@ -3,7 +3,7 @@
 use fbx_custody_ethereum::validate_withdrawal_address;
 
 #[test]
-fn address_validation() {
+fn invalid_and_forbidden_destinations_are_refused() {
     let contract = "0x1111111111111111111111111111111111111111";
     let ours = ["0x2222222222222222222222222222222222222222"];
     for address in [
