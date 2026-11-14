@@ -19,6 +19,7 @@ pub enum Fault {
     Drop(&'static str),
     Rewrite(&'static str, Value),
     Stale(Value),
+    RewriteTag(&'static str, Value),
 }
 
 pub struct Proxy {
@@ -102,6 +103,19 @@ fn serve(mut stream: TcpStream, upstream: &str, fault: &Mutex<Fault>) {
         Fault::Drop(m) if *m == method => return,
         Fault::Delay(m, duration) if *m == method => thread::sleep(*duration),
         Fault::Stale(value) if method == "eth_getBlockByNumber" && body["params"][0] != "0x0" => {
+            let body =
+                serde_json::json!({"jsonrpc":"2.0", "id":body["id"], "result":value}).to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            return;
+        }
+        Fault::RewriteTag(tag, value)
+            if method == "eth_getBlockByNumber" && body["params"][0] == *tag =>
+        {
             let body =
                 serde_json::json!({"jsonrpc":"2.0", "id":body["id"], "result":value}).to_string();
             let _ = write!(

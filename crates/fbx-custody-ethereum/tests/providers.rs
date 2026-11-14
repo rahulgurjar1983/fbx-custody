@@ -18,6 +18,7 @@ async fn setup() -> (Anvil, Proxy, PairedReader) {
         Duration::from_millis(200),
         Finality::Depth(3),
         Duration::from_mins(30),
+        Duration::from_secs(10),
     );
     (node, proxy, pair)
 }
@@ -125,6 +126,93 @@ async fn missing_provider_data_stops_progress() {
     assert!(matches!(
         pair.final_height().await,
         Err(PairError::Unavailable { .. })
+    ));
+    proxy.set(Fault::None);
+    pair.final_height().await.unwrap();
+    assert!(!pair.paused());
+}
+
+#[tokio::test]
+async fn conflicting_finalized_tag_identities_stop_progress() {
+    let (node, proxy, _) = setup().await;
+    let pair = PairedReader::new(
+        node.rpc().url(),
+        &proxy.url(),
+        Duration::from_millis(200),
+        Finality::Finalized,
+        Duration::from_mins(30),
+        Duration::from_secs(10),
+    );
+    pair.startup().await.unwrap();
+    let mut block = rpc(
+        node.rpc().url(),
+        "eth_getBlockByNumber",
+        serde_json::json!(["finalized", false]),
+    )
+    .await;
+    block["hash"] = serde_json::json!(format!("0x{}", "ab".repeat(32)));
+    proxy.set(Fault::RewriteTag("finalized", block));
+    assert!(matches!(
+        pair.final_height().await,
+        Err(PairError::Disagreement { .. })
+    ));
+    assert!(pair.paused());
+    proxy.set(Fault::None);
+    pair.final_height().await.unwrap();
+    assert!(!pair.paused());
+}
+
+#[tokio::test]
+async fn unresolved_disagreement_survives_unrelated_reads() {
+    let (node, proxy, pair) = setup().await;
+    pair.startup().await.unwrap();
+    let block = rpc(
+        node.rpc().url(),
+        "eth_getBlockByNumber",
+        serde_json::json!(["0x3", false]),
+    )
+    .await;
+    let hash = block["hash"].as_str().unwrap();
+    let mut bad = block.clone();
+    bad["hash"] = serde_json::json!(format!("0x{}", "ab".repeat(32)));
+    proxy.set(Fault::RewriteTag("0x3", bad));
+    assert!(matches!(
+        pair.in_chain(3, hash).await,
+        Err(PairError::Disagreement { .. })
+    ));
+    assert!(pair.paused());
+    assert!(matches!(
+        pair.final_height().await,
+        Err(PairError::Disagreement { .. })
+    ));
+    assert!(pair.paused());
+    proxy.set(Fault::None);
+    pair.final_height().await.unwrap();
+    assert!(!pair.paused());
+}
+
+#[tokio::test]
+async fn freshness_is_checked_on_every_finality_read() {
+    let (node, proxy, pair) = setup().await;
+    pair.startup().await.unwrap();
+    let mut block = rpc(
+        node.rpc().url(),
+        "eth_getBlockByNumber",
+        serde_json::json!(["0x1", false]),
+    )
+    .await;
+    block["timestamp"] = serde_json::json!("0x0");
+    proxy.set(Fault::RewriteTag("0x1", block.clone()));
+    assert!(matches!(
+        pair.final_height().await,
+        Err(PairError::Stale { provider: 2 })
+    ));
+    assert!(pair.paused());
+    block["timestamp"] = serde_json::json!("0xffffffffff");
+    proxy.set(Fault::RewriteTag("0x1", block));
+    assert!(matches!(
+        pair.final_height().await,
+        Err(PairError::Stale { provider: 2 })
     ));
     proxy.set(Fault::None);
     pair.final_height().await.unwrap();
