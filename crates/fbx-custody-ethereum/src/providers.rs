@@ -339,22 +339,20 @@ impl PairedReader {
     /// # Errors
     /// Returns an error when either canonical block is unavailable or disagrees.
     pub async fn in_chain(&self, height: u64, hash: &str) -> Result<bool, PairError> {
+        if hash.len() != 66
+            || !hash.starts_with("0x")
+            || !hash.as_bytes()[2..].iter().all(u8::is_ascii_hexdigit)
+        {
+            return Err(PairError::Invalid { method: "in_chain" });
+        }
         let (paused, generation, checks) = self.snapshot();
         if paused && let Err(error) = self.recover(&checks).await {
             return self.finish(generation, None, Err(error));
         }
-        let result = async {
-            if hash.len() != 66
-                || !hash.starts_with("0x")
-                || !hash.as_bytes()[2..].iter().all(u8::is_ascii_hexdigit)
-            {
-                return Err(PairError::Invalid { method: "in_chain" });
-            }
-            self.block(&format!("0x{height:x}"))
-                .await
-                .map(|block| block.hash.eq_ignore_ascii_case(hash))
-        }
-        .await;
+        let result = self
+            .block(&format!("0x{height:x}"))
+            .await
+            .map(|block| block.hash.eq_ignore_ascii_case(hash));
         self.finish(generation, Some(Check::Block(height)), result)
     }
     /// Verifies chain identity and freshness of each provider's final block.
