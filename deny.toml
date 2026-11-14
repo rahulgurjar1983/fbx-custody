@@ -7,7 +7,7 @@ multiple-versions = "deny"
 wildcards = "deny"
 allow-wildcard-paths = true
 skip = [
-    { crate = "syn@2.0.119", reason = "alloy-primitives and bip39 derive macros use syn 2; existing workspace macros use syn 3." },
+    { crate = "syn@2.0.119", reason = "bip39 brings zeroize, whose zeroize_derive uses syn 2; the workspace's other macros use syn 3." },
     { crate = "base64@0.21.7", reason = "bitcoin 0.32 (under corepc-types) uses base64 0.21 for PSBTs; reqwest's hyper-util uses 0.23." },
 ]
 

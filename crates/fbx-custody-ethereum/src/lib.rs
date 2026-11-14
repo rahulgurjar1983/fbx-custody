@@ -5,6 +5,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha3::{Digest, Keccak256};
 
 /// An anvil process, terminated when the harness is dropped.
 #[derive(Debug)]
@@ -292,30 +293,54 @@ pub fn derive_address(
         .derive_priv(&secp, &path)
         .map_err(|_error| AddressError::InvalidDerivation)?;
     let public = PublicKey::from_secret_key(&secp, &child.private_key).serialize_uncompressed();
-    let hash = alloy_primitives::keccak256(&public[1..]);
-    Ok(format!(
-        "{:#x}",
-        alloy_primitives::Address::from_slice(&hash[12..])
-    ))
+    let hash = Keccak256::digest(&public[1..]);
+    Ok(format!("0x{}", lower_hex(&hash[12..])))
 }
 
-fn parse_address(value: &str) -> Result<alloy_primitives::Address, AddressError> {
+fn lower_hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    bytes
+        .iter()
+        .flat_map(|byte| {
+            [
+                DIGITS[usize::from(byte >> 4)],
+                DIGITS[usize::from(byte & 0x0f)],
+            ]
+        })
+        .map(char::from)
+        .collect()
+}
+
+fn checksummed(lower: &str) -> String {
+    let hash = Keccak256::digest(lower.as_bytes());
+    lower
+        .chars()
+        .zip(hash.iter().flat_map(|byte| [byte >> 4, byte & 0x0f]))
+        .map(|(c, nibble)| {
+            if nibble >= 8 {
+                c.to_ascii_uppercase()
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn parse_address(value: &str) -> Result<String, AddressError> {
     let hex = value
         .strip_prefix("0x")
         .ok_or(AddressError::InvalidAddress)?;
     if hex.len() != 40 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(AddressError::InvalidAddress);
     }
-    let address: alloy_primitives::Address = value
-        .parse()
-        .map_err(|_error| AddressError::InvalidAddress)?;
+    let lower = hex.to_ascii_lowercase();
     if hex.bytes().any(|byte| byte.is_ascii_lowercase())
         && hex.bytes().any(|byte| byte.is_ascii_uppercase())
-        && alloy_primitives::Address::parse_checksummed(value, None).is_err()
+        && checksummed(&lower) != hex
     {
         return Err(AddressError::InvalidAddress);
     }
-    Ok(address)
+    Ok(lower)
 }
 
 /// Validates a withdrawal destination and returns its lowercase canonical form.
@@ -333,8 +358,8 @@ pub fn validate_withdrawal_address(
         .iter()
         .map(|value| parse_address(value))
         .collect::<Result<Vec<_>, _>>()?;
-    if address == alloy_primitives::Address::ZERO || address == contract || own.contains(&address) {
+    if address.bytes().all(|byte| byte == b'0') || address == contract || own.contains(&address) {
         return Err(AddressError::ForbiddenDestination);
     }
-    Ok(format!("{address:#x}"))
+    Ok(format!("0x{address}"))
 }
