@@ -246,3 +246,95 @@ impl Rpc {
         Err(Error::InvalidResponse)
     }
 }
+
+/// Failure to derive an address or validate a withdrawal destination.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AddressError {
+    /// The mnemonic is invalid.
+    InvalidMnemonic,
+    /// The index or key derivation is invalid.
+    InvalidDerivation,
+    /// An address is malformed or has an invalid checksum.
+    InvalidAddress,
+    /// The destination is zero, the token contract, or a controlled address.
+    ForbiddenDestination,
+}
+
+/// Derives the Ethereum address at the caller-supplied BIP-44 index.
+///
+/// # Errors
+/// Returns an error for an invalid mnemonic, index, or key derivation.
+pub fn derive_address(
+    mnemonic: &str,
+    passphrase: Option<&str>,
+    index: u32,
+) -> Result<String, AddressError> {
+    use bitcoin::bip32::{ChildNumber, Xpriv};
+    use bitcoin::secp256k1::{PublicKey, Secp256k1};
+
+    let mnemonic =
+        bip39::Mnemonic::parse(mnemonic).map_err(|_error| AddressError::InvalidMnemonic)?;
+    let seed = mnemonic.to_seed(passphrase.unwrap_or(""));
+    let master = Xpriv::new_master(bitcoin::Network::Bitcoin, &seed)
+        .map_err(|_error| AddressError::InvalidDerivation)?;
+    let path = [
+        ChildNumber::from_hardened_idx(44),
+        ChildNumber::from_hardened_idx(60),
+        ChildNumber::from_hardened_idx(0),
+        ChildNumber::from_normal_idx(0),
+        ChildNumber::from_normal_idx(index),
+    ]
+    .into_iter()
+    .collect::<Result<Vec<_>, _>>()
+    .map_err(|_error| AddressError::InvalidDerivation)?;
+    let secp = Secp256k1::new();
+    let child = master
+        .derive_priv(&secp, &path)
+        .map_err(|_error| AddressError::InvalidDerivation)?;
+    let public = PublicKey::from_secret_key(&secp, &child.private_key).serialize_uncompressed();
+    let hash = alloy_primitives::keccak256(&public[1..]);
+    Ok(format!(
+        "{:#x}",
+        alloy_primitives::Address::from_slice(&hash[12..])
+    ))
+}
+
+fn parse_address(value: &str) -> Result<alloy_primitives::Address, AddressError> {
+    let hex = value
+        .strip_prefix("0x")
+        .ok_or(AddressError::InvalidAddress)?;
+    if hex.len() != 40 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(AddressError::InvalidAddress);
+    }
+    let address: alloy_primitives::Address = value
+        .parse()
+        .map_err(|_error| AddressError::InvalidAddress)?;
+    if hex.bytes().any(|byte| byte.is_ascii_lowercase())
+        && hex.bytes().any(|byte| byte.is_ascii_uppercase())
+        && alloy_primitives::Address::parse_checksummed(value, None).is_err()
+    {
+        return Err(AddressError::InvalidAddress);
+    }
+    Ok(address)
+}
+
+/// Validates a withdrawal destination and returns its lowercase canonical form.
+///
+/// # Errors
+/// Returns an error for malformed addresses or a forbidden destination.
+pub fn validate_withdrawal_address(
+    value: &str,
+    token_contract: &str,
+    own_addresses: &[&str],
+) -> Result<String, AddressError> {
+    let address = parse_address(value)?;
+    let contract = parse_address(token_contract)?;
+    let own = own_addresses
+        .iter()
+        .map(|value| parse_address(value))
+        .collect::<Result<Vec<_>, _>>()?;
+    if address == alloy_primitives::Address::ZERO || address == contract || own.contains(&address) {
+        return Err(AddressError::ForbiddenDestination);
+    }
+    Ok(format!("{address:#x}"))
+}
