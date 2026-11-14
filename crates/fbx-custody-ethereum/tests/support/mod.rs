@@ -141,9 +141,17 @@ fn serve(mut stream: TcpStream, upstream: &str, fault: &Mutex<Fault>) {
     }
     if let Ok(mut target) = TcpStream::connect(upstream) {
         let _ = target.write_all(&request);
-        let response = read_message(&mut target);
+        let response = closing(read_message(&mut target));
         let _ = stream.write_all(&response);
     }
+}
+
+fn closing(mut response: Vec<u8>) -> Vec<u8> {
+    if let Some(status_end) = response.windows(2).position(|w| w == b"\r\n") {
+        let at = status_end.checked_add(2).unwrap();
+        response.splice(at..at, b"Connection: close\r\n".iter().copied());
+    }
+    response
 }
 
 pub async fn rpc(url: &str, method: &str, params: Value) -> Value {

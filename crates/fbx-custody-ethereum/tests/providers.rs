@@ -15,7 +15,7 @@ async fn setup() -> (Anvil, Proxy, PairedReader) {
     let pair = PairedReader::new(
         node.rpc().url(),
         &proxy.url(),
-        Duration::from_millis(200),
+        Duration::from_secs(2),
         Finality::Depth(3),
         Duration::from_mins(30),
         Duration::from_secs(10),
@@ -116,7 +116,10 @@ async fn missing_provider_data_stops_progress() {
         Err(PairError::Missing { provider: 2, .. })
     ));
     assert!(pair.paused());
-    proxy.set(Fault::Delay("eth_getBlockByNumber", Duration::from_secs(1)));
+    proxy.set(Fault::Delay(
+        "eth_getBlockByNumber",
+        Duration::from_secs(10),
+    ));
     assert!(matches!(
         pair.final_height().await,
         Err(PairError::Timeout { provider: 2, .. })
@@ -138,7 +141,7 @@ async fn conflicting_finalized_tag_identities_stop_progress() {
     let pair = PairedReader::new(
         node.rpc().url(),
         &proxy.url(),
-        Duration::from_millis(200),
+        Duration::from_secs(2),
         Finality::Finalized,
         Duration::from_mins(30),
         Duration::from_secs(10),
@@ -216,5 +219,18 @@ async fn freshness_is_checked_on_every_finality_read() {
     ));
     proxy.set(Fault::None);
     pair.final_height().await.unwrap();
+    assert!(!pair.paused());
+}
+
+#[tokio::test]
+async fn a_malformed_hash_is_refused_without_pausing_the_rail() {
+    let (_node, _proxy, pair) = setup().await;
+    let cut = pair.final_height().await.unwrap();
+    assert!(matches!(
+        pair.in_chain(9999, "0xnot-a-hash").await,
+        Err(PairError::Invalid { .. })
+    ));
+    assert!(!pair.paused());
+    assert!(pair.in_chain(cut.height, &cut.hash).await.unwrap());
     assert!(!pair.paused());
 }
