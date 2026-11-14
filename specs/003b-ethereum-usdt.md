@@ -4,7 +4,7 @@ Status: draft, 2026-11-13. Slice 7 of Rahul's approved pilot plan. Risk tier A. 
 
 ## What it adds
 
-A Rust Ethereum backend serves `USDT/ethereum-sepolia` and its `ETH/ethereum-sepolia` gas rail. Anvil replaces Sepolia in CI. The pilot adds `USDT/ethereum` and `ETH/ethereum`. Mainnet USDT is Tether at `0xdAC17F958D2ee523a2206206994597C13D831ec7`. The provider spike records its runtime code hash at a named block. The launch pins that hash. A different address or hash is refused.
+A Rust Ethereum backend serves `USDT/ethereum-sepolia` and its `ETH/ethereum-sepolia` gas rail. Anvil replaces Sepolia in CI. The pilot adds `USDT/ethereum` and `ETH/ethereum`. Mainnet USDT is Tether at `0xdAC17F958D2ee523a2206206994597C13D831ec7`. Spec 1m pins its runtime code hash and measured block. The provider spike must reproduce that pin. A different address or hash is refused.
 
 Deploy our own six-decimal ERC-20 `tUSDT` on Sepolia and anvil. Its public mint has a fixed supply cap enforced by the contract. Record its deployment address, chain id, code hash, cap and deployment block in certification configuration. Do not call it Tether. Amounts are integer micro-USDT and wei. Use checked 256-bit arithmetic at the RPC boundary. Reject values the journal cannot represent; never truncate them.
 
@@ -12,17 +12,19 @@ The service holds the lease and reconstructs state from the exchange journal. Pr
 
 ## Keys and addresses
 
-The service derives keys from a BIP-39 seed at `m/44'/60'/0'/0/<index>`. The seed is an SSM SecureString protected by KMS, as in 1m. Alloy derives and signs locally. Never send seed or private keys to a provider. Keep a separate journaled index for the house and each account. The same account address receives USDT and ETH on the network.
+The service derives keys from a BIP-39 seed at `m/44'/60'/0'/0/<index>`. The seed is an SSM SecureString protected by KMS, as in 1m. Alloy derives and signs locally. Never send seed or private keys to a provider.
 
-The exchange allocates each index atomically and journals it with `deposit_address`. Never reuse an index for another address, even after removal or restart. Repeated and concurrent requests return the recorded address. Verify the derived address against the record on restore. Back up and restore the seed under 1m before funding.
+Spec 1m wins: index 0 is the house on each Ethereum network. Account indices start at 1. The exchange owns allocation. Its `address_requests` read supplies the index the writer will take; the backend only derives that index and keeps no counter. Replay requires each new account `deposit_address` to use the next unused index on that network, starting at 1, and refuses index 0, reuse, collisions and changed assignments. The writer serializes requests; stale proposed indices are refused and reread. Repeats return the recorded address. Verify derivation on restore. Back up and restore the seed under 1m before funding.
+
+One address serves both USDT and ETH on the same network. Both rails' `deposit_address` records bind that address and index to the same account; the second binding reuses the first network allocation. Both rails' `house_address` records carry the same index 0 address. Neither binding allocates a second index. Display waits for the relevant record in the verified backup.
 
 Normalize addresses and hashes to canonical lowercase hexadecimal for identity and comparison. Accept valid 20-byte hexadecimal addresses, checking EIP-55 when mixed case is supplied. Ethereum addresses do not encode a network; validate the configured chain separately. Reject zero addresses, the token contract, and our own addresses as withdrawal destinations. Spec 1m's allowlist remains an additional mainnet check.
 
 ## Providers and finality
 
-First run a provider spike on the two chosen providers. Spec 1m recommends Alchemy and Infura. Measure support for finalized block tags, `eth_getLogs` ranges, historical balances and archive state, and debug or trace methods. Record the results and any plan or range limits for each provider. Measure and record Tether's runtime code hash at a named mainnet block. Use that recorded hash for the launch pin. Resolve any missing required capability before implementation. Traces are optional.
+Run a provider spike on the two chosen providers. Spec 1m recommends Alchemy and Infura. Measure finalized tags, `eth_getLogs` ranges, historical balances, archive state and optional traces. Record limits and results. Spec 1m's pin wins: runtime Keccak-256 `0xb44fb4e949d0f78f87f79ee46428f23a2a5713ce6fc6e0beb3dda78c2ac1ea55` at finalized block 26,403,638 (hash `0xb9511fcd…02b9`). Both chosen providers must reproduce it at that block. A difference stops the build and goes to the owner. Resolve missing required capabilities before 7d. The owner alone creates the two provider accounts and supplies their keys. The reviewer cannot create accounts in the owner's name. Slices 7a–7c use anvil and do not wait for the spike; 7d waits for it.
 
-Use two independent providers on Sepolia and mainnet. CI uses two RPC endpoints over anvil, with a controllable fault proxy for disagreements. Bound calls and report errors. A timeout or missing response is not agreement. At startup both must agree on chain id, genesis hash, configured contract code and a common finalized block hash. Mainnet requires chain id 1 and a mainnet journal. Test chains require a test journal. Reject a stale or unsynced provider and page.
+Use two independent providers on Sepolia and mainnet. CI uses two RPC endpoints over anvil, with a controllable fault proxy for disagreements. Bound calls and report errors. A timeout or missing response is not agreement. At startup both must agree on chain id, genesis hash, configured contract code and a common finalized block hash. Mainnet requires chain id 1 and a mainnet journal. Test chains require a test journal. Each provider's reported finalized block must be at most 30 minutes old by its timestamp. Reject a stale or unsynced provider and page.
 
 For a common cut, choose the lower reported finalized height. Both must return the same canonical hash at that height and at every block used. Read receipts, logs, transaction details, historical balances and contract checks from both. Compare normalized values at the same block hash. Pagination must cover the complete range on both providers. A mismatch, missing history, malformed answer or unavailable provider pauses credits and sends and pages. Do not advance a cursor, assert death, or reconcile from one answer. Resume only after agreement and the other stop conditions clear. Broadcast may go to both; differing mempool views alone do not prove a chain disagreement.
 
@@ -32,11 +34,13 @@ Sepolia and mainnet finalize at the consensus `finalized` block. Anvil uses a co
 
 | Method | Behaviour |
 | --- | --- |
-| `address(account)` | Return the journaled derivation, allocating and recording its index once. |
+| `address(account, index)` | Derive the exchange-supplied index; the exchange records the binding. |
 | `deposits(cursor)` | Scan complete canonical block ranges through the agreed final height. Read receipt status and `Transfer` logs from the configured token. Both providers must agree on the block, receipt and log. Order by height, transaction position and log position. |
 | `pending()` | Show agreed included transfers above finality for display only. Never credit them. Mempool token calls need not appear. |
 | `final_height()` | Return the agreed common finalized height and hash. |
 | `balance(H)` | Sum historical balances at the agreed canonical hash at H across the house and every journaled deposit address. Read token `balanceOf` for USDT and native balance for ETH from both providers. Include unswept tokens and residual gas once each. |
+
+`holdings()` returns, per rail, each controlled address’s final balance at the agreed cut and what pending views show, for spec 3a-3 section 6g and the US$100 target. `origin(deposit)` returns the pinned USDT log’s `from`; for ETH it returns the transaction sender. Only a successful top-level ETH transfer with empty calldata counts as an ETH deposit. Ethereum has no input without an address: replay refuses a null origin on its rails.
 
 A deposit identity is `(network, txid, token, to, amount, k)`. Here `k` counts earlier identical transfers in the same transaction, in receipt log order. Log position is not identity. Ignore reverted receipts. Never classify our sweep as a deposit or house funding. Identify it from journaled signed transactions, including replacements. An unexpected USDT transfer to a house address is house funding. Other tokens sent to controlled addresses are foreign inventory, outside asset equations. Scan their logs separately and retain their contract identity.
 
@@ -48,19 +52,19 @@ For ETH funding, scan successful plain top-level transfers to the house from an 
 
 The house sends withdrawals. A sweep sends tokens from a deposit address to the house. Only final credited or suspense tokens may be swept. Sweep the available final token balance, excluding amounts already committed to live sweeps. A sweep changes no user balance. Wait for final sweep settlement before treating its tokens as house withdrawal liquidity. Do not sweep foreign tokens.
 
-A deposit address needs ETH for gas. Request a house-to-deposit top-up when its final ETH balance cannot cover the sweep's gas limit times its fee cap. Top up only the checked shortfall plus a configured bounded margin. Wait for the top-up to become final before preparing the sweep. Both top-up and sweep are journaled operations with signed attempts. Their internal value transfers do not change the ETH house ledger balance. Actual gas for every final top-up, sweep, withdrawal, bump or cancel reduces the ETH house. Residual ETH remains in `balance(H)`.
+A deposit address needs ETH for gas. Spec 1m wins: the top-up is `max(0, 1.5 × (gas limit × max fee per gas) − final ETH balance)`, rounded up to a whole wei. Refuse a top-up above the launch-configured per-top-up cap; the default is 0.01 ETH. The owner must approve or set that value before launch. Wait for final top-up settlement before planning the sweep. Sweeps and top-ups are house operations: they hold no account balance. Their principal is internal and does not change the ETH house ledger; all actual gas is charged to the ETH house.
 
-One operation may have live attempts per sending address at a time. The house's top-ups and withdrawals share this rule. Serialize allocation under the lease. Derive the next nonce from journaled attempts and the agreed finalized account nonce. A gap, an unexplained nonce use, or a pending external transaction pauses and pages. Never reuse a nonce merely because an RPC mempool forgot it. Rebuild reservations from the journal after restart. A new nonce is permitted only after the prior operation settles or every attempt is dead.
+One live operation per sending address. A replacement or a cancel shares the operation and its nonce. House top-ups and withdrawals share this rule. Serialize under the lease. Derive the next nonce from journaled attempts and the agreed finalized account nonce. A gap, unexplained nonce use or pending external transaction pauses and pages. Never reuse a nonce because a mempool forgot it. Rebuild reservations from the journal. A new nonce is permitted only after the prior operation settles or every attempt is dead.
 
-`prepare` signs without sending. Persist sender, chain id, nonce, destination, value, calldata, gas limit, fee caps, txid, signed bytes and operation kind. The fee in a prepared attempt is the maximum `gas_limit × max_fee_per_gas`, not the eventual charge. Reserve sufficient final ETH for that maximum. Reserve tokens for live sends. Refuse overflow or insufficient final liquidity. A replacement uses the same sender, nonce, destination, value and calldata, with higher fee caps accepted by the configured providers. It is a new `bump` attempt. A cancel is a new signed zero-value self-send from that sender, at the same nonce and a sufficient replacement fee. It cannot cancel a different nonce.
+Spec 3a-3 and 1m win over the old `prepare` boundary. For withdrawals, sweeps and top-ups alike: `plan` returns unsigned `Terms`; the exchange journals `attempt_authorized` for exactly those terms; only then `sign` signs exactly them; the exchange journals `withdrawal_prepared` with the signed bytes; only after that record reaches the verified backup may `broadcast` send them. The records table names the operation-specific lifecycle. Reserve final ETH for the maximum fee and tokens for live sends. Refuse overflow or insufficient final liquidity. A replacement preserves sender, nonce, destination, value and calldata and raises fee caps. A cancel is a zero-value ETH transfer from the sender to its own address at that nonce. The sender is the house for a house send and the deposit address for a sweep.
 
-Before every mainnet token send, and at startup, both providers check the pinned code hash, zero `basisPointsRate` and `maximumFee`, unpaused status, a false `deprecated()` flag, and blacklist status of the house and all deposit addresses. Check at an agreed block. Failure pauses the rail and pages. Check chain id on every reconnect. Test contracts expose equivalent controls for CI. The service also enforces 1m's allowlist before preparation and broadcast, and its stale-backup stop.
+At startup, every minute, and immediately before every mainnet token send, both providers check chain id, pinned code hash, zero `basisPointsRate` and `maximumFee`, unpaused status, false `deprecated()` and blacklist status of all controlled addresses at an agreed block. Failure pauses the rail and pages. Check chain id on reconnect too. Test contracts expose equivalent controls. Enforce 1m's allowlist and stale-backup stop.
 
-Tether's `transfer` returns no value. A successful token payment requires a successful final receipt and the exact pinned-contract `Transfer` from sender to recipient for the amount. For each block, check each controlled address: its token balance change from the previous block to the end of the block must equal the sum of that block's pinned-contract `Transfer` logs into it minus those out of it. Compare the balances and complete logs from both providers. Our sends are serialised per sender. Concurrent transfers add logs that the sum covers. A mismatch stops settlement and pages. Where both providers offer traces, compare them as an optional extra check. Do not rely on a return value. A reverted receipt, missing log, or mismatched balance is not payment. A mined revert still consumes its nonce and pays gas. Journal its final execution and fee, then permit a new attempt only after resolving that nonce. Unexpected outcomes pause and page.
+Spec 1m wins on evidence. A status 1 receipt must contain exactly one expected pinned-contract `Transfer(from, to, value)` log. For each controlled address involved, its balance change across the block must equal the sum of all pinned-contract transfer logs into it minus those out of it. Compare complete logs and balances from both providers. Concurrent transfers are included in the sum. Missing, extra or different receipt logs or a balance mismatch make the outcome uncertain: pause the rail, keep the hold, and do not retry or release it. Only `attempt_resolved`, signed by both operators under spec 1c, ends that uncertainty. A status 0 receipt is a failed execution, not payment; journal `attempt_execution_failed` with its actual fee. It consumes the nonce and a new attempt may follow when the rail is clear. A resolution is undone if its block leaves the chain, as in 1c. Do not rely on Tether's return value.
 
 `broadcast` sends only journaled bytes. Accepted or already known is `Broadcast`; a definite rejection by both is `Refused`; a timeout or mixed outcome is `Unknown`. Resolve either uncertain or refused results with `status` before retry. Never release a hold on a broadcast result. A restart checks status and rebroadcasts the same bytes only after backup and allowlist checks.
 
-`status` uses agreed canonical receipts. A known unfinalized inclusion is `InFlight`. A final successful payment is `Final`, with its block and actual fee `gasUsed × effectiveGasPrice`. A final cancel is a cancellation, never a payment. A final revert is a failed execution with its fee, never a payment. An absent attempt is `NotSent` only when no final nonce conflict exists; it may still be broadcast later. `Dead` requires an agreed final transaction from the same sender with the same nonce and a different txid. Its proof names sender, nonce, spender, receipt and block. Locate the spender in canonical full blocks from the operation's recorded starting height. A nonce count alone is not proof. Missing history is an error.
+`status` uses agreed canonical receipts. A known unfinalized inclusion is `InFlight`. A final successful payment is `Final`, with its block and actual fee `gasUsed × effectiveGasPrice`. A final cancel is a cancellation, never a payment. A final revert is a failed execution with its fee, never a payment. An absent attempt is `NotSent` only when no final nonce conflict exists; it may still be broadcast later. A never-broadcast attempt with an unused nonce remains live until a cancel or replacement at its nonce is final. `Dead` requires an agreed final transaction from the same sender with the same nonce and a different txid. Its proof names sender, nonce, spender, receipt and block. Locate the spender in canonical full blocks from the operation's recorded starting height. A nonce count alone is not proof. Missing history is an error.
 
 Watch every proof block in the spec 3 window. If it leaves the chain, recheck status. Reverse a failed withdrawal if its proof no longer holds, restoring the hold and freezing and paging on a negative balance. Watch completed attempts and fees too. Reopen their settlement when their block leaves, and record a new occurrence if re-included. `attempts_final` examines all signed journal attempts, including those of failed operations. Same-nonce replacements cannot both execute on one canonical chain. Attempts at different nonces can both pay after a reversal or operational fault. Record and watch each extra payment and its gas, reverse it on removal, and reapply it on re-inclusion. Never count a cancel or revert as a payment.
 
@@ -74,19 +78,45 @@ List every final external deposit and outgoing payment missing at W by identity 
 
 ## Exchange format 2 amendment
 
-The exchange's developer writes this amendment as part of spec 1m's gate 2. This backend's code waits for it. The exchange amendment must specify encodings, keys, writer transitions, database constraints, replay, snapshots, line checker and shared valid and invalid vectors before implementation. It must add or amend:
+The exchange developer writes the spec 1c amendment in spec 1m's step-0 gate. The table defines its required records. The exchange journals every row; the service supplies chain evidence and requests. Sweeps and top-ups are house operations, with no account hold. Their principal stays internal and fees debit the ETH house. The Python line checker and valid and invalid vectors come first, as in 1m. No backend code past 7c starts before that gate is green. The amendment also specifies exact encodings, database constraints, snapshots and writer transitions. Replay and snapshots must agree with the vectors.
 
-- `deposit_address`: derivation index and network-scoped uniqueness; journal the house index as well. Replay rejects collisions and changed assignments.
-- `sweep_requested`: operation id, rail, source, house destination, token and amount. Its principal never changes user or house balances. Make requests idempotent and prevent overlapping reservations.
-- A journaled gas-top-up request with operation id, source, destination and wei amount. Its principal is internal. Link it to its sweep and reserve house ETH.
-- Extend `withdrawal_prepared`, `withdrawal_broadcast` and `withdrawal_sent` attempt kinds to identify withdrawals, sweeps and top-ups. Preserve `send`, `bump` and `cancel`. Store signed bytes, sender, nonce, chain id, fee caps and gas limit. Enforce nonce ownership and replacement consistency across all operations.
-- Record final execution occurrences, including successful sends, cancels and reverts, with receipt, block, actual gas and outcome. Debit the ETH house once per occurrence. Reverse that debit on removal and reapply on re-inclusion. A sweep settles only after its verified token transfer.
-- Extend failure and failure reversal proofs to Ethereum nonce spenders. Define sweep and top-up settlement, failure, reversal, retries and reservations. Never release a withdrawal hold until all live attempts are dead.
-- Extend `withdrawal_paid_twice` with occurrence and removal/re-inclusion lifecycle. Charge the user and ETH house once per extra payment. Freeze and page if the user becomes negative. Define settlement by the earliest final paying attempt in canonical order.
-- Extend cursors, identities, rail configuration and reconciliation to include token contracts, block hashes, ETH gas, internal transfers and final unjournaled execution fees. Pin the mainnet contract and code hash. Enforce 1m's rail, cap and allowlist rules in replay.
-- Update the line checker and vectors first. Reject duplicate indexes or nonces, invalid attempt transitions, duplicate fees, unproved failures, wrong token, and internal transfers presented as funding. Check replay and snapshot restoration against the same vectors.
+| Record kind and fields | Who journals | Replay checks | Existing 1c rule reused |
+| --- | --- | --- | --- |
+| `deposit_address {account, rail, address, index}`; `house_address {rail, asset, address, index, operators}` | Exchange | Network index allocation and paired rail bindings above; house index 0; signatures where required | Address binding, verified backup, signed mainnet house address |
+| `sweep_requested {id, rail, source, destination, token, amount}` | Exchange on service request | Controlled source, house destination, final available tokens, unique id and no overlapping reservation | Idempotent request and reservation |
+| `top_up_requested {id, sweep_id, rail, source, destination, amount}` | Exchange on service request | Linked sweep, house source, deposit destination, formula, cap, available ETH, unique id | Idempotent request and reservation |
+| `attempt_authorized {id, operation, attempt, kind, terms, fence}` | Exchange before signing | Exact unsigned terms and bound; live sender/nonce ownership; replacement consistency; lease fence and stops | Mainnet authorization and live reservation |
+| `withdrawal_prepared {id, operation, attempt, kind, tx, txid, network_fee}` | Exchange after signing | Bytes decode to authorized terms and txid; fee is bound; no second preparation; operation is withdrawal, sweep or top-up | Prepared transaction and authorization match |
+| `withdrawal_broadcast {id, operation, attempt, result}`; `withdrawal_sent {id, operation, attempt, txid}` | Exchange after service report | One broadcast record per change of result; equal newest result writes none; sent matches signed attempt | Broadcast and sent transitions |
+| `withdrawal_completed {id, operation, attempt, occurrence, txid, block, receipt, network_fee}` | Exchange on final evidence | Successful evidence; `network_fee` equals receipt gas used times effective gas price and is within the bound; one live occurrence; internal principal does not move ledger balances | Completion, occurrence and fee |
+| `attempt_execution_failed {id, operation, attempt, occurrence, txid, block, receipt, gas_used, effective_gas_price, network_fee}` | Exchange on final status 0 | Receipt status 0, fee equals product and is within bound; nonce consumed; no payment; charge ETH house once; withdrawal hold stays for retry | Occurrence, failed execution and fee accounting |
+| `withdrawal_failed {id, operation, occurrence, proof, network_fee}`; `withdrawal_failure_reversed {id, operation, occurrence}` | Exchange on service proof | Every live authorization dead by final nonce spender; watch proof; reversal restores prior hold or house reservation and fee | Failure proof and failure reversal |
+| `withdrawal_reopened {id, operation, attempt, occurrence}`; `attempt_execution_failed_reversed {id, operation, attempt, occurrence}` | Exchange on removal | Live occurrence's block left; undo principal and actual fee once; re-inclusion gets next occurrence | Reopening and removal |
+| `withdrawal_paid_twice {id, attempt, occurrence, txid, block, amount, network_fee}`; `withdrawal_paid_twice_reversed {id, attempt, occurrence}` | Exchange on service evidence | Earliest canonical final paying attempt settles; each extra payment and fee once; reverse and reapply on re-inclusion; freeze and page on negative account | Paid-twice occurrence and reversal |
+| `attempt_resolved {id, operation, attempt, outcome, evidence, nonce, network_fee, operators}` | Exchange after both operators sign | Paused rail, uncertain evidence, signatures, nonce and other live attempts under 1c; `network_fee` is actual gas charged once; `paid` settles, `not_paid` keeps hold for retry; undo on removal | Mainnet resolution and reopening |
+| `custody_cursor {rail, height, hash}`; `reconciliation {asset, cut, heights, holdings, in, out, foreign}` | Exchange on service report | Complete agreed cut, token identity, internal principal excluded, each unjournaled actual fee once | Cursor and reconciliation at a cut |
+| `launch` / `format_upgrade` rail configuration and `deposit_credited`, `deposit_suspense`, `house_funded`, `foreign_received`, `deposit_removed` | Exchange | Contract pin, origin, rail and network, identity and occurrence; refuse internal transfers as funding and wrong token | Rail configuration, origin, disposition and removal |
 
-The custody API must replace Bitcoin-only `Outpoint` and fixed-fee assumptions with rail-specific reservations, signed transaction metadata and execution outcomes. Keep Bitcoin behaviour intact. Pass all live operations and signed attempts from the journal; the backend holds no durable nonce state.
+A final cancel is recorded as a successful execution with no payment and its actual fee. Its final conflict can prove other attempts dead. Every final execution occurrence is watched, reversed on removal and charged again on re-inclusion. A withdrawal hold is released only under 1c's proof or resolution rules. Internal operations use the same lifecycle without a user hold.
+
+## Interface amendment
+
+This is one interface with spec 3a-3, not a second Ethereum API. Replace the built signatures and Bitcoin-only reservations with the following shapes; retain the other 3a-3 methods and their error and asynchronous conventions:
+
+```rust
+fn address(&self, account: AccountId, index: u32) -> impl Future<Output = Result<Address, CustodyError>> + Send;
+fn final_height(&self) -> impl Future<Output = Result<BlockRef, CustodyError>> + Send;
+fn in_chain(&self, height: u64, hash: &str) -> impl Future<Output = Result<bool, CustodyError>> + Send;
+fn holdings(&self) -> impl Future<Output = Result<Holdings, CustodyError>> + Send;
+fn origin(&self, deposit: &Deposit) -> impl Future<Output = Result<Vec<Address>, CustodyError>> + Send;
+fn plan(&self, operation: &str, attempt: u32, to: &Address, amount: u128, live: &[Terms]) -> impl Future<Output = Result<Terms, CustodyError>> + Send;
+fn sign(&self, terms: &Terms, replaces: &[Signed], fee_cap: u128) -> impl Future<Output = Result<Signed, CustodyError>> + Send;
+fn spenders(&self, reserved: &Reservation) -> impl Future<Output = Result<Vec<Spender>, CustodyError>> + Send;
+```
+
+`Terms` retains 3a-3's withdrawal/operation id, attempt, kind, destination, amount and `reserved`. `Reservation` has `Bitcoin { outpoints, fee }` and `Ethereum { sender, nonce, fee_bound }` arms. Ethereum terms also carry chain id, `to`, ETH value, calldata, gas limit, max fee per gas and max priority fee per gas; `fee_bound` is checked `gas_limit × max_fee_per_gas` and is the authorized `network_fee` bound. `Signed` carries the same rail arm and terms, transaction bytes and txid. `plan_bump` and `plan_cancel` return `Terms`; `sign` verifies every field and replacement fee rules before signing. `spenders` accepts authorized-only reservations as well as signed ones. `Status::Final` adds `outcome` (`Succeeded` or `Reverted` for Ethereum) and actual `network_fee` (`gas_used × effective_gas_price`); Bitcoin returns `Succeeded` and its existing fixed fee. `Holdings` carries the cut, per-address final amounts and pending views. `origin` is sorted and distinct.
+
+Bitcoin `final_height` returns its existing final height and the canonical hash at that height. Bitcoin `in_chain` checks the supplied hash at the supplied height, including deep blocks; unknown blocks remain errors. Bitcoin `address` ignores the new index and retains its existing account derivation. Its outpoint locks, fee, signing and existing tests retain their behavior. Use `u128` for ledger amounts and fees in the shared interface, with checked conversion from 256-bit RPC values. Bitcoin widens its current `u64` values losslessly; refuse values outside the journal's bounds.
 
 ## Build or buy
 
@@ -122,7 +152,7 @@ Write these tests before their implementation. Each must fail without the behavi
 | Token payments require a successful receipt, exact log and matching block-level balance sums | `token_payment_requires_chain_evidence` |
 | Changed code, fees, pause, deprecation or blacklist stops a token send | `unsafe_token_state_stops_sends` |
 | Prepared transactions wait for backup and restart with the same signed bytes | `restart_rebroadcasts_only_backed_up_bytes` |
-| Concurrent house operations reserve different times, never the same live nonce | `one_live_operation_per_sender` |
+| One live operation per sender includes withdrawals, sweeps and top-ups; replacements and cancels share its nonce | `one_live_operation_per_sender` |
 | An unexplained nonce or gap pauses instead of reusing it | `unexplained_nonce_stops_sends` |
 | A bump preserves payment and nonce; a cancel self-sends zero at that nonce | `replacement_preserves_nonce_and_cancel_self_sends` |
 | An unfinalized conflict is not death; a final conflicting nonce supplies proof | `nonce_conflict_is_dead_only_when_final` |
@@ -133,6 +163,43 @@ Write these tests before their implementation. Each must fail without the behavi
 | Reconciliation accounts for pending journal entries and gas at the same cut | `reconciliation_accounts_for_unjournaled_gas` |
 | Invalid records and duplicate fees fail writer, replay and line checker | `invalid_ethereum_records_are_rejected` |
 | Removed allowlist entries and stale backup stop mainnet broadcasts | `mainnet_stops_before_broadcast` |
+| Supplied indexes derive stable distinct addresses without backend allocation | `derivation_uses_supplied_index` |
+| Replay refuses account index 0 and duplicate or skipped network indices | `account_index_zero_and_gaps_are_refused` |
+| A top-up uses the 1.5 estimate formula and is refused above its cap | `top_up_formula_and_cap` |
+| A status 0 execution records its actual fee once and keeps the withdrawal hold | `failed_execution_records_actual_fee` |
+| An uncertain status 1 receipt pauses and keeps its hold until two-operator resolution, including after reorg | `uncertain_receipt_requires_resolution` |
+| Authorized unsigned terms cannot be signed before authorization or broadcast before prepared backup | `authorization_precedes_signing` |
+| Ethereum origin rejects null and ETH calldata; holdings includes each address and pending views | `ethereum_origin_and_holdings` |
+| Both providers reproduce the pinned code at its measured block | `provider_pin_matches_spec_1m` |
+
+## Slices
+
+Each row names the Tests first tests it turns green. Dependencies include the preceding rows unless stated otherwise. The format gate means the step-0 checker and vectors above are green.
+
+| Slice | Builds | Tests first | Needs |
+| --- | --- | --- | --- |
+| 7a | Harness, capped test token and reproducible artifact. Pin Foundry v1.9.0 anvil and forge from the release tarball; new `check/anvil.sh` verifies SHA-256 in the style of `check/bitcoind.sh`. Alloy 2.5.0 from crates.io has default features off. Static solc only proves the checked-in artifact reproducible; the reviewer pins it in 7a. | `mint_stops_at_the_cap` | No format amendment; no provider accounts |
+| 7b | Pure index derivation and address validation | `derivation_uses_supplied_index` | No format amendment; anvil |
+| 7c | Paired RPC, finality, block identity and fault proxy | `in_chain_detects_a_deep_reorg`, `provider_disagreement_pauses_the_rail`, `missing_provider_data_stops_progress` | No format amendment; anvil |
+| 7d | Address requests and journal bindings, startup checks and provider spike integration | `addresses_survive_concurrency_and_restore`, `wrong_chain_or_contract_cannot_start`, `account_index_zero_and_gaps_are_refused`, `provider_pin_matches_spec_1m` | Format gate, 1o and 1c amendments, owner provider accounts and spike |
+| 7e | Final deposit scan, origin, cursor and reorgs | `deposit_waits_for_finality`, `identical_transfers_keep_their_identities`, `failed_or_incomplete_receipts_do_not_advance_the_cursor`, `reorg_removes_and_recredits_deposit`, `ethereum_origin_and_holdings` | 7d and origin amendment |
+| 7f | Holdings, funding, foreign assets and reconciliation | `internal_transfers_are_not_funding`, `eth_funding_requires_owner_top_level_transfer`, `balances_include_all_controlled_addresses_at_the_cut`, `reconciliation_accounts_for_unjournaled_gas` | 7e and reconciliation records |
+| 7g | Plan, authorize, sign, backup and broadcast with sender reservations | `authorization_precedes_signing`, `restart_rebroadcasts_only_backed_up_bytes`, `one_live_operation_per_sender`, `unexplained_nonce_stops_sends`, `uncertain_broadcast_keeps_the_hold` | Format gate and 3a-3 interface |
+| 7h | Top-ups and sweeps | `top_up_then_sweep_preserves_principal`, `top_up_formula_and_cap` | 7g and house operation records |
+| 7i | Receipt evidence, finality, failures, replacements, resolution and reorgs | `block_balance_matches_transfer_log_sum`, `every_execution_charges_actual_gas_once`, `reverted_transfer_is_not_payment`, `token_payment_requires_chain_evidence`, `unsafe_token_state_stops_sends`, `replacement_preserves_nonce_and_cancel_self_sends`, `nonce_conflict_is_dead_only_when_final`, `reorg_reverses_nonce_failure`, `reorg_reopens_and_recompletes`, `paid_twice_survives_reorgs`, `failed_execution_records_actual_fee`, `uncertain_receipt_requires_resolution` | 7h and outcome records |
+| 7j | Replay, end-to-end certification and launch stops | `invalid_ethereum_records_are_rejected`, `mainnet_stops_before_broadcast` | 7i, shared vectors and certification environment |
+
+## Needs another spec
+
+1. **Spec 1o, blocks 7d:** `address_requests(rail)` returns each account and the network index the writer will take. The address write includes that index. Concurrent stale writes are refused and reread. It exposes both rail bindings and all operation authorizations, attempts and outcomes to restart and watch.
+2. **Spec 1c, blocks 7d:** add the network-scoped allocation and paired `deposit_address` and `house_address` rules in Keys and addresses and the records table. The second rail binding reuses the first allocation. Replay rejects account index 0, gaps, collisions and changed bindings. Update snapshots, checker and vectors.
+3. **Spec 1c and 1m step 0, blocks 7d–7j:** adopt the full records table, actual-fee and uncertain-outcome lifecycle, grammar, replay, snapshots, checker and vectors. Add internal operation routes to 1o. The gate is green before backend work past 7c.
+4. **Spec 3a-3, blocks 7g:** adopt the Interface amendment and apply authorization, backup, sender reservations and watches to all three operation types.
+5. **Spec 1c origin, blocks 7e:** on Ethereum reject null origin, use the token log sender or the top-level empty-calldata ETH sender; preserve Bitcoin's input rules.
+
+## For the owner before launch
+
+Create and fund two independent provider accounts and supply their keys; review the spike and any mismatch. Decide and approve the per-top-up launch cap (default 0.01 ETH). Approve spec 1m and its pilot controls, seed backup and restore drill, provider limits, certification evidence and launch configuration before funding mainnet.
 
 ## Certification
 
