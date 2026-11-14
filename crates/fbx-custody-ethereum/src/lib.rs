@@ -276,41 +276,60 @@ pub enum AddressError {
     ForbiddenDestination,
 }
 
-/// Derives the Ethereum address at the caller-supplied BIP-44 index.
+/// Derives the account's extended public key at `m/44'/60'/0'/0`, wiping the seed and every
+/// private key it holds once the public key exists.
 ///
 /// # Errors
-/// Returns an error for an invalid mnemonic, index, or key derivation.
-pub fn derive_address(
+/// Returns an error for an invalid mnemonic or key derivation.
+pub fn account_xpub(
     mnemonic: &str,
     passphrase: Option<&str>,
-    index: u32,
-) -> Result<String, AddressError> {
-    use bitcoin::bip32::{ChildNumber, Xpriv};
-    use bitcoin::secp256k1::{PublicKey, Secp256k1};
+) -> Result<bitcoin::bip32::Xpub, AddressError> {
+    use bitcoin::bip32::{ChildNumber, Xpriv, Xpub};
+    use bitcoin::secp256k1::Secp256k1;
 
-    let mnemonic =
-        bip39::Mnemonic::parse(mnemonic).map_err(|_error| AddressError::InvalidMnemonic)?;
     let path = [
         ChildNumber::from_hardened_idx(44),
         ChildNumber::from_hardened_idx(60),
         ChildNumber::from_hardened_idx(0),
         ChildNumber::from_normal_idx(0),
-        ChildNumber::from_normal_idx(index),
     ]
     .into_iter()
     .collect::<Result<Vec<_>, _>>()
     .map_err(|_error| AddressError::InvalidDerivation)?;
-    let seed = zeroize::Zeroizing::new(mnemonic.to_seed(passphrase.unwrap_or("")));
-    let mut key = Xpriv::new_master(bitcoin::Network::Bitcoin, seed.as_ref())
-        .map_err(|_error| AddressError::InvalidDerivation)?;
+    let mut key = {
+        let mnemonic =
+            bip39::Mnemonic::parse(mnemonic).map_err(|_error| AddressError::InvalidMnemonic)?;
+        let seed = zeroize::Zeroizing::new(mnemonic.to_seed(passphrase.unwrap_or("")));
+        Xpriv::new_master(bitcoin::Network::Bitcoin, seed.as_ref())
+            .map_err(|_error| AddressError::InvalidDerivation)?
+    };
     let secp = Secp256k1::new();
     for step in path {
         let next = key.derive_priv(&secp, &[step]);
         key.private_key.non_secure_erase();
         key = next.map_err(|_error| AddressError::InvalidDerivation)?;
     }
-    let public = PublicKey::from_secret_key(&secp, &key.private_key).serialize_uncompressed();
+    let account = Xpub::from_priv(&secp, &key);
     key.private_key.non_secure_erase();
+    Ok(account)
+}
+
+/// Derives the Ethereum address at the caller-supplied index from the account's extended
+/// public key alone; no private key is touched.
+///
+/// # Errors
+/// Returns an error for an index outside the non-hardened range.
+pub fn derive_address(account: &bitcoin::bip32::Xpub, index: u32) -> Result<String, AddressError> {
+    use bitcoin::bip32::ChildNumber;
+    use bitcoin::secp256k1::Secp256k1;
+
+    let step =
+        ChildNumber::from_normal_idx(index).map_err(|_error| AddressError::InvalidDerivation)?;
+    let child = account
+        .derive_pub(&Secp256k1::verification_only(), &[step])
+        .map_err(|_error| AddressError::InvalidDerivation)?;
+    let public = child.public_key.serialize_uncompressed();
     let hash = Keccak256::digest(&public[1..]);
     Ok(format!("0x{}", lower_hex(&hash[12..])))
 }
