@@ -77,6 +77,7 @@ pub struct PairedReader {
     providers: [Rpc; 2],
     finality: Finality,
     max_age: Duration,
+    max_future_skew: Duration,
     state: Mutex<RailState>,
 }
 
@@ -84,10 +85,18 @@ pub struct PairedReader {
 struct RailState {
     paused: bool,
     generation: u64,
+    checks: Vec<Check>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Check {
+    Startup,
+    Finality,
+    Block(u64),
 }
 
 impl PairedReader {
-    /// Creates a reader with bounded requests and a configured freshness limit.
+    /// Creates a reader with bounded requests, freshness limit and future clock skew allowance.
     #[must_use]
     pub fn new(
         first: &str,
@@ -95,6 +104,7 @@ impl PairedReader {
         timeout: Duration,
         finality: Finality,
         max_age: Duration,
+        max_future_skew: Duration,
     ) -> Self {
         Self {
             providers: [
@@ -103,9 +113,11 @@ impl PairedReader {
             ],
             finality,
             max_age,
+            max_future_skew,
             state: Mutex::new(RailState {
                 paused: true,
                 generation: 0,
+                checks: Vec::new(),
             }),
         }
     }
@@ -114,25 +126,53 @@ impl PairedReader {
     pub fn paused(&self) -> bool {
         self.state.lock().map_or(true, |state| state.paused)
     }
-    fn snapshot(&self) -> (bool, u64) {
+    fn snapshot(&self) -> (bool, u64, Vec<Check>) {
         self.state
             .lock()
-            .map_or((true, u64::MAX), |state| (state.paused, state.generation))
+            .map_or((true, u64::MAX, Vec::new()), |state| {
+                (state.paused, state.generation, state.checks.clone())
+            })
     }
-    fn finish<T>(&self, generation: u64, result: Result<T, PairError>) -> Result<T, PairError> {
+    fn finish<T>(
+        &self,
+        generation: u64,
+        check: Option<Check>,
+        result: Result<T, PairError>,
+    ) -> Result<T, PairError> {
         let Ok(mut state) = self.state.lock() else {
             return Err(PairError::Paused);
         };
         if result.is_err() {
             state.paused = true;
+            if let Some(check) = check
+                && !state.checks.contains(&check)
+            {
+                state.checks.push(check);
+            }
             state.generation = state.generation.saturating_add(1);
             result
         } else if state.generation == generation && generation != u64::MAX {
             state.paused = false;
+            state.checks.clear();
             result
         } else {
             Err(PairError::Paused)
         }
+    }
+    async fn recover(&self, checks: &[Check]) -> Result<(), PairError> {
+        self.startup_inner().await?;
+        for check in checks {
+            match check {
+                Check::Startup => {}
+                Check::Finality => {
+                    self.final_inner().await?;
+                }
+                Check::Block(height) => {
+                    self.block(&format!("0x{height:x}")).await?;
+                }
+            }
+        }
+        Ok(())
     }
     async fn both(&self, method: &'static str, params: Value) -> Result<[Value; 2], PairError> {
         let a = self.providers[0]
@@ -187,87 +227,6 @@ impl PairedReader {
         Ok(block)
     }
     async fn final_inner(&self) -> Result<BlockRef, PairError> {
-        let heights = match self.finality {
-            Finality::Finalized => {
-                let blocks = self
-                    .both("eth_getBlockByNumber", json!(["finalized", false]))
-                    .await?;
-                [
-                    parse_block(&blocks[0])?.height,
-                    parse_block(&blocks[1])?.height,
-                ]
-            }
-            Finality::Depth(depth) => {
-                let offset = depth.checked_sub(1).ok_or(PairError::Invalid {
-                    method: "eth_blockNumber",
-                })?;
-                let values = self.both("eth_blockNumber", json!([])).await?;
-                [
-                    quantity(&values[0])?
-                        .checked_sub(offset)
-                        .ok_or(PairError::Invalid {
-                            method: "eth_blockNumber",
-                        })?,
-                    quantity(&values[1])?
-                        .checked_sub(offset)
-                        .ok_or(PairError::Invalid {
-                            method: "eth_blockNumber",
-                        })?,
-                ]
-            }
-        };
-        self.block(&format!("0x{:x}", heights[0].min(heights[1])))
-            .await
-    }
-    /// Checks the common finalized height and canonical hash.
-    ///
-    /// # Errors
-    /// Returns an error for missing, invalid, or conflicting provider data.
-    pub async fn final_height(&self) -> Result<BlockRef, PairError> {
-        let (paused, generation) = self.snapshot();
-        let result = async {
-            if paused {
-                self.startup_inner().await?;
-            }
-            self.final_inner().await
-        }
-        .await;
-        self.finish(generation, result)
-    }
-    /// Checks a block identity at any depth.
-    ///
-    /// # Errors
-    /// Returns an error when either canonical block is unavailable or disagrees.
-    pub async fn in_chain(&self, height: u64, hash: &str) -> Result<bool, PairError> {
-        let (paused, generation) = self.snapshot();
-        let result = async {
-            if paused {
-                self.startup_inner().await?;
-            }
-            if hash.len() != 66
-                || !hash.starts_with("0x")
-                || !hash.as_bytes()[2..].iter().all(u8::is_ascii_hexdigit)
-            {
-                return Err(PairError::Invalid { method: "in_chain" });
-            }
-            self.block(&format!("0x{height:x}"))
-                .await
-                .map(|block| block.hash.eq_ignore_ascii_case(hash))
-        }
-        .await;
-        self.finish(generation, result)
-    }
-    /// Verifies chain identity and freshness of each provider's final block.
-    ///
-    /// # Errors
-    /// Returns an error for unavailable, stale, malformed or conflicting evidence.
-    pub async fn startup(&self) -> Result<BlockRef, PairError> {
-        let (_, generation) = self.snapshot();
-        self.finish(generation, self.startup_inner().await)
-    }
-    async fn startup_inner(&self) -> Result<BlockRef, PairError> {
-        self.agreed("eth_chainId", json!([])).await?;
-        self.block("0x0").await?;
         let tags = match self.finality {
             Finality::Finalized => ["finalized".to_owned(), "finalized".to_owned()],
             Finality::Depth(depth) => {
@@ -275,21 +234,23 @@ impl PairedReader {
                     method: "eth_blockNumber",
                 })?;
                 let values = self.both("eth_blockNumber", json!([])).await?;
-                let tag = |v: &Value| -> Result<String, PairError> {
+                let tag = |value: &Value| -> Result<String, PairError> {
                     Ok(format!(
                         "0x{:x}",
-                        quantity(v)?.checked_sub(offset).ok_or(PairError::Invalid {
-                            method: "eth_blockNumber"
-                        })?
+                        quantity(value)?
+                            .checked_sub(offset)
+                            .ok_or(PairError::Invalid {
+                                method: "eth_blockNumber"
+                            })?
                     ))
                 };
                 [tag(&values[0])?, tag(&values[1])?]
             }
         };
-        let a = self.providers[0]
+        let first = self.providers[0]
             .request_nullable::<_, Value>("eth_getBlockByNumber", json!([tags[0], false]))
             .await;
-        let b = self.providers[1]
+        let second = self.providers[1]
             .request_nullable::<_, Value>("eth_getBlockByNumber", json!([tags[1], false]))
             .await;
         let now = SystemTime::now()
@@ -298,7 +259,8 @@ impl PairedReader {
                 method: "timestamp",
             })?
             .as_secs();
-        for ((provider, result), tag) in [1, 2].into_iter().zip([a, b]).zip(tags) {
+        let mut blocks = Vec::new();
+        for ((provider, result), tag) in [1, 2].into_iter().zip([first, second]).zip(tags) {
             let value = result
                 .map_err(|error| classify(error, provider, "eth_getBlockByNumber"))?
                 .ok_or(PairError::Missing {
@@ -313,10 +275,105 @@ impl PairedReader {
                 });
             }
             let timestamp = quantity(&value["timestamp"])?;
-            if now.saturating_sub(timestamp) > self.max_age.as_secs() {
+            if timestamp
+                > now
+                    .checked_add(self.max_future_skew.as_secs())
+                    .ok_or(PairError::Invalid {
+                        method: "timestamp",
+                    })?
+                || now.saturating_sub(timestamp) > self.max_age.as_secs()
+            {
                 return Err(PairError::Stale { provider });
             }
+            blocks.push(block);
         }
+        let first = self.providers[0]
+            .request_nullable::<_, Value>(
+                "eth_getBlockByNumber",
+                json!([format!("0x{:x}", blocks[0].height), false]),
+            )
+            .await;
+        let second = self.providers[1]
+            .request_nullable::<_, Value>(
+                "eth_getBlockByNumber",
+                json!([format!("0x{:x}", blocks[1].height), false]),
+            )
+            .await;
+        for ((provider, result), block) in [1, 2].into_iter().zip([first, second]).zip(&blocks) {
+            let value = result
+                .map_err(|error| classify(error, provider, "eth_getBlockByNumber"))?
+                .ok_or(PairError::Missing {
+                    provider,
+                    method: "eth_getBlockByNumber",
+                })?;
+            if parse_block(&value)? != *block {
+                return Err(PairError::Disagreement {
+                    method: "eth_getBlockByNumber",
+                });
+            }
+        }
+        let height = blocks[0].height.min(blocks[1].height);
+        let cut = self.block(&format!("0x{height:x}")).await?;
+        for block in &blocks {
+            if block.height == height && *block != cut {
+                return Err(PairError::Disagreement {
+                    method: "eth_getBlockByNumber",
+                });
+            }
+        }
+        Ok(cut)
+    }
+    /// Checks the common finalized height and canonical hash.
+    ///
+    /// # Errors
+    /// Returns an error for missing, invalid, or conflicting provider data.
+    pub async fn final_height(&self) -> Result<BlockRef, PairError> {
+        let (paused, generation, checks) = self.snapshot();
+        if paused && let Err(error) = self.recover(&checks).await {
+            return self.finish(generation, None, Err(error));
+        }
+        self.finish(generation, Some(Check::Finality), self.final_inner().await)
+    }
+    /// Checks a block identity at any depth.
+    ///
+    /// # Errors
+    /// Returns an error when either canonical block is unavailable or disagrees.
+    pub async fn in_chain(&self, height: u64, hash: &str) -> Result<bool, PairError> {
+        let (paused, generation, checks) = self.snapshot();
+        if paused && let Err(error) = self.recover(&checks).await {
+            return self.finish(generation, None, Err(error));
+        }
+        let result = async {
+            if hash.len() != 66
+                || !hash.starts_with("0x")
+                || !hash.as_bytes()[2..].iter().all(u8::is_ascii_hexdigit)
+            {
+                return Err(PairError::Invalid { method: "in_chain" });
+            }
+            self.block(&format!("0x{height:x}"))
+                .await
+                .map(|block| block.hash.eq_ignore_ascii_case(hash))
+        }
+        .await;
+        self.finish(generation, Some(Check::Block(height)), result)
+    }
+    /// Verifies chain identity and freshness of each provider's final block.
+    ///
+    /// # Errors
+    /// Returns an error for unavailable, stale, malformed or conflicting evidence.
+    pub async fn startup(&self) -> Result<BlockRef, PairError> {
+        let (paused, generation, checks) = self.snapshot();
+        if paused
+            && !checks.is_empty()
+            && let Err(error) = self.recover(&checks).await
+        {
+            return self.finish(generation, None, Err(error));
+        }
+        self.finish(generation, Some(Check::Startup), self.startup_inner().await)
+    }
+    async fn startup_inner(&self) -> Result<BlockRef, PairError> {
+        self.agreed("eth_chainId", json!([])).await?;
+        self.block("0x0").await?;
         self.final_inner().await
     }
 }
