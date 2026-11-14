@@ -22,7 +22,7 @@ impl Anvil {
     pub async fn start() -> Self {
         let exe = std::env::var_os("ANVIL_EXE")
             .expect("ANVIL_EXE is required: eval \"$(check/anvil.sh)\"");
-        let rpc = Rpc::new(String::new());
+        let rpc = Rpc::new(String::new(), Duration::from_secs(2));
         let child = Command::new(exe)
             .args([
                 "--host",
@@ -160,17 +160,23 @@ pub struct Receipt {
 }
 
 impl Rpc {
-    fn new(url: String) -> Self {
+    /// Returns the endpoint URL.
+    #[must_use]
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    fn new(url: String, timeout: Duration) -> Self {
         Self {
             url,
             client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(2))
+                .timeout(timeout)
                 .build()
                 .expect("build HTTP client"),
         }
     }
 
-    async fn request<P: Serialize, T: DeserializeOwned>(
+    pub(crate) async fn request<P: Serialize, T: DeserializeOwned>(
         &self,
         method: &'static str,
         params: P,
@@ -180,7 +186,7 @@ impl Rpc {
             .ok_or(Error::InvalidResponse)
     }
 
-    async fn request_nullable<P: Serialize, T: DeserializeOwned>(
+    pub(crate) async fn request_nullable<P: Serialize, T: DeserializeOwned>(
         &self,
         method: &'static str,
         params: P,
@@ -400,3 +406,6 @@ pub fn validate_withdrawal_address(
     }
     Ok(format!("0x{address}"))
 }
+
+mod providers;
+pub use providers::{BlockRef, Finality, PairError, PairedReader};
