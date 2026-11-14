@@ -1,6 +1,6 @@
 #![doc = "An anvil harness and a small Ethereum JSON-RPC client."]
 
-use std::net::TcpListener;
+use std::io::BufRead;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
@@ -22,28 +22,42 @@ impl Anvil {
     pub async fn start() -> Self {
         let exe = std::env::var_os("ANVIL_EXE")
             .expect("ANVIL_EXE is required: eval \"$(check/anvil.sh)\"");
-        let listener = TcpListener::bind("127.0.0.1:0").expect("allocate anvil port");
-        let port = listener.local_addr().expect("local address").port();
-        drop(listener);
-        let child = Command::new(exe)
+        let mut child = Command::new(exe)
             .args([
                 "--host",
                 "127.0.0.1",
                 "--port",
-                &port.to_string(),
+                "0",
                 "--chain-id",
                 "31337",
                 "--mnemonic",
                 "test test test test test test test test test test test junk",
-                "--silent",
             ])
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .expect("start anvil");
+        let stdout = child.stdout.take().expect("anvil's standard output");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(stdout);
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|read| read > 0) {
+                if let Some(address) = line.trim().strip_prefix("Listening on ") {
+                    let _ = sender.send(address.to_owned());
+                    break;
+                }
+                line.clear();
+            }
+            let _ = std::io::copy(&mut reader, &mut std::io::sink());
+        });
+        let Ok(address) = receiver.recv_timeout(ANVIL_START) else {
+            let _ = child.kill();
+            panic!("anvil did not report the address it listens on");
+        };
         let mut anvil = Self {
             child,
-            rpc: Rpc::new(format!("http://127.0.0.1:{port}")),
+            rpc: Rpc::new(format!("http://{address}")),
         };
         for _ in 0..100 {
             if let Some(status) = anvil.child.try_wait().expect("check anvil process") {
@@ -54,7 +68,7 @@ impl Anvil {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        panic!("anvil did not answer on port {port}");
+        panic!("anvil did not answer at {}", anvil.rpc.url);
     }
 
     /// Returns the client for this node.
@@ -102,6 +116,9 @@ pub struct RpcError {
     /// Error message.
     pub message: String,
 }
+
+/// How long [`Anvil::start`] waits for anvil to report the address it bound.
+pub const ANVIL_START: Duration = Duration::from_secs(10);
 
 /// How many times [`Rpc::receipt`] asks for a receipt before giving up.
 pub const RECEIPT_ATTEMPTS: u32 = 100;
@@ -275,9 +292,6 @@ pub fn derive_address(
 
     let mnemonic =
         bip39::Mnemonic::parse(mnemonic).map_err(|_error| AddressError::InvalidMnemonic)?;
-    let seed = mnemonic.to_seed(passphrase.unwrap_or(""));
-    let master = Xpriv::new_master(bitcoin::Network::Bitcoin, &seed)
-        .map_err(|_error| AddressError::InvalidDerivation)?;
     let path = [
         ChildNumber::from_hardened_idx(44),
         ChildNumber::from_hardened_idx(60),
@@ -288,11 +302,17 @@ pub fn derive_address(
     .into_iter()
     .collect::<Result<Vec<_>, _>>()
     .map_err(|_error| AddressError::InvalidDerivation)?;
-    let secp = Secp256k1::new();
-    let child = master
-        .derive_priv(&secp, &path)
+    let seed = zeroize::Zeroizing::new(mnemonic.to_seed(passphrase.unwrap_or("")));
+    let mut key = Xpriv::new_master(bitcoin::Network::Bitcoin, seed.as_ref())
         .map_err(|_error| AddressError::InvalidDerivation)?;
-    let public = PublicKey::from_secret_key(&secp, &child.private_key).serialize_uncompressed();
+    let secp = Secp256k1::new();
+    for step in path {
+        let next = key.derive_priv(&secp, &[step]);
+        key.private_key.non_secure_erase();
+        key = next.map_err(|_error| AddressError::InvalidDerivation)?;
+    }
+    let public = PublicKey::from_secret_key(&secp, &key.private_key).serialize_uncompressed();
+    key.private_key.non_secure_erase();
     let hash = Keccak256::digest(&public[1..]);
     Ok(format!("0x{}", lower_hex(&hash[12..])))
 }
