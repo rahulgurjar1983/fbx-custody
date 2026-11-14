@@ -1,0 +1,132 @@
+#![doc = "Paired provider finality tests."]
+
+mod support;
+
+use fbx_custody_ethereum::{Anvil, Finality, PairError, PairedReader};
+use std::time::Duration;
+use support::{Fault, Proxy, rpc};
+
+async fn setup() -> (Anvil, Proxy, PairedReader) {
+    let node = Anvil::start().await;
+    for _ in 0..3 {
+        rpc(node.rpc().url(), "evm_mine", serde_json::json!([])).await;
+    }
+    let proxy = Proxy::start(node.rpc().url());
+    let pair = PairedReader::new(
+        node.rpc().url(),
+        &proxy.url(),
+        Duration::from_millis(200),
+        Finality::Depth(3),
+        Duration::from_mins(30),
+    );
+    (node, proxy, pair)
+}
+
+#[tokio::test]
+async fn in_chain_detects_a_deep_reorg() {
+    let (node, _proxy, pair) = setup().await;
+    let snapshot = rpc(node.rpc().url(), "evm_snapshot", serde_json::json!([])).await;
+    for _ in 0..6 {
+        rpc(node.rpc().url(), "evm_mine", serde_json::json!([])).await;
+    }
+    let old = pair.final_height().await.unwrap();
+    assert_eq!(old.height, 7);
+    assert!(pair.in_chain(old.height, &old.hash).await.unwrap());
+    rpc(
+        node.rpc().url(),
+        "evm_revert",
+        serde_json::json!([snapshot]),
+    )
+    .await;
+    rpc(
+        node.rpc().url(),
+        "evm_setNextBlockTimestamp",
+        serde_json::json!([2_000_000_000]),
+    )
+    .await;
+    for _ in 0..6 {
+        rpc(node.rpc().url(), "evm_mine", serde_json::json!([])).await;
+    }
+    assert!(!pair.in_chain(old.height, &old.hash).await.unwrap());
+    assert!(matches!(
+        pair.in_chain(9999, &old.hash).await,
+        Err(PairError::Missing { .. })
+    ));
+}
+
+#[tokio::test]
+async fn provider_disagreement_pauses_the_rail() {
+    let (node, proxy, pair) = setup().await;
+    pair.startup().await.unwrap();
+    proxy.set(Fault::Rewrite("eth_blockNumber", serde_json::json!("0x2")));
+    assert_eq!(pair.final_height().await.unwrap().height, 0);
+    proxy.set(Fault::None);
+    proxy.set(Fault::Rewrite("eth_chainId", serde_json::json!("0x1")));
+    assert!(matches!(
+        pair.startup().await,
+        Err(PairError::Disagreement { .. })
+    ));
+    assert!(pair.paused());
+    proxy.set(Fault::None);
+    pair.startup().await.unwrap();
+    assert!(!pair.paused());
+    let mut block = rpc(
+        node.rpc().url(),
+        "eth_getBlockByNumber",
+        serde_json::json!(["0x1", false]),
+    )
+    .await;
+    block["hash"] = serde_json::json!(format!("0x{}", "ab".repeat(32)));
+    proxy.set(Fault::Rewrite("eth_getBlockByNumber", block));
+    assert!(matches!(
+        pair.final_height().await,
+        Err(PairError::Disagreement {
+            method: "eth_getBlockByNumber"
+        })
+    ));
+    assert!(pair.paused());
+    proxy.set(Fault::None);
+    pair.startup().await.unwrap();
+    assert!(!pair.paused());
+}
+
+#[tokio::test]
+async fn missing_provider_data_stops_progress() {
+    let (node, proxy, pair) = setup().await;
+    let mut stale = rpc(
+        node.rpc().url(),
+        "eth_getBlockByNumber",
+        serde_json::json!(["0x1", false]),
+    )
+    .await;
+    stale["timestamp"] = serde_json::json!("0x0");
+    proxy.set(Fault::Stale(stale));
+    assert!(matches!(
+        pair.startup().await,
+        Err(PairError::Stale { provider: 2 })
+    ));
+    assert!(pair.paused());
+    proxy.set(Fault::Rewrite(
+        "eth_getBlockByNumber",
+        serde_json::Value::Null,
+    ));
+    assert!(matches!(
+        pair.final_height().await,
+        Err(PairError::Missing { provider: 2, .. })
+    ));
+    assert!(pair.paused());
+    proxy.set(Fault::Delay("eth_getBlockByNumber", Duration::from_secs(1)));
+    assert!(matches!(
+        pair.final_height().await,
+        Err(PairError::Timeout { provider: 2, .. })
+    ));
+    assert!(pair.paused());
+    proxy.set(Fault::Drop("eth_getBlockByNumber"));
+    assert!(matches!(
+        pair.final_height().await,
+        Err(PairError::Unavailable { .. })
+    ));
+    proxy.set(Fault::None);
+    pair.final_height().await.unwrap();
+    assert!(!pair.paused());
+}
