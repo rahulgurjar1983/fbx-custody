@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use fbx_custody_api::{
-    Address, AttemptKind, BlockRef, Broadcast, CustodyError, CustodyWrite, Outpoint, Signed,
-    Spender, Status,
+    Address, AttemptKind, BlockRef, Broadcast, CustodyError, CustodyWrite, Outpoint, Reserved,
+    Signed, Spender, Status,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -130,7 +130,7 @@ fn btc(sats: u64) -> String {
     format!("{}.{:08}", sats / SATS_PER_BTC, sats % SATS_PER_BTC)
 }
 
-fn to_sats(method: &'static str, btc: f64) -> Result<u64, CustodyError> {
+pub(crate) fn to_sats(method: &'static str, btc: f64) -> Result<u64, CustodyError> {
     bitcoin::Amount::from_btc(btc)
         .map(bitcoin::Amount::to_sat)
         .map_err(|e| CustodyError::Decode {
@@ -171,7 +171,7 @@ impl BitcoinNode {
 
     async fn sign(&self, psbt: String) -> Result<String, CustodyError> {
         let processed: Processed = self
-            .call("walletprocesspsbt", json!([psbt, true]), true)
+            .signing("walletprocesspsbt", json!([psbt, true]))
             .await?;
         if !processed.complete {
             return Err(CustodyError::Decode {
@@ -294,7 +294,7 @@ impl BitcoinNode {
         Ok(pool.iter().any(|t| t == txid))
     }
 
-    async fn tip(&self) -> Result<u64, CustodyError> {
+    async fn block_count(&self) -> Result<u64, CustodyError> {
         self.call("getblockcount", json!([]), false).await
     }
 
@@ -302,10 +302,10 @@ impl BitcoinNode {
         &self,
         coin: &Outpoint,
         from: u64,
-        not: &str,
+        not: Option<&str>,
         blocks: &mut BTreeMap<u64, Block>,
     ) -> Result<Option<Spender>, CustodyError> {
-        let tip = self.tip().await?;
+        let tip = self.block_count().await?;
         let Some(last) = tip.checked_sub(FINAL_CONFIRMATIONS - 1) else {
             return Ok(None);
         };
@@ -319,7 +319,7 @@ impl BitcoinNode {
                 continue;
             };
             for tx in &block.tx {
-                if tx.txid != not
+                if Some(tx.txid.as_str()) != not
                     && tx
                         .vin
                         .iter()
@@ -338,7 +338,11 @@ impl BitcoinNode {
         Ok(None)
     }
 
-    async fn gone(&self, coins: &[Outpoint], not: &str) -> Result<Vec<Spender>, CustodyError> {
+    async fn gone(
+        &self,
+        coins: &[Outpoint],
+        not: Option<&str>,
+    ) -> Result<Vec<Spender>, CustodyError> {
         let mut blocks = BTreeMap::new();
         let mut spenders: Vec<Spender> = Vec::new();
         let mut seen = BTreeSet::new();
@@ -351,7 +355,8 @@ impl BitcoinNode {
                 return Err(CustodyError::Decode {
                     method: "status",
                     detail: format!(
-                        "more than {MAX_COINS_WALKED} coins behind attempt {not}; the walk stops rather than guess"
+                        "more than {MAX_COINS_WALKED} coins behind {}; the walk stops rather than guess",
+                        not.map_or_else(|| "these coins".to_owned(), |t| format!("attempt {t}"))
                     ),
                 });
             }
@@ -518,10 +523,9 @@ impl CustodyWrite for BitcoinNode {
         }
         let rate = attempt.fee.div_ceil(before.vsize) + FEE_RATE;
         let bumped: Bumped = self
-            .call(
+            .signing(
                 "psbtbumpfee",
                 json!([attempt.txid, {"fee_rate": rate, "original_change_index": change}]),
-                true,
             )
             .await?;
         let hex = self.sign(bumped.psbt).await?;
@@ -659,7 +663,7 @@ impl CustodyWrite for BitcoinNode {
             )
             .await?;
         let signed: Value = self
-            .call("signrawtransactionwithwallet", json!([raw]), true)
+            .signing("signrawtransactionwithwallet", json!([raw]))
             .await?;
         let hex = match (signed["complete"].as_bool(), signed["hex"].as_str()) {
             (Some(true), Some(hex)) => hex.to_owned(),
@@ -757,7 +761,7 @@ impl CustodyWrite for BitcoinNode {
                 });
             }
         }
-        let spenders = self.gone(&signed.inputs, &signed.txid).await?;
+        let spenders = self.gone(&signed.inputs, Some(&signed.txid)).await?;
         if spenders.is_empty() {
             Ok(Status::NotSent)
         } else {
@@ -783,6 +787,19 @@ impl CustodyWrite for BitcoinNode {
         if let Some(found) = self.labelled("house").await? {
             return Ok(found);
         }
+        if self.pilot.is_some() {
+            return Err(CustodyError::Wallet(
+                "it has no address labelled house, and under the pilot's rules the backend makes none"
+                    .to_owned(),
+            ));
+        }
         self.make_address("house").await
+    }
+
+    async fn spenders(&self, reserved: &Reserved) -> Result<Vec<Spender>, CustodyError> {
+        self.index_synced().await?;
+        match reserved {
+            Reserved::Outpoints(coins) => self.gone(coins, None).await,
+        }
     }
 }

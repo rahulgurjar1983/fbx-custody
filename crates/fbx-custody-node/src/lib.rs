@@ -1,14 +1,15 @@
 //! The `node` backend for one Bitcoin rail: our own keys, in one Bitcoin Core descriptor wallet,
 //! read over JSON-RPC (spec 3a-1).
 //!
-//! It serves regtest (CI) and testnet4 (certification) only and refuses any other chain, so it
-//! never holds a coin of value.
+//! For a test journal it serves regtest (CI) and testnet4 (certification) only; it takes the
+//! main chain only when told the journal is the pilot's mainnet one, and then always under the
+//! pilot's wallet rules (spec 3a-3 section 6; spec 1m section 4, "Bitcoin wallet").
 
 mod write;
 
 pub use write::{FEE_RATE, SCAN_BLOCKS};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -16,7 +17,7 @@ use corepc_types::model::{TransactionCategory, TransactionItem};
 use corepc_types::v30::ListSinceBlock;
 use fbx_custody_api::{
     AccountId, Address, BlockRef, Cursor, Custody, CustodyError, Deposit, Identity, Network,
-    Pending,
+    Pending, Tip,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -28,13 +29,44 @@ pub const RPC_BOUND: Duration = Duration::from_secs(10);
 /// The confirmations that make a Bitcoin block final (spec 3, "Finality").
 pub const FINAL_CONFIRMATIONS: u64 = 6;
 
-/// The network a node's chain name stands for, if this backend may serve it.
+/// How long one signing call may keep the wallet open, in seconds (spec 3a-3 section 10,
+/// decided 14).
+pub const UNLOCK_SECONDS: u64 = 5;
+
+/// The journal a backend serves, which decides the chains it may take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Journal {
+    /// A test journal: regtest or testnet4.
+    Test,
+    /// The pilot's mainnet journal: the main chain only.
+    Mainnet,
+}
+
+/// The network a node's chain name stands for, if this backend may serve it for `journal`.
 #[must_use]
-pub fn chain_network(chain: &str) -> Option<Network> {
-    match chain {
-        "regtest" => Some(Network::BitcoinRegtest),
-        "testnet4" => Some(Network::BitcoinTestnet4),
+pub fn chain_network(chain: &str, journal: Journal) -> Option<Network> {
+    match (journal, chain) {
+        (Journal::Test, "regtest") => Some(Network::BitcoinRegtest),
+        (Journal::Test, "testnet4") => Some(Network::BitcoinTestnet4),
+        (Journal::Mainnet, "main") => Some(Network::BitcoinMainnet),
         _ => None,
+    }
+}
+
+/// The wallet's passphrase, which the backend sends only to open the wallet for one signing call.
+pub struct Passphrase(String);
+
+impl Passphrase {
+    /// Wraps the passphrase's text.
+    #[must_use]
+    pub const fn new(text: String) -> Self {
+        Self(text)
+    }
+}
+
+impl fmt::Debug for Passphrase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Passphrase(..)")
     }
 }
 
@@ -68,6 +100,8 @@ pub struct BitcoinNode {
     rpc: Rpc,
     network: Network,
     making_address: tokio::sync::Mutex<()>,
+    pilot: Option<Passphrase>,
+    signer: tokio::sync::Mutex<()>,
 }
 
 #[derive(Deserialize)]
@@ -85,6 +119,57 @@ struct RpcError {
 #[derive(Deserialize)]
 struct ChainInfo {
     chain: String,
+}
+
+#[derive(Deserialize)]
+struct Best {
+    bestblockhash: String,
+}
+
+#[derive(Deserialize)]
+struct TipHeader {
+    height: u64,
+    time: u64,
+}
+
+#[derive(Deserialize)]
+struct WalletRules {
+    descriptors: bool,
+    unlocked_until: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct Balances {
+    mine: Mine,
+}
+
+#[derive(Deserialize)]
+struct Mine {
+    trusted: f64,
+    untrusted_pending: f64,
+    immature: f64,
+}
+
+#[derive(Deserialize)]
+struct Spent {
+    vin: Vec<SpentInput>,
+}
+
+#[derive(Deserialize)]
+struct SpentInput {
+    coinbase: Option<String>,
+    prevout: Option<Prevout>,
+}
+
+#[derive(Deserialize)]
+struct Prevout {
+    #[serde(rename = "scriptPubKey")]
+    script: PrevScript,
+}
+
+#[derive(Deserialize)]
+struct PrevScript {
+    address: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -117,14 +202,38 @@ const WALLET_NOT_FOUND: i64 = -18;
 const NO_SUCH_LABEL: i64 = -11;
 
 impl BitcoinNode {
-    /// Connects to the node, refuses any chain but regtest and testnet4, and loads the rail's
-    /// wallet, creating it on first use.
+    /// Connects to the node for a test journal, refuses any chain but regtest and testnet4, and
+    /// loads the rail's wallet, creating it on first use.
     ///
     /// # Errors
     ///
     /// Fails if the node cannot be reached, is on another chain, or the wallet cannot be loaded
     /// or made.
     pub async fn connect(rpc: Rpc) -> Result<Self, CustodyError> {
+        Self::open(rpc, Journal::Test, None).await
+    }
+
+    /// Connects to the node under the pilot's wallet rules: the chain `journal` allows, and an
+    /// existing encrypted descriptor wallet, opened with `passphrase` for one signing call at a
+    /// time. It creates no wallet and no house address.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the node cannot be reached or is on a chain `journal` does not allow, or the
+    /// wallet is missing, unencrypted or not a descriptor wallet.
+    pub async fn connect_pilot(
+        rpc: Rpc,
+        journal: Journal,
+        passphrase: Passphrase,
+    ) -> Result<Self, CustodyError> {
+        Self::open(rpc, journal, Some(passphrase)).await
+    }
+
+    async fn open(
+        rpc: Rpc,
+        journal: Journal,
+        pilot: Option<Passphrase>,
+    ) -> Result<Self, CustodyError> {
         let http = reqwest::Client::builder()
             .timeout(RPC_BOUND)
             .build()
@@ -137,9 +246,12 @@ impl BitcoinNode {
             rpc,
             network: Network::BitcoinRegtest,
             making_address: tokio::sync::Mutex::new(()),
+            pilot,
+            signer: tokio::sync::Mutex::new(()),
         };
         let info: ChainInfo = node.call("getblockchaininfo", json!([]), false).await?;
-        node.network = chain_network(&info.chain).ok_or(CustodyError::Chain(info.chain))?;
+        node.network =
+            chain_network(&info.chain, journal).ok_or(CustodyError::Chain(info.chain))?;
         let indexes: Value = node.call("getindexinfo", json!([]), false).await?;
         if indexes.get("txindex").is_none() {
             return Err(CustodyError::Chain(
@@ -154,6 +266,13 @@ impl BitcoinNode {
                 .await
             {
                 Ok(_) => {}
+                Err(CustodyError::Rpc { code, .. })
+                    if code == WALLET_NOT_FOUND && node.pilot.is_some() =>
+                {
+                    return Err(CustodyError::Wallet(format!(
+                        "{wallet} does not exist, and under the pilot's rules the backend makes none"
+                    )));
+                }
                 Err(CustodyError::Rpc { code, .. }) if code == WALLET_NOT_FOUND => {
                     node.call::<Value>("createwallet", json!([wallet]), false)
                         .await?;
@@ -161,7 +280,55 @@ impl BitcoinNode {
                 Err(e) => return Err(e),
             }
         }
+        if node.pilot.is_some() {
+            let rules: WalletRules = node.call("getwalletinfo", json!([]), true).await?;
+            if !rules.descriptors {
+                return Err(CustodyError::Wallet(format!(
+                    "{} is a legacy wallet, not a descriptor wallet",
+                    node.rpc.wallet
+                )));
+            }
+            if rules.unlocked_until.is_none() {
+                return Err(CustodyError::Wallet(format!(
+                    "{} is not encrypted",
+                    node.rpc.wallet
+                )));
+            }
+        }
         Ok(node)
+    }
+
+    /// Runs one wallet call that needs the keys: a signature, or Bitcoin Core's `psbtbumpfee`,
+    /// which refuses a locked wallet. Under the pilot's rules the wallet is opened for it alone,
+    /// one such call at a time, and locked again at once, whatever the call answered.
+    async fn signing<T: DeserializeOwned>(
+        &self,
+        method: &'static str,
+        params: Value,
+    ) -> Result<T, CustodyError> {
+        let Some(passphrase) = &self.pilot else {
+            return self.call(method, params, true).await;
+        };
+        let _one_at_a_time = self.signer.lock().await;
+        let signed = match self
+            .call::<Value>(
+                "walletpassphrase",
+                json!([passphrase.0, UNLOCK_SECONDS]),
+                true,
+            )
+            .await
+        {
+            Ok(_) => self.call(method, params, true).await,
+            Err(e) => Err(e),
+        };
+        let locked = self.call::<Value>("walletlock", json!([]), true).await;
+        match (signed, locked) {
+            (Ok(answer), Ok(_)) => Ok(answer),
+            (Err(e), Ok(_)) | (Ok(_), Err(e)) => Err(e),
+            (Err(e), Err(lock)) => Err(CustodyError::Wallet(format!(
+                "{e}; and the wallet could not be locked again: {lock}"
+            ))),
+        }
     }
 
     async fn call<T: DeserializeOwned>(
@@ -445,6 +612,72 @@ impl Custody for BitcoinNode {
         u64::try_from(total).map_err(|e| CustodyError::Decode {
             method: "listsinceblock",
             detail: format!("the wallet's holdings at height {at} come to {total} satoshis: {e}"),
+        })
+    }
+
+    async fn origin(&self, deposit: &Deposit) -> Result<Vec<Address>, CustodyError> {
+        let txid = &deposit.identity.txid;
+        let spent: Spent = self
+            .call(
+                "getrawtransaction",
+                json!([txid, 2, deposit.block.hash]),
+                false,
+            )
+            .await?;
+        if spent.vin.is_empty() {
+            return Err(CustodyError::Origin(format!("{txid} has no input")));
+        }
+        let mut from = BTreeSet::new();
+        for (i, input) in spent.vin.into_iter().enumerate() {
+            if input.coinbase.is_some() {
+                return Err(CustodyError::Origin(format!(
+                    "input {i} of {txid} is a coinbase"
+                )));
+            }
+            let prevout = input.prevout.ok_or_else(|| {
+                CustodyError::Origin(format!(
+                    "the node gives no previous output for input {i} of {txid}"
+                ))
+            })?;
+            let address = prevout.script.address.ok_or_else(|| {
+                CustodyError::Origin(format!(
+                    "input {i} of {txid} spends a script with no address"
+                ))
+            })?;
+            from.insert(address);
+        }
+        Ok(from.into_iter().map(Address::new).collect())
+    }
+
+    async fn holdings(&self) -> Result<u64, CustodyError> {
+        let balances: Balances = self.call("getbalances", json!([]), true).await?;
+        let mut total = 0u64;
+        for part in [
+            balances.mine.trusted,
+            balances.mine.untrusted_pending,
+            balances.mine.immature,
+        ] {
+            total = total
+                .checked_add(write::to_sats("getbalances", part)?)
+                .ok_or_else(|| CustodyError::Decode {
+                    method: "getbalances",
+                    detail: "the wallet's holdings do not fit".to_owned(),
+                })?;
+        }
+        Ok(total)
+    }
+
+    async fn tip(&self) -> Result<Tip, CustodyError> {
+        let best: Best = self.call("getblockchaininfo", json!([]), false).await?;
+        let header: TipHeader = self
+            .call("getblockheader", json!([best.bestblockhash, true]), false)
+            .await?;
+        Ok(Tip {
+            block: BlockRef {
+                hash: best.bestblockhash,
+                height: header.height,
+            },
+            time: header.time,
         })
     }
 }
