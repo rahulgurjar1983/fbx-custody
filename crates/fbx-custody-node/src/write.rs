@@ -11,7 +11,7 @@ use fbx_custody_api::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{BitcoinNode, FINAL_CONFIRMATIONS, VIEW_TRIES, View, moved};
+use crate::{BitcoinNode, FINAL_CONFIRMATIONS, Link, VIEW_TRIES, View, moved};
 
 /// The fee rate a send pays, in satoshis per virtual byte. Certification sets testnet4's.
 pub const FEE_RATE: u64 = 2;
@@ -179,18 +179,69 @@ struct Bumped {
     psbt: String,
 }
 
-type Scans = BTreeMap<String, Arc<tokio::sync::Mutex<()>>>;
+/// What the scan lock of one node URL guards: whether a scan this process started there may still
+/// run in Bitcoin Core.
+#[derive(Debug, Default)]
+struct ScanState {
+    unsettled: bool,
+}
+
+type Scans = BTreeMap<String, Arc<tokio::sync::Mutex<ScanState>>>;
 
 /// The one lock of this process on scans of the node at `url`, since Bitcoin Core runs one scan at
-/// a time. The registry forgets a URL once no scan holds its lock.
-fn scan_exclusion(url: &str) -> Arc<tokio::sync::Mutex<()>> {
+/// a time. The registry forgets a URL once no scan holds its lock and none may still run there.
+fn scan_exclusion(url: &str) -> Arc<tokio::sync::Mutex<ScanState>> {
     static SCANS: OnceLock<std::sync::Mutex<Scans>> = OnceLock::new();
     let mut scans = SCANS
         .get_or_init(std::sync::Mutex::default)
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    scans.retain(|_, lock| Arc::strong_count(lock) > 1);
+    scans.retain(|_, lock| {
+        Arc::strong_count(lock) > 1 || lock.try_lock().map_or(true, |state| state.unsettled)
+    });
     Arc::clone(scans.entry(url.to_owned()).or_default())
+}
+
+/// Aborts a scan this process started on the node that may still run, and confirms with
+/// `scanblocks status` that none runs; only then is the node settled.
+async fn settle(link: &Link, state: &mut ScanState) -> Result<(), CustodyError> {
+    link.call::<bool>("scanblocks", json!(["abort"]), false)
+        .await?;
+    let running: Value = link.call("scanblocks", json!(["status"]), false).await?;
+    if !running.is_null() {
+        return Err(CustodyError::Decode {
+            method: "scanblocks",
+            detail: format!("a scan still runs after the abort: {running}"),
+        });
+    }
+    state.unsettled = false;
+    Ok(())
+}
+
+/// Runs one chunk's scan while holding the node's scan lock, in a task of its own so that a caller
+/// that gives up stops nothing. A node left unsettled is settled first. A call that ends without an
+/// answer may leave the scan running in Core, so the node is settled again before the lock goes.
+async fn scan_chunk(
+    link: Link,
+    mut state: tokio::sync::OwnedMutexGuard<ScanState>,
+    params: Value,
+) -> Result<Scanned, CustodyError> {
+    if state.unsettled {
+        settle(&link, &mut state).await?;
+    }
+    match link.call::<Scanned>("scanblocks", params, false).await {
+        Err(CustodyError::Transport { method, detail }) => {
+            state.unsettled = true;
+            match settle(&link, &mut state).await {
+                Ok(()) => Err(CustodyError::Transport { method, detail }),
+                Err(unsettled) => Err(CustodyError::Transport {
+                    method,
+                    detail: format!("{detail}; and the scan is not confirmed stopped: {unsettled}"),
+                }),
+            }
+        }
+        answered => answered,
+    }
 }
 
 fn btc(sats: u64) -> String {
@@ -374,7 +425,7 @@ impl BitcoinNode {
     /// The blocks from `from` to `to` whose BIP 158 basic filter holds `script`: a block that pays
     /// it or spends a coin it locks, or a false positive. It scans [`SCAN_CHUNK`] blocks per call,
     /// one call at a time per node URL in this process; any chunk that fails or does not complete
-    /// is an error.
+    /// is an error, and one that ends without an answer is aborted before the next scan starts.
     async fn touching(
         &self,
         script: &str,
@@ -387,16 +438,17 @@ impl BitcoinNode {
             let stop = start
                 .checked_add(SCAN_CHUNK - 1)
                 .map_or(to, |end| end.min(to));
-            let node = scan_exclusion(&self.link.rpc.url);
-            let one_at_a_time = node.lock().await;
-            let scanned: Scanned = self
-                .call(
-                    "scanblocks",
-                    json!(["start", [format!("raw({script})")], start, stop]),
-                    false,
-                )
-                .await?;
-            drop(one_at_a_time);
+            let state = scan_exclusion(&self.link.rpc.url).lock_owned().await;
+            let scanned = tokio::spawn(scan_chunk(
+                self.link.clone(),
+                state,
+                json!(["start", [format!("raw({script})")], start, stop]),
+            ))
+            .await
+            .map_err(|e| CustodyError::Decode {
+                method: "scanblocks",
+                detail: format!("the task that scans heights {start} to {stop} ended: {e}"),
+            })??;
             if !scanned.completed {
                 return Err(CustodyError::Decode {
                     method: "scanblocks",
