@@ -101,6 +101,7 @@ pub struct BitcoinNode {
     link: Link,
     network: Network,
     making_address: tokio::sync::Mutex<()>,
+    wallet: Arc<Shared>,
     pilot: Option<Pilot>,
 }
 
@@ -113,7 +114,6 @@ struct Link {
 #[derive(Debug)]
 struct Pilot {
     passphrase: Arc<Passphrase>,
-    wallet: Arc<Shared>,
     unlock_seconds: u64,
     panic_after_open: AtomicBool,
 }
@@ -490,14 +490,15 @@ impl BitcoinNode {
             })?;
         let pilot = pilot.map(|(passphrase, unlock_seconds)| Pilot {
             passphrase: Arc::new(passphrase),
-            wallet: wallet_exclusion(&rpc.wallet),
             unlock_seconds,
             panic_after_open: AtomicBool::new(false),
         });
+        let wallet = wallet_exclusion(&rpc.wallet);
         let mut node = Self {
             link: Link { http, rpc },
             network: Network::BitcoinRegtest,
             making_address: tokio::sync::Mutex::new(()),
+            wallet,
             pilot,
         };
         let info: ChainInfo = node.call("getblockchaininfo", json!([]), false).await?;
@@ -531,7 +532,7 @@ impl BitcoinNode {
                 Err(e) => return Err(e),
             }
         }
-        if let Some(pilot) = &node.pilot {
+        if node.pilot.is_some() {
             let rules: WalletRules = node.call("getwalletinfo", json!([]), true).await?;
             if !rules.descriptors {
                 return Err(CustodyError::Wallet(format!(
@@ -545,7 +546,7 @@ impl BitcoinNode {
                     node.link.rpc.wallet
                 )));
             }
-            let mut mark = pilot.wallet.take().await;
+            let mut mark = node.wallet.take().await;
             mark.quarantine(&node.link);
             lock_and_confirm(&node.link).await?;
             mark.clear(&node.link);
@@ -561,17 +562,14 @@ impl BitcoinNode {
         Ok(node)
     }
 
-    /// Whether Bitcoin Core reports the wallet locked. Under the pilot's rules it reads only once
-    /// no call that opens the wallet is running in this process.
+    /// Whether Bitcoin Core reports the wallet locked. It reads only once no signing call on the
+    /// wallet's name is running in this process.
     ///
     /// # Errors
     ///
     /// Fails if the node cannot be reached or its answer does not decode.
     pub async fn wallet_locked(&self) -> Result<bool, CustodyError> {
-        let _held = match &self.pilot {
-            Some(pilot) => Some(pilot.wallet.take().await),
-            None => None,
-        };
+        let _held = self.wallet.take().await;
         let rules: WalletRules = self.call("getwalletinfo", json!([]), true).await?;
         Ok(rules.unlocked_until == Some(0))
     }
@@ -589,10 +587,7 @@ impl BitcoinNode {
     /// tests only (the `test-util` feature), so a test proves a call is pending without sleeping.
     #[cfg(feature = "test-util")]
     pub async fn wait_for_waiting_for_test(&self, calls: usize) {
-        let Some(pilot) = &self.pilot else {
-            return;
-        };
-        let mut seen = pilot.wallet.waiting.subscribe();
+        let mut seen = self.wallet.waiting.subscribe();
         while *seen.borrow_and_update() < calls {
             if seen.changed().await.is_err() {
                 return;
@@ -601,19 +596,22 @@ impl BitcoinNode {
     }
 
     /// Runs one wallet call that needs the keys: a signature, or Bitcoin Core's `psbtbumpfee`,
-    /// which refuses a locked wallet. Under the pilot's rules it waits for the wallet's exclusion,
-    /// then hands it to a supervising task of its own that opens the wallet for this call alone.
-    /// A caller that gives up while waiting has opened nothing; one that gives up later stops
-    /// nothing.
+    /// which refuses a locked wallet. It waits for the wallet's exclusion. Without the pilot's
+    /// rules it then locks and confirms the wallet on each quarantined node and runs the call
+    /// without opening the wallet. Under them it hands the exclusion to a supervising task of its
+    /// own that opens the wallet for this call alone. A caller that gives up while waiting has
+    /// opened nothing; one that gives up later stops nothing.
     async fn signing<T: DeserializeOwned>(
         &self,
         method: &'static str,
         params: Value,
     ) -> Result<T, CustodyError> {
         let Some(pilot) = &self.pilot else {
+            let mut mark = self.wallet.take().await;
+            mark.confirm_all().await?;
             return self.call(method, params, true).await;
         };
-        let mark = pilot.wallet.take().await;
+        let mark = self.wallet.take().await;
         let supervisor = tokio::spawn(supervise(
             self.link.clone(),
             Arc::clone(&pilot.passphrase),
