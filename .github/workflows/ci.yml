@@ -69,6 +69,12 @@ jobs:
           out="$(check/bitcoind.sh)"
           echo "${out#export }" >> "$GITHUB_ENV"
           check/bitcoind_selftest.sh
+      - name: Foundry and solc, hash-checked
+        run: |
+          set -o pipefail
+          check/anvil.sh | sed "s/^export //" >> "$GITHUB_ENV"
+      - name: reproducible test token artifact
+        run: check/token_artifact.sh
       - name: test (against Bitcoin Core 30.2 on regtest), every binary reported and nothing failed, ignored or filtered out
         run: |
           set -o pipefail
