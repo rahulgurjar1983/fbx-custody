@@ -4,7 +4,7 @@ use std::str::FromStr;
 
 use bitcoin::{Amount, BlockHash};
 use fbx_custody_api::{Cursor, Custody, CustodyError, Deposit, Network};
-use fbx_custody_node::chain_network;
+use fbx_custody_node::{Journal, chain_network};
 use serde_json::{Value, json};
 
 mod common;
@@ -283,9 +283,15 @@ async fn a_chain_shorter_than_finality_has_no_final_deposits_yet() {
 
 #[test]
 fn refuses_a_chain_other_than_regtest_and_testnet4() {
-    assert_eq!(chain_network("regtest"), Some(Network::BitcoinRegtest));
-    assert_eq!(chain_network("testnet4"), Some(Network::BitcoinTestnet4));
+    assert_eq!(
+        chain_network("regtest", Journal::Test),
+        Some(Network::BitcoinRegtest)
+    );
+    assert_eq!(
+        chain_network("testnet4", Journal::Test),
+        Some(Network::BitcoinTestnet4)
+    );
     for other in ["main", "test", "signet", "", "REGTEST"] {
-        assert_eq!(chain_network(other), None, "{other}");
+        assert_eq!(chain_network(other, Journal::Test), None, "{other}");
     }
 }
