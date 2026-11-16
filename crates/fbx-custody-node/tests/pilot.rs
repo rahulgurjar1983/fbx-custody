@@ -604,6 +604,50 @@ async fn a_test_backend_waits_for_the_pilots_opening() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_abandoned_test_signing_call_keeps_the_exclusion() {
+    let chain = Chain::start();
+    let proxy = Proxy::start(&chain.node.rpc_url()).await;
+    let plain = Arc::new(
+        BitcoinNode::connect(chain.rpc_at(&proxy.url, "abandoned-plain"))
+            .await
+            .expect("a test backend through the node RPC proxy"),
+    );
+    let to = plain.address(account(1)).await.expect("an address");
+    for _ in 0..BATCHES {
+        chain.fund(to.as_str(), &[SMALL; BATCH]);
+    }
+    let payee = Address::new(chain.miner_address().to_string());
+    let signs = proxy.count("walletprocesspsbt", Step::Arrived);
+    proxy.hold("walletprocesspsbt");
+    let abandoned = {
+        let plain = Arc::clone(&plain);
+        tokio::spawn(async move { plain.prepare("a", 1, &payee, MANY_INPUTS, &[]).await })
+    };
+    proxy
+        .reached("walletprocesspsbt", Step::Arrived, signs + 1)
+        .await;
+    assert!(plain.exclusion_held_for_test(), "the signing call holds it");
+    abandoned.abort();
+    assert!(
+        abandoned
+            .await
+            .expect_err("the caller gave up")
+            .is_cancelled(),
+        "the caller is gone"
+    );
+    assert!(
+        plain.exclusion_held_for_test(),
+        "the request the caller sent still holds the exclusion"
+    );
+    proxy.release("walletprocesspsbt");
+    proxy
+        .reached("walletprocesspsbt", Step::Answered, signs + 1)
+        .await;
+    assert!(plain.wallet_locked().await.is_ok(), "the exclusion is free");
+    assert!(!plain.exclusion_held_for_test());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_quarantine_outlives_every_backend() {
     let on_a = Chain::start();
     let on_b = Chain::start();
