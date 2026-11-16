@@ -1,10 +1,11 @@
 #![doc = "An anvil harness and a small Ethereum JSON-RPC client."]
 
-use std::net::TcpListener;
+use std::io::BufRead;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha3::{Digest, Keccak256};
 
 /// An anvil process, terminated when the harness is dropped.
 #[derive(Debug)]
@@ -21,29 +22,41 @@ impl Anvil {
     pub async fn start() -> Self {
         let exe = std::env::var_os("ANVIL_EXE")
             .expect("ANVIL_EXE is required: eval \"$(check/anvil.sh)\"");
-        let listener = TcpListener::bind("127.0.0.1:0").expect("allocate anvil port");
-        let port = listener.local_addr().expect("local address").port();
-        drop(listener);
+        let rpc = Rpc::new(String::new());
         let child = Command::new(exe)
             .args([
                 "--host",
                 "127.0.0.1",
                 "--port",
-                &port.to_string(),
+                "0",
                 "--chain-id",
                 "31337",
                 "--mnemonic",
                 "test test test test test test test test test test test junk",
-                "--silent",
             ])
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .expect("start anvil");
-        let mut anvil = Self {
-            child,
-            rpc: Rpc::new(format!("http://127.0.0.1:{port}")),
+        let mut anvil = Self { child, rpc };
+        let stdout = anvil.child.stdout.take().expect("anvil's standard output");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(stdout);
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|read| read > 0) {
+                if let Some(address) = line.trim().strip_prefix("Listening on ") {
+                    let _ = sender.send(address.to_owned());
+                    break;
+                }
+                line.clear();
+            }
+            let _ = std::io::copy(&mut reader, &mut std::io::sink());
+        });
+        let Ok(address) = receiver.recv_timeout(ANVIL_START) else {
+            panic!("anvil did not report the address it listens on");
         };
+        anvil.rpc.url = format!("http://{address}");
         for _ in 0..100 {
             if let Some(status) = anvil.child.try_wait().expect("check anvil process") {
                 panic!("anvil exited during startup: {status}");
@@ -53,7 +66,7 @@ impl Anvil {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        panic!("anvil did not answer on port {port}");
+        panic!("anvil did not answer at {}", anvil.rpc.url);
     }
 
     /// Returns the client for this node.
@@ -101,6 +114,9 @@ pub struct RpcError {
     /// Error message.
     pub message: String,
 }
+
+/// How long [`Anvil::start`] waits for anvil to report the address it bound.
+pub const ANVIL_START: Duration = Duration::from_secs(10);
 
 /// How many times [`Rpc::receipt`] asks for a receipt before giving up.
 pub const RECEIPT_ATTEMPTS: u32 = 100;
@@ -245,4 +261,142 @@ impl Rpc {
         }
         Err(Error::InvalidResponse)
     }
+}
+
+/// Failure to derive an address or validate a withdrawal destination.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AddressError {
+    /// The mnemonic is invalid.
+    InvalidMnemonic,
+    /// The index or key derivation is invalid.
+    InvalidDerivation,
+    /// An address is malformed or has an invalid checksum.
+    InvalidAddress,
+    /// The destination is zero, the token contract, or a controlled address.
+    ForbiddenDestination,
+}
+
+/// Derives the account's extended public key at `m/44'/60'/0'/0`, wiping the seed and every
+/// private key it holds once the public key exists.
+///
+/// # Errors
+/// Returns an error for an invalid mnemonic or key derivation.
+pub fn account_xpub(
+    mnemonic: &str,
+    passphrase: Option<&str>,
+) -> Result<bitcoin::bip32::Xpub, AddressError> {
+    use bitcoin::bip32::{ChildNumber, Xpriv, Xpub};
+    use bitcoin::secp256k1::Secp256k1;
+
+    let path = [
+        ChildNumber::from_hardened_idx(44),
+        ChildNumber::from_hardened_idx(60),
+        ChildNumber::from_hardened_idx(0),
+        ChildNumber::from_normal_idx(0),
+    ]
+    .into_iter()
+    .collect::<Result<Vec<_>, _>>()
+    .map_err(|_error| AddressError::InvalidDerivation)?;
+    let mut key = {
+        let mnemonic =
+            bip39::Mnemonic::parse(mnemonic).map_err(|_error| AddressError::InvalidMnemonic)?;
+        let seed = zeroize::Zeroizing::new(mnemonic.to_seed(passphrase.unwrap_or("")));
+        Xpriv::new_master(bitcoin::Network::Bitcoin, seed.as_ref())
+            .map_err(|_error| AddressError::InvalidDerivation)?
+    };
+    let secp = Secp256k1::new();
+    for step in path {
+        let next = key.derive_priv(&secp, &[step]);
+        key.private_key.non_secure_erase();
+        key = next.map_err(|_error| AddressError::InvalidDerivation)?;
+    }
+    let account = Xpub::from_priv(&secp, &key);
+    key.private_key.non_secure_erase();
+    Ok(account)
+}
+
+/// Derives the Ethereum address at the caller-supplied index from the account's extended
+/// public key alone; no private key is touched.
+///
+/// # Errors
+/// Returns an error for an index outside the non-hardened range.
+pub fn derive_address(account: &bitcoin::bip32::Xpub, index: u32) -> Result<String, AddressError> {
+    use bitcoin::bip32::ChildNumber;
+    use bitcoin::secp256k1::Secp256k1;
+
+    let step =
+        ChildNumber::from_normal_idx(index).map_err(|_error| AddressError::InvalidDerivation)?;
+    let child = account
+        .derive_pub(&Secp256k1::verification_only(), &[step])
+        .map_err(|_error| AddressError::InvalidDerivation)?;
+    let public = child.public_key.serialize_uncompressed();
+    let hash = Keccak256::digest(&public[1..]);
+    Ok(format!("0x{}", lower_hex(&hash[12..])))
+}
+
+fn lower_hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    bytes
+        .iter()
+        .flat_map(|byte| {
+            [
+                DIGITS[usize::from(byte >> 4)],
+                DIGITS[usize::from(byte & 0x0f)],
+            ]
+        })
+        .map(char::from)
+        .collect()
+}
+
+fn checksummed(lower: &str) -> String {
+    let hash = Keccak256::digest(lower.as_bytes());
+    lower
+        .chars()
+        .zip(hash.iter().flat_map(|byte| [byte >> 4, byte & 0x0f]))
+        .map(|(c, nibble)| {
+            if nibble >= 8 {
+                c.to_ascii_uppercase()
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn parse_address(value: &str) -> Result<String, AddressError> {
+    let hex = value
+        .strip_prefix("0x")
+        .ok_or(AddressError::InvalidAddress)?;
+    if hex.len() != 40 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(AddressError::InvalidAddress);
+    }
+    let lower = hex.to_ascii_lowercase();
+    if hex.bytes().any(|byte| byte.is_ascii_lowercase())
+        && hex.bytes().any(|byte| byte.is_ascii_uppercase())
+        && checksummed(&lower) != hex
+    {
+        return Err(AddressError::InvalidAddress);
+    }
+    Ok(lower)
+}
+
+/// Validates a withdrawal destination and returns its lowercase canonical form.
+///
+/// # Errors
+/// Returns an error for malformed addresses or a forbidden destination.
+pub fn validate_withdrawal_address(
+    value: &str,
+    token_contract: &str,
+    own_addresses: &[&str],
+) -> Result<String, AddressError> {
+    let address = parse_address(value)?;
+    let contract = parse_address(token_contract)?;
+    let own = own_addresses
+        .iter()
+        .map(|value| parse_address(value))
+        .collect::<Result<Vec<_>, _>>()?;
+    if address.bytes().all(|byte| byte == b'0') || address == contract || own.contains(&address) {
+        return Err(AddressError::ForbiddenDestination);
+    }
+    Ok(format!("0x{address}"))
 }
