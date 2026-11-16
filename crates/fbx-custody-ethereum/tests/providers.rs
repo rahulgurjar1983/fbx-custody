@@ -71,6 +71,24 @@ async fn provider_disagreement_pauses_the_rail() {
     proxy.set(Fault::None);
     pair.startup().await.unwrap();
     assert!(!pair.paused());
+    let mut genesis = rpc(
+        node.rpc().url(),
+        "eth_getBlockByNumber",
+        serde_json::json!(["0x0", false]),
+    )
+    .await;
+    genesis["hash"] = serde_json::json!(format!("0x{}", "cd".repeat(32)));
+    proxy.set(Fault::RewriteTag("0x0", genesis));
+    assert!(matches!(
+        pair.startup().await,
+        Err(PairError::Disagreement {
+            method: "eth_getBlockByNumber"
+        })
+    ));
+    assert!(pair.paused());
+    proxy.set(Fault::None);
+    pair.startup().await.unwrap();
+    assert!(!pair.paused());
     let mut block = rpc(
         node.rpc().url(),
         "eth_getBlockByNumber",
