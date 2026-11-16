@@ -10,7 +10,8 @@ use fbx_custody_api::{
 use serde_json::{Value, json};
 
 mod common;
-use common::{Chain, account, outpoint};
+use common::proxy::{Proxy, Step};
+use common::{BURY, Chain, account, outpoint};
 
 const COIN: u64 = 1_000_000;
 
@@ -380,5 +381,107 @@ async fn spenders_are_only_final_spends() {
     assert_eq!(
         spenders(custody.spenders(&reserved).await.expect("spenders")),
         both
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pruned_block_is_an_error_for_origin_and_spenders() {
+    let chain = Chain::start();
+    let proxy = Proxy::start(&chain.node.rpc_url()).await;
+    let custody = std::sync::Arc::new(
+        fbx_custody_node::BitcoinNode::connect(chain.rpc_at(&proxy.url, "fbx"))
+            .await
+            .expect("a backend through the node RPC proxy"),
+    );
+    let to = custody.address(account(1)).await.expect("an address");
+    chain.fund(to.as_str(), &[COIN]);
+    let (found, _) = custody.deposits(None).await.expect("the feed reads");
+    let [deposit] = found.as_slice() else {
+        panic!("one deposit: {found:?}");
+    };
+    assert!(custody.origin(deposit).await.is_ok(), "its block is kept");
+    let unspent: Vec<Value> = chain
+        .fbx()
+        .call("listunspent", &[])
+        .expect("the backend's coins");
+    let coin = outpoint(&unspent[0]);
+    let spent = chain.spend_to(&chain.fbx(), &coin, &chain.miner_address().to_string());
+    chain.mine(6);
+    let reserved = Reserved::outpoints(vec![coin]);
+    let before = custody.spenders(&reserved).await.expect("spenders");
+    assert_eq!(
+        before.iter().map(|s| s.txid.clone()).collect::<Vec<_>>(),
+        vec![spent]
+    );
+    chain.mine(BURY);
+    let origins = proxy.count("getrawtransaction", Step::Arrived);
+    let blocks = proxy.count("getblock", Step::Arrived);
+    proxy.hold("getrawtransaction");
+    proxy.hold("getblock");
+    let origin = {
+        let custody = std::sync::Arc::clone(&custody);
+        let deposit = deposit.clone();
+        tokio::spawn(async move { custody.origin(&deposit).await })
+    };
+    let after = {
+        let custody = std::sync::Arc::clone(&custody);
+        let reserved = reserved.clone();
+        tokio::spawn(async move { custody.spenders(&reserved).await })
+    };
+    proxy
+        .reached("getrawtransaction", Step::Arrived, origins + 1)
+        .await;
+    proxy.reached("getblock", Step::Arrived, blocks + 1).await;
+    let first_kept = chain.prune_below(chain.tip() - 300);
+    assert!(
+        deposit.block.height < first_kept && before[0].block.height < first_kept,
+        "both blocks are pruned below {first_kept}"
+    );
+    proxy.release("getrawtransaction");
+    proxy.release("getblock");
+    let origin = origin.await.expect("the task runs");
+    assert!(
+        matches!(&origin, Err(CustodyError::Rpc { method: "getrawtransaction", code: -1, message }) if message.starts_with("Block not available")),
+        "a pruned deposit block: {origin:?}"
+    );
+    let after = after.await.expect("the task runs");
+    assert!(
+        matches!(&after, Err(CustodyError::Rpc { method: "getblock", code: -1, message }) if message.starts_with("Block not available")),
+        "a pruned maker's block: {after:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn origin_refuses_a_deposit_block_that_left_the_chain() {
+    let chain = Chain::start();
+    let proxy = Proxy::start(&chain.node.rpc_url()).await;
+    let custody = std::sync::Arc::new(
+        fbx_custody_node::BitcoinNode::connect(chain.rpc_at(&proxy.url, "fbx"))
+            .await
+            .expect("a backend through the node RPC proxy"),
+    );
+    let to = custody.address(account(1)).await.expect("an address");
+    let txid = chain.pay(to.as_str(), COIN);
+    let block = chain.mine_with(std::slice::from_ref(&txid));
+    chain.mine(5);
+    let (found, _) = custody.deposits(None).await.expect("the feed reads");
+    let deposit = deposit_with(&found, &txid);
+    let reads = proxy.count("getrawtransaction", Step::Arrived);
+    proxy.hold("getrawtransaction");
+    let reading = {
+        let custody = std::sync::Arc::clone(&custody);
+        let deposit = deposit.clone();
+        tokio::spawn(async move { custody.origin(&deposit).await })
+    };
+    proxy
+        .reached("getrawtransaction", Step::Arrived, reads + 1)
+        .await;
+    chain.replace(&block);
+    chain.mine_empty(7);
+    proxy.release("getrawtransaction");
+    let origin = reading.await.expect("the task runs");
+    assert!(
+        matches!(&origin, Err(CustodyError::Origin(why)) if why.contains("not in the chain")),
+        "the deposit's block left the chain while origin read it: {origin:?}"
     );
 }
