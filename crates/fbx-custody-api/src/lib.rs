@@ -197,6 +197,9 @@ pub enum CustodyError {
     /// A deposit's origin cannot be told: an input with no address, a coinbase input, or an
     /// input whose previous output the node does not give.
     Origin(String),
+    /// The wallet's lock after an opening was not confirmed, so the backend opens it for no call
+    /// until a later lock is confirmed.
+    Quarantined(String),
 }
 
 impl fmt::Display for CustodyError {
@@ -218,6 +221,7 @@ impl fmt::Display for CustodyError {
             Self::Cursor(text) => write!(f, "the cursor {text:?} is not one this backend made"),
             Self::Wallet(detail) => write!(f, "the wallet is refused: {detail}"),
             Self::Origin(detail) => write!(f, "the deposit's origin cannot be told: {detail}"),
+            Self::Quarantined(detail) => write!(f, "the wallet is quarantined: {detail}"),
         }
     }
 }

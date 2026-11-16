@@ -11,7 +11,7 @@ pub use write::{FEE_RATE, SCAN_BLOCKS};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::{Arc, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use corepc_types::model::{TransactionCategory, TransactionItem};
@@ -112,23 +112,67 @@ struct Link {
 #[derive(Debug)]
 struct Pilot {
     passphrase: Arc<Passphrase>,
-    wallet: Arc<tokio::sync::Mutex<()>>,
+    wallet: Arc<tokio::sync::Mutex<Mark>>,
+    unlock_seconds: u64,
 }
 
-type Exclusions = BTreeMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
+/// What the wallet's exclusion guards: the nodes, by the link that reached each, on which the
+/// wallet is quarantined, so that its lock there must be confirmed before any backend on this
+/// wallet name opens it again.
+#[derive(Debug, Default)]
+struct Mark {
+    quarantined: Vec<Link>,
+}
 
-/// The one exclusion of every backend in this process on the same RPC URL and wallet name.
-fn wallet_exclusion(rpc: &Rpc) -> Arc<tokio::sync::Mutex<()>> {
-    static WALLETS: OnceLock<std::sync::Mutex<Exclusions>> = OnceLock::new();
-    let mut wallets = WALLETS
-        .get_or_init(std::sync::Mutex::default)
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    Arc::clone(
-        wallets
-            .entry((rpc.url.clone(), rpc.wallet.clone()))
-            .or_default(),
-    )
+impl Mark {
+    fn quarantine(&mut self, link: &Link) {
+        if !self.quarantined.iter().any(|q| q.rpc.url == link.rpc.url) {
+            self.quarantined.push(link.clone());
+        }
+    }
+
+    fn clear(&mut self, link: &Link) {
+        self.quarantined.retain(|q| q.rpc.url != link.rpc.url);
+    }
+
+    /// Locks and confirms the wallet on every quarantined node, and clears each that confirms.
+    async fn confirm_all(&mut self) -> Result<(), CustodyError> {
+        let mut failed = Vec::new();
+        for link in self.quarantined.clone() {
+            match lock_and_confirm(&link).await {
+                Ok(()) => self.clear(&link),
+                Err(e) => failed.push(format!("{}: {e}", link.rpc.url)),
+            }
+        }
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(CustodyError::Quarantined(format!(
+                "the wallet's lock is still not confirmed on {}",
+                failed.join("; ")
+            )))
+        }
+    }
+}
+
+type Registry = BTreeMap<String, Weak<tokio::sync::Mutex<Mark>>>;
+
+fn registry() -> &'static std::sync::Mutex<Registry> {
+    static WALLETS: OnceLock<std::sync::Mutex<Registry>> = OnceLock::new();
+    WALLETS.get_or_init(std::sync::Mutex::default)
+}
+
+/// The one exclusion of every backend in this process on the wallet `name`, compared case by
+/// case, whatever the RPC URL. A name no backend holds any more is forgotten.
+fn wallet_exclusion(name: &str) -> Arc<tokio::sync::Mutex<Mark>> {
+    let mut wallets = registry().lock().unwrap_or_else(PoisonError::into_inner);
+    wallets.retain(|_, held| held.strong_count() > 0);
+    if let Some(live) = wallets.get(name).and_then(Weak::upgrade) {
+        return live;
+    }
+    let made = Arc::new(tokio::sync::Mutex::new(Mark::default()));
+    wallets.insert(name.to_owned(), Arc::downgrade(&made));
+    made
 }
 
 /// Locks the wallet and confirms Bitcoin Core reports it locked.
@@ -144,59 +188,93 @@ async fn lock_and_confirm(link: &Link) -> Result<(), CustodyError> {
     }
 }
 
-/// Opens the wallet for one call, runs it, and locks the wallet again, holding the wallet's
-/// exclusion, taken by the caller before the task starts, until the lock is confirmed. It runs as a
-/// task of its own, so a caller that gives up stops none of it; the call itself runs in a further task, so a panic there still reaches the
-/// lock. After an opening that fails, or a lock that is not confirmed, it keeps the exclusion for
-/// the unlock timeout and then locks and confirms again.
-async fn opened_for_one_call(
+/// What one opening of the wallet gave: the call's answer, and whether the lock after it was
+/// confirmed.
+struct Opened {
+    answer: Result<Value, CustodyError>,
+    locked: Result<(), CustodyError>,
+}
+
+/// Opens the wallet for one call, runs the call in a task of its own (so a panic there still
+/// reaches the lock), and locks the wallet again. After an opening that fails it waits the unlock
+/// timeout before it locks.
+async fn open_call_lock(
     link: Link,
     passphrase: Arc<Passphrase>,
-    exclusion: tokio::sync::OwnedMutexGuard<()>,
+    unlock_seconds: u64,
     method: &'static str,
     params: Value,
-) -> Result<Value, CustodyError> {
-    let _held = exclusion;
-    let hold = Duration::from_secs(UNLOCK_SECONDS);
+) -> Opened {
     if let Err(refused) = link
         .call::<Value>(
             "walletpassphrase",
-            json!([passphrase.0, UNLOCK_SECONDS]),
+            json!([passphrase.0, unlock_seconds]),
             true,
         )
         .await
     {
-        tokio::time::sleep(hold).await;
-        return match lock_and_confirm(&link).await {
-            Ok(()) => Err(refused),
-            Err(lock) => Err(CustodyError::Wallet(format!(
-                "{refused}; and the wallet is not confirmed locked: {lock}"
-            ))),
+        tokio::time::sleep(Duration::from_secs(unlock_seconds)).await;
+        return Opened {
+            answer: Err(refused),
+            locked: lock_and_confirm(&link).await,
         };
     }
     let calling = link.clone();
-    let answered = tokio::spawn(async move { calling.call::<Value>(method, params, true).await })
+    let answer = tokio::spawn(async move { calling.call::<Value>(method, params, true).await })
         .await
         .unwrap_or_else(|e| {
             Err(CustodyError::Wallet(format!(
                 "{method} ended without an answer: {e}"
             )))
         });
-    let locked = match lock_and_confirm(&link).await {
-        Ok(()) => Ok(()),
-        Err(first) => {
-            tokio::time::sleep(hold).await;
-            lock_and_confirm(&link).await.map_err(|again| {
-                CustodyError::Wallet(format!(
-                    "the wallet is not confirmed locked: {first}; and after the unlock timeout: {again}"
-                ))
-            })
+    Opened {
+        answer,
+        locked: lock_and_confirm(&link).await,
+    }
+}
+
+/// Holds the wallet's exclusion, taken by the caller before this task starts, for one opening.
+/// It runs as a task of its own, so a caller that gives up stops none of it. Every node where the
+/// wallet is quarantined is locked and confirmed first, or the call is refused. The wallet is
+/// marked quarantined on this node before it is opened, and the mark is cleared only once its
+/// lock is confirmed, so a lock that fails, or an opening task that ends abnormally, leaves it
+/// quarantined.
+async fn supervise(
+    link: Link,
+    passphrase: Arc<Passphrase>,
+    unlock_seconds: u64,
+    mut mark: tokio::sync::OwnedMutexGuard<Mark>,
+    method: &'static str,
+    params: Value,
+) -> Result<Value, CustodyError> {
+    mark.confirm_all().await?;
+    mark.quarantine(&link);
+    let wallet = link.rpc.wallet.clone();
+    let opening = tokio::spawn(open_call_lock(
+        link.clone(),
+        passphrase,
+        unlock_seconds,
+        method,
+        params,
+    ));
+    match opening.await {
+        Ok(Opened {
+            answer,
+            locked: Ok(()),
+        }) => {
+            mark.clear(&link);
+            answer
         }
-    };
-    match (answered, locked) {
-        (Ok(answer), Ok(())) => Ok(answer),
-        (Err(e), Ok(())) | (Ok(_), Err(e)) => Err(e),
-        (Err(e), Err(lock)) => Err(CustodyError::Wallet(format!("{e}; and {lock}"))),
+        Ok(Opened {
+            answer,
+            locked: Err(lock),
+        }) => Err(CustodyError::Quarantined(match answer {
+            Ok(_) => format!("{wallet} is not confirmed locked after {method}: {lock}"),
+            Err(e) => format!("{e}; and {wallet} is not confirmed locked: {lock}"),
+        })),
+        Err(e) => Err(CustodyError::Quarantined(format!(
+            "the task that opened {wallet} for {method} ended: {e}"
+        ))),
     }
 }
 
@@ -322,13 +400,35 @@ impl BitcoinNode {
         journal: Journal,
         passphrase: Passphrase,
     ) -> Result<Self, CustodyError> {
-        Self::open(rpc, journal, Some(passphrase)).await
+        Self::open(rpc, journal, Some((passphrase, UNLOCK_SECONDS))).await
+    }
+
+    /// As [`BitcoinNode::connect_pilot`], with a shorter unlock timeout for tests: the
+    /// `walletpassphrase` timeout and the hold after a failed opening both become
+    /// `unlock_seconds`, from 1 to [`UNLOCK_SECONDS`].
+    ///
+    /// # Errors
+    ///
+    /// As [`BitcoinNode::connect_pilot`], and refuses an `unlock_seconds` outside 1 to
+    /// [`UNLOCK_SECONDS`].
+    pub async fn connect_pilot_with_unlock(
+        rpc: Rpc,
+        journal: Journal,
+        passphrase: Passphrase,
+        unlock_seconds: u64,
+    ) -> Result<Self, CustodyError> {
+        if !(1..=UNLOCK_SECONDS).contains(&unlock_seconds) {
+            return Err(CustodyError::Wallet(format!(
+                "an unlock timeout of {unlock_seconds} s is outside 1 to {UNLOCK_SECONDS} s"
+            )));
+        }
+        Self::open(rpc, journal, Some((passphrase, unlock_seconds))).await
     }
 
     async fn open(
         rpc: Rpc,
         journal: Journal,
-        pilot: Option<Passphrase>,
+        pilot: Option<(Passphrase, u64)>,
     ) -> Result<Self, CustodyError> {
         let http = reqwest::Client::builder()
             .timeout(RPC_BOUND)
@@ -337,9 +437,10 @@ impl BitcoinNode {
                 method: "connect",
                 detail: e.to_string(),
             })?;
-        let pilot = pilot.map(|passphrase| Pilot {
+        let pilot = pilot.map(|(passphrase, unlock_seconds)| Pilot {
             passphrase: Arc::new(passphrase),
-            wallet: wallet_exclusion(&rpc),
+            wallet: wallet_exclusion(&rpc.wallet),
+            unlock_seconds,
         });
         let mut node = Self {
             link: Link { http, rpc },
@@ -392,8 +493,10 @@ impl BitcoinNode {
                     node.link.rpc.wallet
                 )));
             }
-            let _held = pilot.wallet.lock().await;
+            let mut mark = pilot.wallet.lock().await;
+            mark.quarantine(&node.link);
             lock_and_confirm(&node.link).await?;
+            mark.clear(&node.link);
         }
         Ok(node)
     }
@@ -415,9 +518,9 @@ impl BitcoinNode {
 
     /// Runs one wallet call that needs the keys: a signature, or Bitcoin Core's `psbtbumpfee`,
     /// which refuses a locked wallet. Under the pilot's rules it waits for the wallet's exclusion,
-    /// then hands it to a task of its own that opens the wallet for this call alone and releases
-    /// the exclusion only once the lock is confirmed. A caller that gives up while waiting has
-    /// opened nothing; one that gives up later stops nothing.
+    /// then hands it to a supervising task of its own that opens the wallet for this call alone.
+    /// A caller that gives up while waiting has opened nothing; one that gives up later stops
+    /// nothing.
     async fn signing<T: DeserializeOwned>(
         &self,
         method: &'static str,
@@ -426,18 +529,17 @@ impl BitcoinNode {
         let Some(pilot) = &self.pilot else {
             return self.call(method, params, true).await;
         };
-        let held = Arc::clone(&pilot.wallet).lock_owned().await;
-        let owner = tokio::spawn(opened_for_one_call(
+        let mark = Arc::clone(&pilot.wallet).lock_owned().await;
+        let supervisor = tokio::spawn(supervise(
             self.link.clone(),
             Arc::clone(&pilot.passphrase),
-            held,
+            pilot.unlock_seconds,
+            mark,
             method,
             params,
         ));
-        let answer = owner.await.map_err(|e| {
-            CustodyError::Wallet(format!(
-                "the task that opens the wallet for {method} ended: {e}"
-            ))
+        let answer = supervisor.await.map_err(|e| {
+            CustodyError::Quarantined(format!("the task that supervises {method} ended: {e}"))
         })??;
         serde_json::from_value(answer).map_err(|e| CustodyError::Decode {
             method,
