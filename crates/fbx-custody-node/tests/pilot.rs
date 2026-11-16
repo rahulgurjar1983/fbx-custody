@@ -546,6 +546,64 @@ async fn a_test_backend_refuses_an_encrypted_wallet() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_test_backend_waits_for_the_pilots_opening() {
+    let chain = Chain::start();
+    let plain = Arc::new(
+        BitcoinNode::connect(chain.rpc("encrypted-later"))
+            .await
+            .expect("a test backend on a plain wallet"),
+    );
+    let to = plain.address(account(1)).await.expect("an address");
+    for _ in 0..BATCHES {
+        chain.fund(to.as_str(), &[SMALL; BATCH]);
+    }
+    let _: Value = chain
+        .wallet("encrypted-later")
+        .call("encryptwallet", &[json!(PASSPHRASE)])
+        .expect("the wallet is encrypted after the test backend connected");
+    let _house: String = chain
+        .wallet("encrypted-later")
+        .call("getnewaddress", &[json!("house"), json!("bech32")])
+        .expect("the operator labels the house");
+    let payee = Address::new(chain.miner_address().to_string());
+    let proxy = Proxy::start(&chain.node.rpc_url()).await;
+    let pilot = Arc::new(
+        chain
+            .pilot_at(&proxy.url, "encrypted-later", PASSPHRASE, UNLOCK_SECONDS)
+            .await
+            .expect("a pilot backend through the node RPC proxy"),
+    );
+    let signs = proxy.count("walletprocesspsbt", Step::Arrived);
+    proxy.hold("walletprocesspsbt");
+    let one = {
+        let pilot = Arc::clone(&pilot);
+        let payee = payee.clone();
+        tokio::spawn(async move { pilot.prepare("a", 1, &payee, MANY_INPUTS, &[]).await })
+    };
+    proxy
+        .reached("walletprocesspsbt", Step::Arrived, signs + 1)
+        .await;
+    assert!(
+        chain
+            .unlocked_until("encrypted-later")
+            .is_some_and(|t| t > 0),
+        "the wallet is open for the pilot's signature"
+    );
+    let two = {
+        let plain = Arc::clone(&plain);
+        let payee = payee.clone();
+        tokio::spawn(async move { plain.prepare("b", 1, &payee, MANY_INPUTS, &[]).await })
+    };
+    waiting(&pilot, 1).await;
+    proxy.release("walletprocesspsbt");
+    one.await.expect("the task runs").expect("the pilot signs");
+    two.await
+        .expect("the task runs")
+        .expect_err("the test backend signs nothing once the pilot has locked the wallet");
+    assert_eq!(chain.unlocked_until("encrypted-later"), Some(0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_quarantine_outlives_every_backend() {
     let on_a = Chain::start();
     let on_b = Chain::start();
