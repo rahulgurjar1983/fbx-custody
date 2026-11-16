@@ -107,7 +107,7 @@ coin's script alone). The rules:
   and a chunk whose `completed` is false (Core's answer for an aborted scan) are each an error,
   never an empty set of spenders. The bound that remains: a `start` or an `abort` whose call ended
   without an answer can still reach Core after the settling `status`, and so start a scan, or stop
-  a later one, out of order. A later chunk then meets "Scan already in progress" or `completed:
+  a later one, out of order. A later chunk can then meet "Scan already in progress" or `completed:
   false`, which is an error the read's caller retries, never a verdict. Core's RPC carries no
   request id that would let the backend tell such a late request apart, so this costs availability
   only. Measured on 30.2 (2026-11-17): `scanblocks status` with no scan
