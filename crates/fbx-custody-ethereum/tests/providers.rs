@@ -181,6 +181,30 @@ async fn conflicting_finalized_tag_identities_stop_progress() {
     proxy.set(Fault::None);
     pair.final_height().await.unwrap();
     assert!(!pair.paused());
+    rpc(
+        node.rpc().url(),
+        "anvil_mine",
+        serde_json::json!(["0x46", "0x0"]),
+    )
+    .await;
+    let mut ahead = rpc(
+        node.rpc().url(),
+        "eth_getBlockByNumber",
+        serde_json::json!(["latest", false]),
+    )
+    .await;
+    ahead["hash"] = serde_json::json!(format!("0x{}", "ef".repeat(32)));
+    proxy.set(Fault::RewriteTag("finalized", ahead));
+    assert!(matches!(
+        pair.final_height().await,
+        Err(PairError::Disagreement {
+            method: "eth_getBlockByNumber"
+        })
+    ));
+    assert!(pair.paused());
+    proxy.set(Fault::None);
+    pair.final_height().await.unwrap();
+    assert!(!pair.paused());
 }
 
 #[tokio::test]
