@@ -122,7 +122,7 @@ A backend implements, per rail:
     to abandon an attempt the backend broadcasts a **cancel** that spends the same inputs back to
     the house's own address, and the attempt is dead once the cancel is final;
   - Ethereum: the attempt's nonce is used by a final transaction that is not the attempt; the
-    cancel is a zero-value transaction to the house's own address with the same nonce;
+    cancel is a zero-value transaction to the sender's own address with the same nonce;
   - Tron: a solidified block past the attempt's signed expiry exists and no final block holds the
     attempt.
 - `bump(withdrawal_id, attempt)`: Bitcoin, replace-by-fee (same inputs); Ethereum, a replacement
@@ -164,7 +164,7 @@ success, never a second.
 | `withdrawal_completed {id, attempt, occurrence, txid, block, network_fee}` | (id, attempt, occurrence) | The hold becomes paid; the fee goes to the asset's fee account; the network fee is taken from the house of the coin that paid it. |
 | `withdrawal_reopened {id, attempt, occurrence}` | (id, attempt, occurrence) | A completed attempt's block left the chain: the paid amount and the fee return to the hold, and the network fee to its house; the withdrawal is `in flight` again and waits for the attempt's re-inclusion (a new occurrence), for `Dead`, or a new attempt. |
 | `withdrawal_paid_twice {id, attempt, txid, block, amount}` | (id, attempt) | A second attempt of a withdrawal also became final: the amount is taken from the account (a negative balance freezes it and pages); the network fee from its house. |
-| `withdrawal_broadcast {id, attempt, result}` | (id, attempt, seq) | Every broadcast and its result (`broadcast`, `refused`, `unknown`), so a restart knows what was tried. |
+| `withdrawal_broadcast {id, attempt, result}` | (id, attempt, seq) | Every change of an attempt's broadcast result (`broadcast`, `refused`, `unknown`); a broadcast whose result equals the newest journaled result writes no record, so a restart knows the newest result. |
 | `withdrawal_failed {id, occurrence, proof}` | (id, occurrence) | Only from `sending` or `in flight`, with every prepared attempt `Dead` by a final conflicting spend or nonce use (a cancel, on Bitcoin and Ethereum): the hold returns to the account. The proof carries its spenders' blocks, which are watched (3a-2). |
 | `withdrawal_failure_reversed {id, occurrence}` | (id, occurrence) | A spender in that failure's proof left the chain and no other is final: the hold is taken back from the account (a negative balance freezes it and pages) and the withdrawal is `in flight` again (3a-2). |
 | `house_adjusted {asset, amount, reason, evidence, operators}` | (asset, seq) | An operator's signed adjustment of the house account, plus or minus, with no change to holdings: books a loss (an unexplained outflow) or a gain (an inflow the feed missed) once its cause is recorded, so reconciliation can be brought to zero. Two operators sign it, as spec 1's operator events. |
@@ -341,7 +341,7 @@ Round 3:
    coin that paid them; fee and house accounts are per asset.
 3. A token that is none of our assets is foreign inventory, outside every equation; suspense is per
    asset.
-4. Ethereum's `Dead` includes a never-broadcast attempt with an unused nonce.
+4. Ethereum's `Dead` requires an agreed final transaction from the same sender with the same nonce and a different txid; a never-broadcast attempt with an unused nonce stays live until a cancel or replacement at that nonce is final (3b).
 5. `attempts_final` finds a second final attempt; `withdrawal_paid_twice` takes it from the account.
 6. A deposit address is shown only once its record is in the verified run; the operator can credit
    an unassigned-address deposit to an account.
