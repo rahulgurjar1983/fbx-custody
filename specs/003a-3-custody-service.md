@@ -1,0 +1,782 @@
+# Spec 3a-3: the custody service
+
+Status: draft 2, 2026-11-14, after adversarial review round 1 (18 findings, each taken or answered
+in the text). Risk tier A (it moves money). Pilot slice 5. It builds spec 3's "The custody service"
+under spec 1m's rules (approved 2026-11-13) and the service rules its grammar review settled on
+2026-11-14 (section 6d), on spec 1o's internal API and spec 1c's records. Every call or method it
+needs that no spec has yet is marked **new**. Section 10 lists what this spec decides, what the
+owner signs off before launch (the body marks each "(owner: point N)"), and what other specs must
+add.
+
+## 1. Why, and what is in and out
+
+The `Custody` interface, the Bitcoin Core backend and a hand-driven drill exist (3a-1, 3a-2, 3a-D).
+The daemon that loops does not. Spec 3 gives it one section, spec 1m adds the mainnet rules, spec
+1o gives the calls. Nothing says how it is built: its order, its memory, what it does after a kill
+at each point, and the test for each rule. This spec does.
+
+- **In.** One daemon for Bitcoin on regtest (CI), testnet4 (certification) and mainnet (the pilot).
+  It reaches a chain only through `fbx-custody-api`, so spec 3b's Ethereum backend plugs in.
+- **Out.** The Ethereum backend, sweeps and gas top-ups (3b). Host setup, secrets and the failover
+  procedure (slice 9). The exchange's side: the routes (1o) and the writer's mainnet rules (1m's
+  Rust). The grammar of records (1c).
+
+## 2. Build or buy
+
+| Need | Existing tool | Choice | Why |
+|---|---|---|---|
+| HTTP client with mutual TLS | `reqwest` 0.13 with rustls (`Identity::from_pem`, `Certificate::from_pem`, `add_root_certificate`); `hyper` alone | **`reqwest`** | already this repo's RPC transport, and the exchange's side is rustls (1o section 3). `hyper` alone means writing the connection handling ourselves |
+| A second view of the Bitcoin chain (1m section 4, "The Bitcoin node") | Esplora's REST routes (`/api/blocks/tip/height`, `/api/blocks/tip/hash`, `/api/block-height/:height`), served by mempool.space and by blockstream.info | **both, as two settings** | two operators, one route shape. mempool.space publishes no limit, answers 429 and bans repeat offenders; Blockstream's free tier is rate limited, numbers not found. The service sends each at most 2 requests a minute; a 429 counts as unreachable. A self-hosted Esplora is not a second operator |
+| Prices (1m section 3) | Kraken's public OHLC route (pair `XBTUSD`; no key; limited per IP and pair, about one call a second); Coinbase Exchange's public product candles (3,600-second candles; its limits page not read) | **both, as two settings** | two operators, no key. 1m's rule already says what a disagreement and an outage mean: the higher price is used, and one source missing or older than 5 minutes is no price, so funding stops |
+| Signing; BIP-322 | Bitcoin Core's wallet (`walletprocesspsbt`), as 3a-2 | **keep Core** | the service holds no key. BIP-322 proofs are the operators' evidence (1m section 2, "Evidence"); the service never makes or checks one. Core's own BIP-322 work (pull request 24058) was found only as a pull request; nothing here relies on it |
+| Each input's previous address | Core's `getrawtransaction` at verbosity 2: `vin[].prevout.scriptPubKey.address` (documented for 31.0; `prevout` is omitted without block undo data, `address` when the script has none) | **use it** | one call per deposit on a node that already runs `-txindex`; no walk of our own |
+| Retry and backoff | `backon` 1.6.0 (`backoff` is unmaintained, RUSTSEC-2025-0012, which names `backon`) | **a plain loop** | every step is safe to repeat and runs again at the next tick (section 6); a retry inside a pass would hide a failure from the lease clock and from the order of the passes |
+| A custody daemon or wallet service | BTCPay Server (payouts through its own store and Payouts tab; 3a-D already set it aside); Blockonomics `wallet_service` (REST sends over Electrum's library, a small project); Fystack Ignite with `mpcium` (open-core MPC custody with its own database); BitGo, Fireblocks (hosted) | **none: build the loop, buy the chain work** | each keeps its own durable record of withdrawals and decides them itself. Here the exchange's journal is the only record and the writer decides every one (authorize before signing, the fence, the verified run), so a second store is a second truth. BitGo stays spec 3's later backend behind the interface |
+| Test certificates, a real node, a real exchange | `rcgen` (1o); `corepc-node` and `check/bitcoind.sh` (3a-1); fbx-exchange's server | **use them** | section 9 |
+
+Searched on 2026-11-14: "reqwest rustls client certificate Identity::from_pem mutual TLS",
+"mempool.space REST API rate limits Esplora blockstream.info", "Blockstream Esplora public API rate
+limit 429", "public API BTC USD hourly candles Coinbase Exchange Kraken OHLC rate limit", "Bitcoin
+Core getrawtransaction verbosity 2 prevout", "Rust retry backoff crate backon RUSTSEC", "open
+source self-hosted Bitcoin custody daemon wallet service", "BTCPay Server payouts Greenfield API",
+"Bitcoin Core BIP-322 pull request 24058".
+
+## 3. The process
+
+One binary, `fbx-custody-service`, in a new crate `crates/fbx-custody-service` (a library and the
+binary). The loop is generic over `CustodyWrite` (the traits return `impl Future`, so there is no
+`dyn`); the binary holds one arm per backend built. Settings come from the environment, as the
+drill's do. A missing or empty setting, or one refused below, exits 2 naming it.
+
+| Setting | Meaning | Refused when |
+|---|---|---|
+| `FBX_CUSTODY_JOURNAL` | the launch hash of the one journal it serves (1m section 1, "Only one") | not 64 lower-case hex; `GET journal` (**new**) gives another hash |
+| `FBX_CUSTODY_INTERNAL_URL` | the exchange's custody listener | not `https`; there is no plain mode (1o section 3) |
+| `FBX_CUSTODY_CA` | the CA of the exchange's `internal_cert`; the only root trusted for that URL | unreadable; holds no certificate |
+| `FBX_CUSTODY_CERT`, `FBX_CUSTODY_KEY` | the client certificate `custody_ca` issued, and its key | the key file is readable by others; the certificate file holds more than one certificate (1o refuses a client that sends an intermediate) |
+| `FBX_CUSTODY_RAILS` | the rail ids it runs, comma-separated, as spec 1c names them | empty; a rail the journal does not have; a rail with no backend in this build |
+| `FBX_BITCOIN_RPC_URL`, `FBX_BITCOIN_RPC_COOKIE`, `FBX_BITCOIN_WALLET` | the node, as the drill's | a host other than `127.0.0.1`, `[::1]` or `localhost`; a chain that is not the rail's; no `txindex` |
+| `FBX_BITCOIN_PASSPHRASE_FILE` | mainnet only: the wallet's passphrase (slice 9 fills it) | missing on a mainnet rail; set on a test rail; readable by others |
+| `FBX_BITCOIN_FEE_CAP` | the most one attempt may pay the network, in satoshis (6d, "The fee cap") | not a whole number above 0 |
+| `FBX_CUSTODY_EXPLORERS` | mainnet only: two Esplora base URLs | fewer than two; two on one host |
+| `FBX_CUSTODY_PRICES` | mainnet only: the two price sources | fewer than two; two on one host |
+| `FBX_CUSTODY_WATCH_BLOCKS` | the watch window in blocks past finality (spec 3, "The `Custody` interface": a day, and a setting) | on a mainnet journal, below a day of blocks (144 on Bitcoin) |
+
+It also refuses to start, exit 2 naming the cause, when: the journal is mainnet and the node's
+chain is not `main`, or the reverse (1m section 4, "The node backend on mainnet"); a mainnet wallet
+is missing, unencrypted or not a descriptor wallet (1m section 4, "Bitcoin wallet"); or the
+backend's `house()` address is not the rail's one journaled house address (`rail_state`, **new**),
+in which case it prints that address for the operator's `house_address` call. While the exchange
+cannot be reached it waits and does nothing else: the journal check comes before the first `lease`
+call. A **page** is one line on standard error, `page rail=… cause=… detail=…`, never carrying
+signed bytes; carrying it to a person is slice 9's.
+
+**Memory only.** The service writes no file. The journal is its only durable state, read through
+`watch`, `withdrawals` and `cursors`. It holds in memory: its `holder` id (a random 128-bit value
+made at each start), the lease's token and deadline, the active generation and the positions
+learned under it (section 5), the signed bytes of the attempt in hand (6d, "Signed bytes leave
+memory only through `prepared`"), the blocks each unconfirmed attempt has waited, the outstanding
+cut, and the timers and last readings of section 6g. After a kill each loop step is rebuilt so:
+
+| Step | What it needs | Where it comes from again |
+|---|---|---|
+| Removals (6a) | every disposition, completion, paid-twice record and failure proof, with its block | `watch` |
+| Addresses (6b) | the accounts waiting | `address_requests`; the backend finds an account's address by its label (3a-1) |
+| Deposits (6c) | where the feed stood | `cursors`, journaled only once its dispositions were inside the verified run; a repeated `credit` answers the live record |
+| Withdrawals (6d, 6e) | every attempt: its terms, bytes, results | `withdrawals` and `watch`; Core's coin locks from `relock(live)` |
+| A wait for the verified run | the record's position | `watch` for an authorization; otherwise the repeat of the write, which "answers the first record" (1o section 3) |
+| Patience (6d) | blocks an attempt has waited | nothing: the count starts again, so a restart delays a bump and never hastens one |
+| Reconciliation (6f) | the outstanding cut | nothing: a new `cut` replaces it |
+| Watches (6g) | the timers | the chain: 6g's start rule counts a condition seen at the first check as already its full age, so a restart brings a pause forward and never puts it back |
+
+## 4. The lease and the clocks
+
+The service is the caller of spec 1o section 4. Its clock is monotonic and injected, so a test can
+move it; production passes the system's monotonic clock.
+
+- **Taking and renewing.** A task of its own sends `POST lease {holder}` every tick, whatever the
+  passes do. It notes the monotonic time `t0` before it sends. An answer that arrives at or after
+  `t0 + lease_ms` is dropped. An answer in time sets the deadline to `t0 + lease_ms` and the token
+  to the answer's. `lease_ms` is read from the answer, never assumed. The exchange's expiry is then
+  never before the deadline.
+- **Holding** means the clock is before the deadline. A token that differs from the one held (the
+  lease was lost and taken again) abandons the pass in progress; the next starts from `watch`.
+- **Not holding** (409 `held`, no answer, a deadline passed, or a 409 `lease` on any write, which
+  drops the lease at once): the service makes no fenced call, and calls no backend method that
+  signs, sends or changes the node's locks. It only asks for the lease again each tick.
+- **Backend calls that sign, send or change locks** start only when the deadline is at least as
+  far away as the call's own bound, and are abandoned at that bound, the method as a whole. `sign`
+  (1m section 1, "Fencing") needs 10 s left and is abandoned 5 s after it starts; whatever it
+  returns later is discarded, never journaled, never broadcast, and a result in time is used only
+  if the token is still the one held when it began. `plan`, `plan_bump`, `plan_cancel`, `relock`
+  and `broadcast` need `RPC_BOUND` (10 s) left and are abandoned `RPC_BOUND` after they start. So
+  the service has given up on every such call before its deadline, on every journal.
+- **Every internal call** is abandoned at the deadline held when it was sent (`lease_ms` after it
+  was sent when none is held). An abandoned write is treated as a lost answer (section 7).
+
+**A call the node runs late.** An abandoned call can still reach the node, or finish there, after
+the deadline and after another service took the lease: the node knows nothing of leases.
+
+| Call | Run late, it can | Why that is safe |
+|---|---|---|
+| `broadcast` | send bytes whose `withdrawal_prepared` is journaled and was inside the verified run, to a destination active and on a rail unpaused at the pre-broadcast read | the next holder sends the same bytes and journals what `status` finds (6d); it can outrun a removal or a pause journaled after that read (6d, "Before every broadcast"; owner: point 11). A funding stop does not stop broadcasts (1m section 5) |
+| `plan`, `plan_bump`, `plan_cancel`, `relock` | change the node's in-memory coin locks | **a lock is a convenience, never the safety**: every `plan` starts with `relock(live)` from the journal, and 6d's "No shared coin" reads `watch`, not the locks |
+| `sign` | finish a signature | its answer returns to no one, and Core neither sends nor stores it (6d) |
+
+**Two services, one node.** Two services may share one node (a standby beside the holder): no rule
+above or in 6d relies on which process locked a coin, so they hold either way.
+
+| Duration | Value | Source |
+|---|---|---|
+| Lease length | `lease_ms` of the answer (30 s) | 1o section 4 |
+| Tick: a renewal, then one pass per rail | 5 s | this spec (section 10, decided 1) |
+| Least lease left to start signing | 10 s | 1m section 1, "Fencing" |
+| Signing call abandoned after | 5 s | 1m section 1, "Fencing" |
+| Node RPC bound; the least lease left to start, and the bound of, a call that sends or changes locks | 10 s (`RPC_BOUND`) | 3a-1; this spec |
+| Verified position too old | 5 min, enforced by the exchange (503 `backup`) | 1o section 1; 1m section 5 |
+| Finality; patience before a bump | 6 confirmations; 6 blocks | spec 3, "Finality", "The custody service" |
+| `pending` report dropped by the exchange | 5 min; the service sends one each pass | 1o section 3 |
+| Reconciliation; holdings; node and explorer comparison | every minute | spec 3 step 4; 1m sections 3, 4 |
+| Node behind; explorers unreachable; tip unmoved | 10 min; 30 min; 90 min, counted from the start as 6g says | 1m section 4, "The Bitcoin node"; 6g (owner: point 4) |
+| A price too old | 5 min | 1m section 3 |
+
+## 5. The verified-run gate
+
+Two of the service's acts wait for a record to be inside the verified run (spec 3, "The backup
+rule"; 1m section 5, "The backup rule stays per record"). On a mainnet journal signing is a third
+(1m section 2, "The signing boundary"). The last row is the exchange's own act.
+
+| Act | Waits for |
+|---|---|
+| The backend `broadcast` of an attempt, first or repeated | its `withdrawal_prepared` |
+| `POST cursor` to a position | every disposition of the batch the cursor passes |
+| `sign` (mainnet journal) | its `attempt_authorized`, and the rail's `house_address` record, whose position `rail_state` gives: change and a cancel's destination pay that address |
+| Showing an address | its `deposit_address`: the exchange's own act (1o section 2); the service does nothing |
+
+**The active generation.** The service notes one generation: the `generation` of the last 200
+answer of `GET verified_run` (1o answers 503 for a position of another generation than the active
+chain's: section 1, "Inside", and its Done-when 24). Each position it learns, from a write's answer
+or from `watch` or `rail_state`, is tagged with the generation noted when the call that gave it was
+sent, so an answer that crossed a recovery carries the old tag. A position is usable only while
+its tag is the noted generation.
+
+**The check.** Just before the act the service calls `GET verified_run`. The record is inside only
+if the call answers 200, its `generation` equals the noted one and the position's tag, and the
+record's `seq` is at or below its `seq`. The record's own `generation` field is not compared: a
+record that survives a recovery keeps the generation it was written under, and a repeat answers that
+original position (1o section 3; 1o section 1, "Inside", compares the verified position's generation
+with the active chain's, and the record's `seq`). One read serves one act, begun at once; it is
+never kept for a later act. The service trusts its clock only for prices (6g), so it leaves the
+5-minute bound to the exchange: 503 `backup` means nothing is inside, which stops all three acts on
+every rail (1m section 5, "a verified position older than 5 minutes stops all of them"). Removals,
+credits, `pending`, completions and reconciliation do not wait and go on.
+
+**A new generation.** When `verified_run` answers a generation other than the noted one, the
+service notes it, forgets every position, ends the pass and starts again from `watch`. It learns
+positions again by repeating the write: a record that survived answers its original position with
+`first` false; one the recovery orphaned is written anew. `seq` is never compared with a position
+learned under another noted generation: sequence numbers continue across generations (1c section
+4, `segment_confirmed`), so an orphaned record's `seq` can be below the new chain's verified `seq`.
+
+A recovery before the write gives a position tagged with the old generation, so the next check
+sees a new one and the write is repeated. One between the write and the check is seen by the
+check; the repeat answers the surviving record or writes the orphaned one anew. One between two
+checks is seen by the second, and the first's positions are forgotten. In no order is an orphaned
+record's old position compared with a verified `seq` of the new chain.
+
+**Between the check and the act** no fence is needed. A record inside the verified run survives
+every recovery, because a recovery's cut is never before the backup's verified run. Spec 1c states
+this (section 4, mainnet "Authorization", and "What replay cannot check", which names it the
+recovery procedure's rule); 1m and 1o do not, so section 10 lists it as an invariant this spec
+needs (needs 17). A recovery between the check and the act cannot orphan the record the act relied
+on; it can only make the next check fail.
+
+## 6. The loop, per rail
+
+Each tick, while it holds the lease, the service runs one pass per rail, in this order: read
+`rail_state` (**new**), `watch`, `withdrawals` and `cursors`; removals (a); `watch` again;
+addresses (b); deposits (c); safety cancels (e); withdrawals (d); `pending`. Once a minute it also
+runs reconciliation (f). The lease renewal (section 4) and the watches and funding stop (g) are
+tasks of their own: a pass that fails at an earlier step never skips them. A backend error, a
+malformed answer or a refusal ends that rail's pass at that step; nothing is guessed, and the next
+tick starts from the journal. Every call below except the reads carries `holder` and `token`.
+
+- **The tip rule.** A step that writes from chain reads (removals, deposits, the withdrawal
+  verdicts of `status` and `spenders`, reconciliation) reads `tip()` before its first chain read
+  and again after its last, before its first write. If the two differ, the step's chain readings
+  are discarded, no write is made from them, and the step ends; the next tick reads again.
+- **Fresh flags.** The pass's first `rail_state` read decides 6h's steps. Immediately before every
+  `sign` and every `broadcast` the service reads `rail_state` once more; one read serves this rule
+  and 6d point 7's destination check. `address` and `plan` need no fresh read: an address is the
+  same every time, a plan signs nothing, and the writer refuses the write that follows. A pause
+  journaled after the read is the same as one journaled just after the act; the writer enforces
+  every flag at every write (1c, "What each flag refuses").
+
+**New calls**, in spec 1o's form, each to be added to spec 1o and 1m's Rust:
+
+| Call | Request | A second call | Extra in the answer |
+|---|---|---|---|
+| `GET journal` | | read | `launch` (the launch hash), `mainnet` (bool), `rails` |
+| `GET rail_state?rail=` | | read | `paused` (the causes of the current pause, empty when not paused: each `rail_paused`'s `cause` since the last `rail_resumed`, and `reconciliation` or `region_loss` when those set the flag), `closing`, `funding_stop` (empty and false on a test journal); `house` (`{address, position}`: the rail's one journaled house address and the position of its `house_address` record); `wallets` (`[{address, state}]`, the owner inventory of 1m section 2; empty on a test journal) |
+| `POST authorize` | `{id, attempt, kind, destination, amount, inputs_or_nonce}` | matched on those six fields, not on the call's token: answers the first record; other terms for a journaled `(id, attempt)` are 409 `refused` | `fence` (the first record's) |
+| `POST rail_pause` | `{rail, cause}` | atomic in the writer: journals `rail_paused` for a cause not live on the rail (1c takes one while paused already), and answers the live record otherwise. The service reads nothing first: each watch round calls it for every condition that holds | |
+| `POST funding_stop` | `{rail, on}` | 409 `refused` (spec 1c takes it only when `on` changes the flag), so the service reads `rail_state` first | |
+| `GET reference_price?asset=` | | read | `price` (US dollars for one whole unit, a decimal string); 503 when the exchange has none |
+| `POST credit` (changed) | gains `origin` (1c, "Origin") on a mainnet journal | as now | |
+| `POST prepared` (changed) | no new field: the writer records the call's `token` as `fence` (1c, "Fence"). After a takeover it carries the current token; 1c's fencing rule (no fence below the highest journaled) holds because tokens only rise | as now | |
+| `GET watch` (changed) | | read | each attempt's `attempt_authorized` terms with the record's position and `fence`, also for an attempt never prepared |
+
+**New in `fbx-custody-api` and the node backend** (the built `prepare`, `bump` and `cancel` choose
+coins and sign in one call, so the terms cannot be authorized before a signature exists):
+
+| Addition | What it does | In the node backend |
+|---|---|---|
+| `Network::BitcoinMainnet` | the rail `BTC/bitcoin` | `chain_network` takes `main` only when told the journal is mainnet, and a test chain only when it is not. On mainnet, and under the backend's pilot flag on a test chain (the mode of 1m Done-when 33), `connect` and `house()` create nothing and refuse what 1m section 4 "Bitcoin wallet" lists |
+| `Custody::origin(deposit)` | the addresses the deposit came from, sorted and distinct | `getrawtransaction(txid, 2, block)`: each `vin[].prevout.scriptPubKey.address`. A missing `prevout`, a coinbase input or an input with no address is an error, never left out (section 10, decided 3) |
+| `Custody::holdings()` | everything the keys control, unconfirmed included (1m section 3) | the wallet's trusted, pending and immature balances |
+| `Custody::tip()` | the node's best block, as a `BlockRef`, with its header time | `getblockchaininfo`, then `getblockheader` |
+| `Terms {withdrawal, attempt, kind, to, amount, reserved}` | an unsigned attempt: 1c's `attempt_authorized` body. `reserved` is an enum with one arm today, `Outpoints`, sorted; 3b adds a nonce arm | |
+| `CustodyWrite::plan(withdrawal, attempt, to, amount, live)` | `relock(live)`, chooses and locks final coins, signs nothing | `walletcreatefundedpsbt` as `prepare` does today, stopped before `walletprocesspsbt` |
+| `plan_bump(attempt, next)`, `plan_cancel(live_terms, next)` | the same coins, the next attempt number; a cancel takes terms, so an attempt never prepared can be cancelled; it pays the house and has amount 0 | as `bump` and `cancel` today, unsigned |
+| `sign(terms, replaces, fee_cap)` | signs exactly `terms`: its inputs and no other, `to` paid exactly `amount`, any other output to `house()`, a fee above each of `replaces` by the BIP 125 minimum and at or below `fee_cap`, else an error before any signature; never sends | fixed inputs (`add_inputs: false`), Core's `changeAddress` set to `house()` as now; the fee is the inputs' total minus the outputs' total, read from the unsigned transaction; on mainnet `walletpassphrase` with a 5-second timeout opens the wallet for this call, and `walletlock` closes it at once |
+| `spenders(reserved)` | every final transaction that spends one of these coins: the input to 6d's "Spenders first", and a `Dead` proof for an attempt authorized and never prepared | the outpoint scan `status` already has |
+
+`prepare`, `bump` and `cancel` stay as `plan` then `sign`, so a test journal runs the same code
+with no authorization between.
+
+### a. Removals first
+
+For each entry of `watch` inside the watch window: a live disposition whose `in_chain(block)` is
+false is reported with `POST removed`; a live paid-twice record with `POST paid_twice_reversed`; a
+live completion with `POST reopened`; a live failure whose proof has a block gone and whose attempts
+`status` no longer finds `Dead` (3a-2, "A verdict can be undone") with `POST failure_reversed`. The
+order within a withdrawal is spec 1c section 5's: every `paid_twice_reversed` before any `reopened`,
+and `watch` is read again after each reopening. A repeat of any of the four answers the first
+record. Each report also pages: an entry inside the window was final, so its loss is a
+reorganisation deeper than finality. A kill between two of them loses nothing: the next pass reads
+`watch` and reports what is still live and gone. Nothing below runs on a rail until this step has
+ended clean.
+
+### b. Addresses
+
+`GET address_requests`, then for each account the backend's `address(account)`, then `POST
+address`. A repeat answers the first record; the backend gives an account the same address every
+time, so a kill between the two calls changes nothing. The step is skipped while any flag of the
+rail is set (1c, "What each flag refuses").
+
+### c. Deposits
+
+1. `deposits(cursor)` from the cursor `GET cursors` gave: the final receives and the next cursor.
+2. **Own change is not a deposit.** A receive whose `txid` is a journaled attempt's (`watch`) and
+   whose address is the rail's house address is left out here and in `pending` (3a-D: "the
+   house's change is not a deposit"; section 10, decided 2).
+3. On a mainnet journal, `origin(deposit)`.
+4. `POST credit {rail, identity, block}` with `origin` on a mainnet journal. Any `kind` in the
+   answer is a disposition; the service keeps its position. A repeat answers the live record. A
+   paused or closing mainnet rail does not stop the step: the writer classifies (1c, "Origin":
+   `rail_stopped` suspense). A 409 `refused` (a live disposition in another block whose removal
+   is not journaled yet; on a test journal, an asset paused by a shortage, 1c section 4) ends the
+   step: the cursor stays, and the deposit waits.
+5. When every receive of the batch has a disposition and all are inside the verified run (section
+   5), `POST cursor {rail, feed: "deposits", position}`. Otherwise the cursor stays and the next
+   pass reads the same batch, where each repeated `credit` gives the same record.
+
+A kill anywhere leaves the journaled cursor at or before every receive not yet disposed of, so the
+next start reads them again and each is credited once (`credit`'s occurrence rule, spec 3 step 2).
+At the end of the pass `POST pending` sends `pending()` and the confirmations of attempts in
+flight, the 1,000 deepest of each when there are more.
+
+### d. Withdrawals
+
+**Live** is every journaled attempt, prepared or only authorized, that `status` (or `spenders`,
+when it was never prepared) does not find `Final` or `Dead`. Their coins are the `live` passed to
+`plan`, and a status error stops the step (3a-D, "Live coins"). The service plans only where
+`withdrawals` says `may_prepare`.
+
+**Spenders first.** Before any plan for a withdrawal, the service classifies every final spender
+of the coins of every journaled attempt of that withdrawal: by `status` for a prepared attempt, by
+`spenders` for one only authorized. The chain read comes first, then a fresh `watch`: a
+`withdrawal_prepared` is journaled and verified before its bytes are broadcast, so a final spender
+that is ours is in any `watch` read after it was seen final. A spender that is a journaled attempt
+of the same withdrawal is the usual case: a completion, a paid twice, or a final cancel. One that
+is a journaled attempt of another withdrawal on the rail makes the attempt `Dead` ("After
+`Dead`"). Any other final spender is **a stranger's spend, whatever it pays**. On a mainnet
+journal the service pages, calls `rail_pause` with `uncertain_send`, and never fails, replaces or
+re-sends that withdrawal; the hold stays (owner: point 6). On a test journal one that pays the
+destination its amount has paid: it is never failed or replaced, and pages; any other makes the
+attempt `Dead` as spec 3 has it. No spender is unattributable: an attempt only authorized has no
+transaction anywhere (below, "Signed bytes leave memory only through `prepared`"), so every
+spender of its coins is a journaled prepared attempt or a stranger.
+
+`Dead` rests on a final spender: a spender "with fewer than 6 confirmations, or in the mempool,
+proves nothing" (3a-2). A coin comes back only through a reorganisation deeper than finality, which
+spec 3 handles, not excludes ("`removed` catches one at any depth"). No verdict is kept (next
+paragraph); 6a pages for every removal; 1m pauses for none (section 6, "A chain reorganisation").
+
+**One view per act.** The five rules below, "Live" and "Spenders first" are evaluated from reads
+made in the same step, immediately before `authorize` and again immediately before `sign`:
+`tip()`; `status` or `spenders` of every journaled attempt on the rail; `watch`; the rules; then
+`tip()` again. If the tip moved the step ends (section 6, the tip rule). Equal tips mean one
+chain: Bitcoin Core moves its tip only to a chain with more work, so after leaving tip A for a fork
+it returns to a descendant of A, never to A itself, unless an operator runs `invalidateblock`,
+`reconsiderblock` or `preciousblock` (or a heavier branch fails validation part-way, which needs a
+block with valid proof of work and invalid contents). Those three calls are never run on the
+service's node while it runs: stop it first, and its next start reads every verdict again (owner:
+point 12). Tests make their reorganisations with them only at a stop point, between steps, never
+inside one view. One rule that fails stops the step for that withdrawal, with a page; the attempt
+stays as the journal has it.
+
+- **No second send.** On a mainnet Bitcoin rail there is **one `send` per withdrawal** (owner:
+  point 7): attempt 1 is the send, and every later attempt is a `bump` (the same inputs) or a
+  `cancel` (the inputs of the live attempts), so every attempt shares coins with every earlier one.
+  On a test journal a new `send` is planned only when every earlier attempt is `Dead`. On a rail
+  with nonces (3b) a `send` at a new nonce waits for a live `not_paid` resolution (1m's
+  `attempt_resolved`), read from `watch`.
+- **Conflict.** Every attempt after a withdrawal's first conflicts with every live earlier
+  attempt. On Bitcoin its outpoints include at least one outpoint of each; on a rail with nonces
+  a bump or a cancel reuses a live attempt's nonce. `plan_bump` keeps the attempt's inputs and
+  `plan_cancel` spends every unspent input of every live attempt, so no two attempts can both
+  confirm. On a test journal, where two live attempts share no coin (a `Dead` verdict undone by a
+  reorganisation), only a cancel over both is planned. If `plan_cancel` cannot build a transaction
+  that meets the chain and 1c's conflict rule (needs 10; a needed input already spent), it stops
+  that withdrawal and pages; it never builds a different transaction (owner: point 7).
+- **The house.** Change, and all a cancel pays, go to the rail's one journaled house address
+  through Core's `changeAddress`, never to a fresh internal address (1c, "Preparation"). On a
+  mainnet journal that address's `house_address` record is inside the verified run before any
+  signature (section 5).
+- **The fee cap.** `sign` refuses, before the wallet signs, a transaction whose fee is above
+  `FBX_BITCOIN_FEE_CAP` (owner: point 1), and the service compares `Signed.fee` once more before
+  `POST prepared`. Replay cannot check a Bitcoin fee, so no later check exists. A bump or a cancel
+  the cap refuses is not made.
+- **No shared coin.** Planned terms share no outpoint with a live attempt of another withdrawal,
+  checked against `watch`, never against the node's locks (section 4: a lock is a convenience).
+  The writer should refuse such an authorization too (needs 11).
+
+**Signed bytes leave memory only through `prepared`.** Before `POST prepared` signed bytes exist
+in two places: Bitcoin Core's RPC answer and the service's memory. Core's `walletprocesspsbt` and
+`finalizepsbt` neither send nor store the transaction; the service never writes the bytes to disk,
+to a log, to a page or to any call but `POST prepared`. A party able to read either place can read
+the wallet passphrase too: that is key compromise, outside this spec (1m section 6, "The custody
+host is broken into"). So bytes not journaled are gone at a kill or a timeout, and signing the
+journaled terms again is safe: both signatures spend the same inputs, so at most one confirms.
+- The bytes the service broadcasts are **the journal's**. When `POST prepared` answers `first`
+  false, the service drops its own bytes and takes the journaled ones from `watch`.
+- A late signing answer, and one under a token no longer held, is dropped (section 4).
+- On a test journal the same holds: after a kill at point 4 no bytes survive, so planning again
+  with other coins cannot pay twice.
+
+The points, for a send, a bump or a cancel alike (on a test journal 2 and 3 are absent):
+
+| # | Point | Internal call | Backend call | A repeat | Killed after it, the next start |
+|---|---|---|---|---|---|
+| 1 | choose coins | | `plan` (or `plan_bump`, `plan_cancel`) | new terms; nothing was signed | finds nothing journaled; `relock(live)` frees the coins; plans again |
+| 2 | authorize (mainnet journal only) | "One view per act", then `POST authorize` | | answers the first record, its position and `fence`, whatever the token | `watch` shows the terms, their position and no `prepared`: plans nothing; waits at 3 on that position |
+| 3 | wait | `GET verified_run` (section 5) | | read | as 2 |
+| 4 | sign | "One view per act"; `GET rail_state` (fresh flags; on a mainnet journal a `send` or `bump` whose destination is not `active` is not signed: 6e) | `sign(terms, replaces)` inside section 4's window | a second signature over the same terms: the same inputs, so at most one confirms | nothing new is journaled and the bytes are gone. Mainnet journal: as 2, and it signs the journaled terms again. Test journal: as 1, safe because no bytes survived, so other coins cannot pay twice |
+| 5 | journal | `POST prepared` | | answers the first record; `first` false: the journal's bytes are used | `watch` shows the attempt: never signs again; repeats `prepared` with the journaled fields for the position |
+| 6 | wait | `GET verified_run` | | read | as 5 |
+| 7 | broadcast | `GET rail_state`, then `GET verified_run` | `broadcast(the journal's bytes)` | the same bytes answer `Broadcast` (3a-2) | the table below |
+| 8 | record the result | `GET watch`, then `POST broadcast` only when the result in hand differs from the newest journaled | | **writes another record**, so it is never sent without the `watch` read | the table below |
+| 9 | sent | `POST sent`, for the newest prepared attempt with no `sent` (1c) | | answers the first record | `watch` shows no `sent`: calls `sent` |
+| 10 | complete | `POST completed` once `Final` | `status(signed)` each pass | answers the live record | `watch` shows `sent`: `status` again |
+
+**Before every broadcast** of a `send` or a `bump`, first or repeated, the `rail_state` read of
+point 7 decides: a destination not `active` is not broadcast and goes to the safety cancel (6e); a
+paused rail stops a first broadcast (1c, "What each flag refuses": a `withdrawal_broadcast` other
+than a cancel's or one for an attempt with an earlier `broadcast` result is refused while paused).
+That is the guarantee: no broadcast **starts** after the service has read a removal or a pause. A
+call already handed to the node may still land, with or without a change of lease, when the
+removal or pause is journaled between the read and the node call: 1m section 2's "Left over" for
+a removal, an accepted limit for a pause (owner: point 11). It stays bounded: journaled bytes,
+inside the verified run, to a destination active and on a rail unpaused at the read. The node is
+reached over loopback only (section 3), one connection per call, closed at the bound, so a call
+that lands later than `RPC_BOUND` needs the node itself stalled, which 6g watches. A new holder's
+first act on each rail, before any plan or broadcast, is `status` of every prepared attempt with
+no live `completed` or `failed`, so a late broadcast is seen and journaled, never unknown.
+
+**After `withdrawal_prepared` is inside the verified run**, each pass runs `status` on the attempt
+and acts by the journal's newest result for it. Two uncertainties are kept apart. *Did the node take
+it?* (`Unknown` from the backend) is settled by `status` each pass, never by a bump or a cancel;
+`NotSent` sends the same bytes again. *Did the journal take my record?* is settled by reading
+`watch`: the service calls `POST broadcast` only when the result in hand differs from the attempt's
+newest journaled one (none counts as different; 1c's matching rule is needs 23). 1o is unchanged:
+each call writes a record; this is the service's rule for when to call. So a kill between the node
+call and the record, and a lost `POST broadcast` answer, both end with one record: the next pass
+broadcasts the same bytes (the node answers `Broadcast` for bytes it has, 3a-2), reads `watch`, and
+writes only if needed. "Broadcast" below is points 7 and 8. "`sent`" is called only where 1c takes
+it: for the newest prepared attempt with no `sent`. A final paying attempt is completed directly (1c
+takes a completion from `sending`); a final cancel is "Giving up".
+
+| Newest result | `NotSent` | `InFlight` | `Final` | `Dead` |
+|---|---|---|---|---|
+| none | broadcast | broadcast (the node answers `Broadcast`); `sent` | `completed`, or `paid_twice` | "After `Dead`" |
+| `broadcast` | broadcast the same bytes at each new block | `sent`; patience (below) | as for none | "After `Dead`" |
+| `refused` | broadcast at each new block; after 6 blocks of refusals, give up (owner: point 10) | as for none | as for none | "After `Dead`" |
+| `unknown` | broadcast the same bytes; nothing is planned (1c section 5, `withdrawals`) | as for none | as for none | "After `Dead`" |
+
+On a paused rail a broadcast of an attempt with no earlier `broadcast` result is not made, a
+cancel's excepted; an attempt `InFlight` then gets `sent` alone, one `Final` its completion (1c
+takes both under every flag). 1c prepares a next attempt from `in_flight`, or from `sending` only
+after `refused`: never after none or `unknown`.
+
+- **Giving up after refusals.** The count of blocks with `Refused` and `NotSent` is memory only and
+  starts again at zero after a start: a single restart adds at most 6 blocks, restarts repeated
+  before the sixth block can put the give-up off without bound, and none hastens it; the hold stays
+  meanwhile. The rail pages at the first `Refused` and again at each new block while refusals go on,
+  so an operator sees a service that keeps restarting. Refused, then unknown, then refused: the
+  `unknown` differs and is recorded; `status` finds `NotSent`; the bytes go again; the node's
+  `Refused` differs and is recorded, so the newest is `refused` and 1c takes the cancel. Unknown,
+  then refused: the same from its second step. An `InFlight` reading ends the count.
+- **After `Dead`.** The spenders are classified first ("Spenders first"). On a test journal an
+  attempt dead by another withdrawal's attempt, or by a stranger that did not pay, lets a new
+  `send` follow (spec 3) once 1c takes one: from `in_flight`, or from `sending` after a `refused`,
+  which the dead attempt's bytes broadcast once more give. On a mainnet journal there is no new
+  `send`: once every attempt is `Dead` by journaled attempts of other withdrawals, `POST failed`
+  with the proof when the withdrawal is `sending` or `in_flight`, and the user asks again under a
+  new id (owner: point 7). When its attempts were only authorized, see "Giving up". A final cancel
+  of the same withdrawal is "Giving up".
+- **Patience.** An attempt unconfirmed for 6 blocks is bumped through the same ten points. One with
+  1 to 5 confirmations is left (3a-2, `status`).
+- **Paid twice.** Each pass runs `attempts_final` over every attempt of every withdrawal in the
+  window. The first final paying attempt is `completed`; a second is `POST paid_twice`, and pages;
+  on a mainnet journal it also calls `rail_pause` with `uncertain_send` (owner: point 8).
+- **Giving up.** `plan_cancel` over the live attempts, through the ten points with kind `cancel`.
+  Only when the cancel is `Final` and every other attempt is `Dead`: `POST failed` (spec 3, "The
+  custody service" step 3; 1c fixes `network_fee`). On a mainnet journal its proof has an entry
+  for every authorized send or bump, prepared or not: the spenders `status` gives for a prepared
+  one, and those `spenders(reserved)` gives for one never prepared. 1c takes `withdrawal_failed`
+  only from `sending` or `in_flight`, so a withdrawal whose attempts were only authorized has no
+  record that ends it: the hold stays, the service pages and calls nothing for it (needs 12, which
+  blocks the pilot's start). No operator record ends it either: `house_adjusted` moves the house,
+  not a user's hold.
+
+### e. The safety cancel
+
+On a mainnet journal, a withdrawal whose destination `rail_state` shows `removed` and which has a
+live attempt gets a cancel (1m section 2, "After a removal"). The service pages, takes the terms
+of every live attempt from `watch`, an attempt authorized and never prepared included, and runs
+`plan_cancel` and the ten points. Such an attempt is never signed again (point 4 of the table) and
+its coins stay live until `spenders` shows a final spend. When the cancel is `Final` the
+withdrawal is `failed` with the proof of 6d's "Giving up", that attempt's entry included; if an
+attempt is `Final` instead, it is `completed` (1m's "Left over"). On a paused rail the cancel
+starts only after the node and at least one reachable explorer gave the same hash at the node's
+height within the last minute; otherwise it waits, the attempts stay live, and the service pages
+each minute (1m section 5, "Safety cancels during a pause"). After a start it also waits for
+6g's first round. A wallet that is `pending` or
+`suspended` gets no cancel and no new attempt (owner: point 9). 1c must take the cancel's
+`withdrawal_prepared` from `requested` and from `sending` before any `refused` (needs 13).
+
+### f. Reconciliation
+
+Every minute, per asset, with no other custody write between its first read and its last:
+`watch`; `POST cut {asset}`; per rail `deposits(cursor)` (its next cursor is the block at the
+final height `H`), `balance(H)`, `attempts_final`; all between two `tip()` reads (the tip rule).
+If the tip moved the reads start over, three times at most, then the minute is skipped with a page
+(3a-D, "The reconciliation"). `POST reconcile` sends the heights, the balances as `holdings`, the
+final deposits with no live disposition as `final_unjournaled_in`, the final attempts with no
+completion as `final_unjournaled_out`, and no `foreign` on Bitcoin. A lost answer is not repeated
+(1o: a second call is refused); the next minute takes a new cut. A `difference` other than `"0"`
+pages. The pause it causes is the writer's own (1c, "Rail flags"; spec 3 step 4 on a test journal):
+the service calls no `rail_pause` for it and sees the flag in `rail_state`.
+
+### g. The mainnet watches and the funding stop
+
+A task of its own on a mainnet journal, every minute, apart from the passes: a pass that fails
+never skips it. Its reads need no lease; its writes (`rail_pause`, `funding_stop`) are fenced.
+
+- **The node** (1m section 4, "The Bitcoin node"). `tip()`, then from each explorer (owner: point
+  2) the hash at the node's height and the explorer's tip height. An explorer is reachable when it
+  answers 200 with a well-formed body inside the RPC bound. Each round calls `rail_pause` with
+  cause `node` while any condition holds: at once when a reachable explorer gives another hash at
+  the node's height; when the node has been more than 2 blocks behind the higher explorer tip for
+  10 minutes; when both explorers have been unreachable for 30 minutes; when the node's tip hash
+  has not changed for 90 minutes (a `tip()` that fails or passes its bound counts as unmoved).
+  Each timer runs only while its condition holds at every reading, and starts again when one
+  fails. After the operators resume (1m: their statement that the cause is clear), the next round,
+  at most a minute later, pauses again if a condition still holds.
+- **After a start** the timers do not begin at zero (owner: point 4). The node behind, or both
+  explorers unreachable, at the first check of this process counts as having lasted its full
+  period: the pause is called at once. The tip's stall is timed from its header time against the
+  system clock (a header in the future counts as now), so a tip whose header is 90 minutes old
+  pauses at once. A restart can bring a pause forward, never put it back. Besides prices (below),
+  the system clock is used for nothing else; a wrong one delays the stall pause by at most 90
+  minutes of this process.
+- **The first round.** After a start the first round is complete only when every watch has run
+  once (every pause it called answered) and one valuation has been journaled or confirmed: the
+  funding stop set, found set, or found not needed with every rail priced. Until then, on a
+  mainnet journal, the service signs nothing, makes no first broadcast and answers no
+  `address_requests`; removals, credits, `pending`, completions and reconciliation go on. A safety
+  cancel also waits for it, clean or not; it then runs on a paused rail as 1m section 5 allows,
+  bypassing only the pause. Stricter than 1m (owner: point 4).
+- **The funding stop** (1m section 3). One valuation: the sum over every rail of the journal (1m
+  section 3, "Holdings", and its opening: "the total"), each asset priced as 1m says. For BTC the
+  price is the highest of `GET reference_price` and each source's high (owner: point 3). Each
+  round asks each source for its one-minute candles of the last hour (Coinbase always with `start`
+  and `end`) and for its last trade (table below). **Now** is the service's UTC clock when an
+  answer arrives, never the source's `Date`; a host whose clock is not synchronised does not
+  price (owner: point 13). A source's reading is **fresh** only when all hold:
+  1. both answers arrived at most 5 minutes after the earlier of the two sends, on the monotonic
+     clock;
+  2. each answer's `Date` is within 60 seconds of now, either side, and its `Age` header, where
+     present, is at most 60 (a cached answer carries a current `Date`, so `Date` alone proves
+     nothing);
+  3. the newest candle began at most 300 seconds before now, and none begins after now + 5 s;
+  4. the last trade's time is at most 300 seconds before now and not after now + 5 s.
+
+  The source's **high** is the largest `high` among its candles that began within the 3,600
+  seconds before now, or its last trade's price if that is larger. What is left: trades after the
+  newest candle's last update are not in the high. Test 3 bounds that edge at 300 seconds, which
+  is 1m section 3's own tolerance ("A price older than 5 minutes … counts as no price"); every
+  polled reading has such an edge. A source not fresh, or whose answer does not parse or is an
+  error, is down for the round: no price (1m section 3, "one source missing"). A rail of the
+  journal this process does not run has unpriced holdings. The value is rounded up, in integers.
+  Above US$100, or any rail unpriced: `funding_stop {on: true}` on every rail whose flag is off,
+  and a page. Under US$90 with every rail priced: `{on: false}` on every rail whose flag is on.
+  Between the two nothing changes (owner: point 5).
+
+  Seen 2026-11-14; no API key needed:
+
+  | Call | Answer |
+  |---|---|
+  | Coinbase `GET https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=60&start=S&end=E` (E the service's clock, S an hour before, as `2026-11-13T22:41:40Z`) | 60 entries, newest first, each `[time, low, high, open, close, volume]`, `time` in seconds; the minute in progress included; a minute with no trade has no entry. Answered fresh; the same call without `start` and `end` came from a shared cache (`max-age=300`, `Age: 152`) under a current `Date` |
+  | Coinbase `GET https://api.exchange.coinbase.com/products/BTC-USD/ticker` | `{price, time, trade_id, bid, ask, size, volume}`: the last trade, `time` RFC 3339; `max-age=1` |
+  | Kraken `GET https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=1` | `{error: [], result: {XXBTZUSD: [[time, open, high, low, close, vwap, volume, count], …], last}}`, 721 entries (12 hours), oldest first, the minute in progress last; `max-age=2` |
+  | Kraken `GET https://api.kraken.com/0/public/Trades?pair=XBTUSD&count=1` | `{error: [], result: {XXBTZUSD: [[price, volume, time, side, type, misc, trade_id], …], last}}`, `time` a float in seconds |
+
+### h. What each rail state stops
+
+The service follows 1m section 5's table and stops a step itself rather than send a call the
+writer would refuse. A test journal has no flags: there `may_prepare` and a 409 `refused` carry
+spec 3's pause.
+
+| Loop step | Funding stop | Closing | Paused |
+|---|---|---|---|
+| a. removals and reversals | runs | runs | runs |
+| b. addresses | stops | stops | stops |
+| c. `credit`, cursor | runs | runs: the writer classifies | runs: the writer classifies (`rail_stopped`); the cursor advances once inside |
+| c. `pending` | runs | runs | runs |
+| d. points 1 to 5 of a send or a bump | runs | runs | stops |
+| d. a first broadcast: no earlier `broadcast` result | runs | runs | stops |
+| d. a broadcast with an earlier `broadcast` result (the same bytes) | runs | runs | runs |
+| d. `status`, `sent`, `completed`, `paid_twice`, `failed` | runs | runs | runs |
+| d. a cancel to give up | runs | runs | stops (section 10, decided 10) |
+| e. the safety cancel, all ten points | runs | runs | runs when the node and an explorer agree |
+| f. reconciliation; g. watches | runs | runs | runs |
+
+## 7. Failure table
+
+| Failure | The service | It never |
+|---|---|---|
+| The exchange is unreachable | keeps asking for the lease; at its deadline it holds none | signs, broadcasts or relocks without a lease |
+| 503 `backup` | goes on with removals, credits, statuses, reconciliation | signs on a mainnet journal, broadcasts, or moves a cursor |
+| A new generation from `verified_run` | forgets every position, ends the pass, learns positions again by repeating writes | compares `seq` across generations |
+| 409 `lease` | drops the lease at once, ends the pass, asks again | repeats the write under the old token |
+| 409 `held` | stands by | calls the backend |
+| 409 `refused` on `address`, `credit`, `removed`, `cursor` | ends the step for the rail; pages if the next pass is refused the same way | moves the cursor past it, or tries another address |
+| 409 `refused` on `authorize` | drops the terms; `relock` frees the coins | signs |
+| 409 `refused` on `prepared` | discards the signed bytes, pages | broadcasts them |
+| `prepared` answers `first` false | drops its own bytes, takes the journal's from `watch` | broadcasts bytes the journal does not hold |
+| 409 `refused` on `broadcast`, `sent`, `completed`, `reopened`, `paid_twice`, `failed` and the reversals | reads `watch` again and decides from it; pages if it still differs from the chain | writes a different record to get past it |
+| The node is down or over its bound | ends the rail's pass; the lease is kept, other rails run | treats no answer as `NotSent`, `Dead` or not in chain |
+| The node's answer does not decode | the same, and pages | uses part of the answer |
+| The tip moves during a step's reads | discards the step's readings, ends the step | writes from them |
+| A rule of 6d fails before `sign`: a fee above the cap, terms that do not conflict, a shared coin, a `house_address` record not inside | signs nothing; the attempt stays as journaled; pages | raises the cap, or changes the terms of a journaled attempt |
+| A stranger's spend (6d) | pages; on a mainnet journal `rail_pause` with `uncertain_send`; the hold stays | fails, replaces or re-sends the withdrawal |
+| A signing call passes 5 seconds | abandons it; the attempt stays as the journal has it; the next pass starts at point 2 (mainnet) or 1 (test) | uses a late signature |
+| A `plan`, `relock` or `broadcast` passes `RPC_BOUND` | abandons it, ends the pass; the node may still run it (section 4) | assumes it did not run |
+| A broadcast's answer is lost (`Unknown`) | records `unknown` unless `watch` holds it; `status` each pass | plans, bumps or cancels before `status` settles it |
+| A `POST broadcast` answer is lost | reads `watch` before the next one; writes only a result that differs | writes a second record for one result |
+| Killed after point 1, 2 or 3 of 6d | plans again, or waits on the journaled terms | signs terms the journal does not hold (mainnet) |
+| Killed after point 4 | on a mainnet journal signs the journaled terms again; on a test journal plans again | broadcasts bytes not journaled |
+| Killed after point 5 or 6 | repeats `prepared`, waits, broadcasts the journaled bytes | signs again |
+| Killed before the node call of point 7 | `status` `NotSent`: broadcasts the journaled bytes | broadcasts other bytes |
+| Killed after the node call, before the record | `status` `InFlight`: broadcasts the same bytes, reads `watch`, records once | records a result twice |
+| Killed after `POST broadcast` was sent, before its answer | `watch` shows the result: writes no second one | writes a second record for one result |
+| Killed after the record | acts by the after-prepared table of 6d | repeats the record |
+| Killed after point 9 or 10 | `status`, then `completed` | completes an attempt that is not `Final` |
+
+## 8. Slices
+
+Each merges alone, tests first, with the rows of section 9 it lists as its Done-when. Slices are
+cumulative: each has every capability of those before it, and a row belongs to the first slice
+that has all it uses. 1o's routes are being built now; each slice pins the first fbx-exchange
+commit with the calls it needs. "Needs N" is section 10's list; a slice's blockers also block the
+pilot's start, which is further blocked by the last column.
+
+| Slice | Builds | Needs from the exchange | Test harness | Rows | Blocks the slice | Blocks the pilot's start |
+|---|---|---|---|---|---|---|
+| 1 | the crate, settings, the mutual-TLS client, the lease task and its clock, the gate (section 5), standby | 1o: `lease`, `verified_run`; `journal` (**new**) | `check/exchange.sh`; `rcgen`; the injected clock | 1, 2, 3, 4 (the lease) | needs 1 (row 1's launch-hash case) | |
+| 2 | removals of deposits, addresses, deposits, the cursor, `pending`, the tip rule, on a test journal | 1o: `address_requests`, `address`, `credit`, `removed`, `pending`, `watch`, `cursors`, `cursor` | as 1; the exchange proxy; a second node for reorganisations | 4 (no fenced call), 5 (the cursor), 6, 8, 9, 10 (the address), 24 (deposits), 28 (the renewal) | needs 19 (row 6) | needs 17 |
+| 3 | `plan`, `sign`, `spenders`, `tip` in the interface and the node backend; withdrawals on a test journal: the ten points, the after-prepared table, spenders first, the five rules, bumps, paid twice, failure, reversals; the late-call bounds | 1o: `withdrawals`, `prepared`, `broadcast`, `sent`, `completed`, `reopened`, `paid_twice`, `paid_twice_reversed`, `failed`, `failure_reversed` | as 2; the node RPC proxy; the stop points | 5 (the broadcast), 7, 11 to 23, 25 to 27 | needs 19 (row 7), 23 | needs 17 |
+| 4 | reconciliation | 1o: `cut`, `reconcile` | as 2 | 24 (reconciliation) | | |
+| 5 | the backend parts regtest can exercise: `origin`, `holdings`, `tip`, `spenders`; the wallet rules (no wallet created; a missing, unencrypted or legacy wallet refused; unlocked for one signing call) under the backend's pilot flag, the mode certification uses on testnet4 (1m Done-when 33); `chain_network`'s refusal of a test chain for a mainnet journal | nothing: it can start today | bitcoind on regtest with an encrypted descriptor wallet | 29, 30 | | taking `main` itself: no CI or certification node runs on `main`, so the pilot's start check is its first run |
+| 6 | the mainnet journal: `authorize`, the `house_address` gate, `origin` on `credit`, `rail_state`, fresh flags, section 6h, the safety cancel, the mainnet spender rule, one `send`, proofs for attempts never prepared | 1o: `authorize`, `rail_state`, `credit` and `prepared` (changed), `watch` (changed); 1m's Rust (flags, authorization) | as 3; pilot rules on regtest | 10 (the flags), 13 and 26 (mainnet), 31 to 39, 44 | needs 2, 3, 7, 8, 9, 13, 16, 18 (row 38) | needs 10, 11, 12 |
+| 7 | the watches, the start rule, the first round, the funding stop | 1o: `rail_pause`, `funding_stop`, `reference_price` (**new**); 1m's Rust | a second regtest node behind Esplora's three routes; recorded price bodies; the injected clock | 28 (the watches), 40 to 43 | needs 4, 5, 6, 16 | |
+
+## 9. Done when
+
+Every test runs the real service library, or the binary where the outcome is a start or an exit,
+against a real Bitcoin Core 30.2 on regtest (`check/bitcoind.sh`) and, wherever the journal
+matters, a real fbx-exchange server with its PostgreSQL and MinIO (spec 3, "How to check it"). A new
+`check/exchange.sh` builds that server at a pinned commit and exports `FBX_EXCHANGE_EXE`; a test
+that needs it fails naming it when it is missing, as node tests do for `BITCOIND_EXE`. Nothing
+decides in the exchange's place. Four test tools change no decision: a pass-through proxy between
+the service and the exchange that holds or drops one chosen answer; a TCP proxy in front of
+bitcoind's RPC port that holds one chosen request and releases it later (bitcoind decides every
+answer); the injected clock; and the library's stop point, which ends a pass after a numbered
+point of 6d. Explorers in tests are a second regtest node behind Esplora's three routes; price
+sources are a local server replaying recorded Kraken and Coinbase bodies. No test sleeps to wait:
+it polls for the record or block it needs. Seeds are pinned. A row marked "blocked" names what it
+waits for (section 8) and counts as not done until then.
+
+| # | Outcome | Test | Slice |
+|---|---|---|---|
+| 1 | A missing setting, a key others can read, a plain URL and another journal's launch hash each stop the start, exit 2, naming the cause | `a_bad_setting_exits_2_naming_it`, `another_journals_launch_hash_is_refused` | 1 |
+| 2 | An exchange whose certificate another CA issued is not spoken to | `an_exchange_from_another_ca_is_refused` | 1 |
+| 3 | A lease answer held past `t0 + lease_ms` is dropped, and the service writes nothing | `a_late_lease_answer_is_dropped` | 1 |
+| 4 | Two services, one exchange: the second is `held`; when the first is frozen past its lease the second takes over; the first, woken, makes no fenced call after its deadline (observed at the exchange: none arrives). The writer refusing a stale token is the exchange's own test (1o Done-when 17) | `second_service_is_fenced` | 1 (the lease), 2 (no fenced call) |
+| 5 | With no verified position (503 `backup`) no cursor moves and nothing is broadcast, while credits and removals go on | `no_verified_position_stops_broadcasts_and_cursors` | 2 (the cursor), 3 (the broadcast) |
+| 6 | After a recovery, a record that survived passes the gate again once its write is repeated; an orphaned one never passes on its old position | `a_surviving_record_passes_after_the_repeat`, `an_orphaned_record_never_passes_on_its_old_position` | 2, blocked |
+| 7 | A recovery between the check and the act leaves the record the act relied on on the active chain | `a_recovery_between_check_and_act_keeps_the_record` | 3, blocked |
+| 8 | A deposit is credited once at 6 confirmations, also when the service is killed between `credit` and `cursor` | `deposits_credit_once`, `a_kill_between_credit_and_cursor_credits_once` | 2 |
+| 9 | A replaced block removes its credit, and the re-mined deposit is credited as a new occurrence | `reorg_removes_and_recredits` | 2 |
+| 10 | An account gets one address across restarts; no address is asked for while a flag is set | `an_account_gets_one_address_across_restarts` | 2, 6 |
+| 11 | A withdrawal's change, 6 blocks deep, is not credited and not shown pending; a real deposit in the same block is | `own_change_is_not_a_deposit` | 3 |
+| 12 | A withdrawal pays its address once and completes at 6 confirmations | `withdrawal_pays_once_and_completes` | 3 |
+| 13 | Killed after each of the ten points, inside `sign` and inside `broadcast` (the request held at the node proxy, released after the kill), and before and after the node call and the record of point 7 and 8, with each answer kept and lost: the next start pays the address exactly once, journals one result per result change, and never signs once `prepared` is journaled | `kill_at_every_point_pays_once` | 3, 6 |
+| 14 | The real binary, killed with SIGKILL once `withdrawal_prepared` is journaled, is started again and pays once | `a_killed_binary_resumes_and_pays_once` | 3 |
+| 15 | Each cell of 6d's after-prepared table does what it says; a lost broadcast answer is recorded `unknown`, held, then sent once `status` finds it; a refused one is broadcast again as the same bytes; a lost `POST broadcast` answer, and a kill between the node call and the record, each leave one result record; an older final attempt is completed with no `sent`; refused, unknown, refused ends in a give-up cancel 1c takes | `each_result_and_status_acts_as_the_table_says`, `unknown_is_held`, `refused_is_retried`, `a_lost_result_answer_writes_one_record`, `an_older_final_attempt_completes_without_sent`, `refused_unknown_refused_gives_up` | 3 |
+| 16 | A stuck send is bumped over the same coins after 6 blocks, and exactly one of the two becomes final | `stuck_send_is_bumped` | 3 |
+| 17 | Two final paying attempts are reported once as paid twice; the row fails unless `paid_twice` is journaled exactly once. On a test journal: attempt 1 spends coin A; a conflicting spend of A is mined with `generateblock` and buried 6 deep (attempt 1 `Dead`); attempt 2, a new `send` over coin B, is mined and final (`completed`); `invalidateblock` on the conflict's block (which disconnects attempt 2's block too); one `generateblock` naming attempt 1's and attempt 2's raw transactions, then 5 more blocks. The sequence is pinned by the slice's first test run | `a_second_final_attempt_is_paid_twice` | 3 |
+| 18 | A withdrawal fails only after its cancel is final, with the spenders as proof; a replaced spender reverses the failure | `fail_needs_a_final_cancel`, `a_replaced_spender_reverses_the_failure` | 3 |
+| 19 | A completion whose block is replaced is reopened, then settles again | `reorg_reopens_then_settles` | 3 |
+| 20 | No signing starts with under 10 seconds of lease, and no `plan`, `relock` or `broadcast` with under `RPC_BOUND`. A `sign` held at the node proxy past 5 s completes at the node after the service gave up: nothing is journaled or broadcast from it, and the next attempt's bytes are the only ones on the chain | `no_signing_with_under_10_seconds_of_lease`, `no_lock_or_send_call_with_under_rpc_bound_left`, `a_slow_signature_is_discarded` | 3 |
+| 21 | A `broadcast` held at the node proxy across a takeover sends only journaled bytes; a `relock` held across a takeover and then the new holder's plan: no shared coin is authorized or signed | `a_held_broadcast_across_a_takeover_sends_journaled_bytes`, `a_held_relock_shares_no_coin` | 3 |
+| 22 | Two signatures over the same terms share every input; a `prepared` that loses the race (the test journals a second signature of the same terms first, under the service's lease, at a stop point after point 4) is answered with the first record, and the service broadcasts the first bytes | `two_signatures_of_one_terms_share_every_input`, `a_lost_prepared_race_broadcasts_the_journaled_bytes` | 3 |
+| 23 | `sign` spends exactly its terms; change pays the rail's journaled house address and no other address of the wallet; a fee above the cap is refused before the wallet signs, and nothing is journaled or broadcast | `sign_spends_exactly_its_terms`, `change_pays_the_journaled_house_address`, `a_fee_above_the_cap_is_not_signed` | 3 |
+| 24 | A tip that moves during a step's reads discards them and writes nothing; reconciliation answers `"0"` after deposits, a send and a bump, and a coin outside any address gives a difference | `a_moving_tip_discards_the_steps_reads`, `reconciliation_differences` | 2, 4 |
+| 25 | A bump and a cancel each share a coin with every live earlier attempt; no new `send` is planned while an earlier attempt is live; on a test journal a reorganisation that leaves two live attempts with no shared coin gets one cancel over both | `a_later_attempt_conflicts_with_every_live_attempt`, `no_new_send_while_an_attempt_is_live` | 3 |
+| 26 | Terms that share an outpoint with another withdrawal's live attempt are not signed | `no_coin_is_shared_with_another_withdrawal` | 3, 6 |
+| 27 | An attempt spent by another withdrawal's journaled attempt is `Dead`; on a test journal a stranger's spend that pays the destination is never failed and pages; a coin revived by a reorganisation between two acts is live at the next act | `spenders_are_classified_before_any_plan`, `a_revived_coin_is_live_at_the_next_act` | 3 |
+| 28 | The watches and the lease renewal run while every pass fails at its first step | `a_failing_pass_skips_no_watch_and_no_renewal` | 2, 7 |
+| 29 | `chain_network` takes `main` only for a mainnet journal (the decision, over every chain name) and refuses regtest for one; the backend creates nothing under the pilot flag and refuses a missing, unencrypted or legacy wallet; the wallet is locked again after one signing call; an address is made while it is locked | `main_only_for_a_mainnet_journal`, `the_wallet_fails_closed`, `the_wallet_locks_after_one_signature` | 5 |
+| 30 | `origin` lists every input's address; an input with none is an error | `origin_lists_every_inputs_address`, `an_input_without_an_address_is_an_error` | 5 |
+| 31 | A removal journaled before `authorize` leaves the node with no signing call; one after it is cancelled over the same coins, also when the attempt was never prepared | `authorization_comes_before_any_signature`, `an_authorized_attempt_is_cancelled_over_its_coins` | 6, blocked |
+| 32 | A removal journaled after `prepared` and before the broadcast withholds the broadcast and starts the safety cancel | `a_removal_after_prepared_withholds_the_broadcast` | 6, blocked |
+| 33 | A pause or a removal committed between the pass's first read and each `sign` and `broadcast` stops that act | `a_flag_set_before_an_act_stops_it` | 6, blocked |
+| 34 | A deposit with one input outside the inventory goes to suspense, also after a restart | `a_strangers_deposit_goes_to_suspense` | 6, blocked |
+| 35 | In each rail state every step of 6h's table stops or runs as listed; on a paused or closing rail a deposit is disposed of by the writer and the cursor passes it | `each_rail_state_stops_and_keeps_its_steps` | 6, blocked |
+| 36 | `authorize` repeated after a takeover answers the first record and its `fence`; the `prepared` that follows under the new token is taken | `an_authorization_survives_a_takeover` | 6, blocked |
+| 37 | On a mainnet journal: a stranger's spend pauses the rail whatever it pays, and the withdrawal is never failed or re-sent; there is one `send` per withdrawal; attempts all dead by other withdrawals end in `failed`; a cancel that cannot be built stops and pages | `a_strangers_spend_pauses_whatever_it_pays`, `one_send_per_withdrawal`, `an_unbuildable_cancel_stops_and_pages` | 6, blocked |
+| 38 | On a mainnet journal nothing is signed while the rail's `house_address` record is outside the verified run: with no position, and with a fresh but behind one | `no_signature_before_the_house_address_is_inside` | 6, blocked (behind: needs 18) |
+| 39 | A mainnet `withdrawal_failed` carries a proof entry for every authorized send and bump, one never prepared included; a withdrawal whose attempts were only authorized, their coins spent by another withdrawal, keeps its hold, pages and gets no call | `a_failure_proves_every_authorized_attempt_dead`, `an_authorized_only_withdrawal_keeps_its_hold` | 6, blocked |
+| 40 | On a paused rail the safety cancel runs when node and explorer agree, and waits and pages when they do not | `a_safety_cancel_follows_the_chain_view` | 7, blocked |
+| 41 | A different hash pauses at once; behind, both explorers down and a stalled tip pause at 10, 30 and 90 minutes of the injected clock, not before; one explorer down changes nothing; a crash loop does not postpone any of them; until the first round is complete nothing is signed, no first broadcast is made, no address is answered and no safety cancel starts | `the_node_rules_pause_the_rail`, `a_crash_loop_does_not_postpone_a_pause`, `nothing_starts_before_the_first_round` | 7, blocked |
+| 42 | Holdings summed over every rail and priced over US$100, a missing source and a rail not run each turn the funding stop on for every rail; under US$90 with every rail priced turns it off; withdrawals run throughout. A source is down when (a) its answer is cached: current `Date`, `Age: 152`; (b) its `Date` is a day old with a trade 10 seconds before it; (c) its newest candle is 301 seconds old; (d) its last trade is 301 seconds old. (e) A high in a candle 59 minutes old counts, one 61 minutes old does not; (f) a last trade above every candle high is the price | `holdings_stop_and_resume_funding`, `a_stale_or_cached_source_is_down`, `the_high_spans_the_last_hour`, `a_last_trade_above_the_highs_is_the_price` | 7, blocked |
+| 43 | Each round calls `rail_pause` for every condition that holds and the writer answers a repeat with the live record; after a resume with the condition still holding, the next round pauses again | `a_pause_is_renewed_after_resume_while_its_cause_holds` | 7, blocked |
+| 44 | A `broadcast` held at the node proxy past a pause lands; the next pass journals it (`sent`), and nothing else is broadcast on the paused rail | `a_broadcast_held_past_a_pause_is_journaled_and_alone` | 6, blocked |
+| 45 | With 3b's backend in place of the node's: a bump or a cancel reuses a live attempt's nonce, and a `send` at a new nonce is asked for only after a live `not_paid` resolution | `a_new_nonce_waits_for_not_paid` | none here: it runs when 3b's backend and 1m's Rust land |
+
+Verify: `eval "$(check/bitcoind.sh)" && eval "$(check/exchange.sh)"`, then `cargo test --workspace
+--locked > test.log 2>&1 && python3 check/test_inventory.py test.log`: `PASS`, with the service's
+test binaries in the inventory. Without either tool every test that needs it fails naming it.
+
+## 10. Decisions and dependencies
+
+### Decided here
+
+Engineering choices inside this spec's reach; the body states each as a rule.
+
+1. **The tick, 5 s**: no source gives one; three lost renewals leave 15 s, above the 10 s margin.
+2. **Own change is not a deposit** (6c): as house funding it would count twice (needs 14).
+3. **An input with no address stops the feed** and pages: fail closed until 1c can write it
+   (needs 15); such a deposit can never come from the inventory.
+4. **Signing the journaled terms again** after a kill at point 4: safe by 6d's "Signed bytes leave
+   memory only through `prepared`"; 1m section 1 and its decision 10 accept a stalled signature.
+5. **Reconciliation every minute**, as spec 3 says; what the writer journals is needs 22.
+6. **`watch` unbounded for the pilot**; its bound is needs 21.
+7. **One house address per rail**, closing 3a-2's "or a rotating one"; section 3's start check.
+8. **The passphrase file**, filled by slice 9 from SSM, so the service holds no cloud credential.
+9. **Causes**: an explorer outage pauses with `node` (1m lists explorers under "The Bitcoin
+   node"); a stranger's spend and a mainnet paid twice with `uncertain_send`.
+10. **Give-up cancels wait while paused**: 1c takes any cancel, 1m's table keeps only safety
+    cancels; the body follows the stricter 1m.
+11. **The tip rule** (6): the one consistency rule for chain readings, reconciliation's included.
+12. **Bounded backend calls** (section 4): bounded as a whole and started only with that much lease
+    left; a lock is never the safety, so two services may share one node.
+13. **`rail_pause` each round for every holding condition**, the writer answering a live cause
+    (needs 4): no read-then-write race, and a resume with the cause still there lasts a minute.
+14. **`walletpassphrase` with a 5-second timeout**: an abandoned signing call leaves the wallet
+    open at most that long.
+15. **A plain loop, no retry crate** (section 2).
+16. **A `tip()` that fails counts as unmoved** (6g), so a stalled node, which a late call needs,
+    is a watched condition.
+
+### For the owner before launch
+
+Money and risk. The body uses each recommended value, marked "(owner: point N)". Launch is blocked
+until each is signed off.
+
+1. **The fee cap and the fee rate** (`FEE_RATE` 2 sat/vB; 3a-2 left it open): Rahul chooses
+   both; a safety cancel the cap refuses waits and pages until he raises it.
+2. **Explorers**: mempool.space and blockstream.info; neither publishes a limit.
+3. **Prices**: proposed, Kraken and Coinbase Exchange, each read as its one-minute candles over
+   the last hour plus its last trade, judged by the service's own clock (6g); no bound on how far
+   two may differ (the higher is used).
+4. **The start rule** (6g): a condition seen at the first check counts as its full period; no
+   signature, first broadcast, address or safety cancel before the first round. Stricter than 1m.
+5. **One valuation** (6g) over every rail, the stop on every rail; a rail this process does not
+   run is unpriced, so every rail is in funding stop until 3b's backend runs (1m gate 2 waits too).
+6. **A stranger's spend pauses, whatever it pays** (6d); the hold stays until the operators act.
+7. **One `send` per withdrawal on mainnet** (6d): attempts all dead by other withdrawals end in
+   `failed` and the user asks again; a cancel that cannot be built stops and pages.
+8. **A mainnet paid twice pauses** the rail with `uncertain_send` (6d).
+9. **A pending or suspended wallet** gets no new attempt and no cancel (6e); 1m has no rule.
+10. **When to give up**: after 6 blocks of refusals with `status` `NotSent` (6d).
+11. **A broadcast handed to the node before a pause can land after it** (6d, "Before every
+    broadcast"): Bitcoin Core has no fence. Bounded to journaled, verified bytes, to a destination
+    active and a rail unpaused at the read, and journaled by the next pass. Accept it as a limit.
+12. **Runbook rule for slice 9**: never run `invalidateblock`, `reconsiderblock` or
+    `preciousblock` on the service's node while the service runs (6d, "One view per act").
+13. **The host's clock for prices** (6g): slice 9 disciplines and watches it; neither 3a-3 nor 1m
+    gives the service a clock rule, so the service reads the clock-health signal the exchange
+    reads for spec 1's clock rule, and does not price while it says unsynchronised.
+
+### Needs another spec
+
+Items 1 to 13, 16 to 19 and 23 block the pilot's start (section 8 says which slice each blocks).
+
+1. 1o: `GET journal` (launch hash, mainnet, rails).
+2. 1o and 1m's Rust: `GET rail_state` (causes, closing, funding stop, house and position, wallets).
+3. 1o: `POST authorize`, its repeat matched on the six terms, answering position and `fence`.
+4. 1o: `POST rail_pause`, atomic: journals a cause not live on the rail, else answers the live one.
+5. 1o: `POST funding_stop`.
+6. 1o: `GET reference_price`, with its unit.
+7. 1o: `POST credit` gains `origin`.
+8. 1o: `POST prepared` records the call's token as `fence`.
+9. 1o and 1c section 5: `GET watch` gains each authorization's terms, position and `fence`.
+10. 1c: the conflict rule as amended (on `BTC/bitcoin` every authorized attempt after a
+    withdrawal's first shares an outpoint with every earlier one); 6d's mainnet rules rely on it.
+11. 1c: refuse an `attempt_authorized` sharing an outpoint with a live attempt of another
+    withdrawal (6d, "No shared coin"); it does not today.
+12. 1c: a record that ends a mainnet withdrawal whose attempts were only authorized, once others
+    spent their coins; `withdrawal_failed` needs `sending` or `in_flight`. **Blocks launch**; until
+    then the hold stays, the service pages and calls nothing for it.
+13. 1c: take a cancel's `withdrawal_prepared` wherever its `attempt_authorized` is taken (from
+    `requested`; from `sending` before any `refused`); today 6e's cancel cannot be journaled there.
+14. 1c: refuse a `credit` for a receive whose `txid` is a journaled attempt's, to the house.
+15. 1c "Origin": a marker for an input with no address, always `unknown_origin`.
+16. 1m's Rust: pilot rules on a test journal, regtest and testnet4 (1m Done-when 33): slices 6, 7.
+17. The recovery procedure: a recovery's cut is never before the verified run (1c states it as
+    that procedure's rule; 1m and 1o do not); section 5 relies on it.
+18. 1n: a controllable verifier, so a test can hold a fresh but behind position (row 38).
+19. fbx-exchange's test harness: a recovery at a chosen cut that a test can run (rows 6, 7).
+20. 1o's user route and screen: no cancel once an attempt is authorized (1c, "Withdrawals").
+21. 1c section 8: bounding `watch`.
+22. 1c open item 5: what the writer journals of a reconciliation every minute.
+23. 1c section 4 (owner: spec 1m step 0): "`withdrawal_broadcast` is not once per key: one record
+    per broadcast" becomes "one record per change of result: a broadcast of an attempt whose
+    result equals the attempt's newest journaled result writes no record" (6d). Spec 3, "Records",
+    changes with it: "Every broadcast and its result (…), so a restart knows what was tried"
+    becomes "Every change of an attempt's broadcast result …"; a restart still knows the newest
+    result of every attempt, which is all it reads. Blocks slice 3.
