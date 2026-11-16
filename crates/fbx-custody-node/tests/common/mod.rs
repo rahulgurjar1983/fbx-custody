@@ -510,6 +510,14 @@ impl Chain {
         header["time"].as_u64().expect("a time")
     }
 
+    pub fn birth_time(&self, wallet: &str) -> u64 {
+        let info: Value = self
+            .wallet(wallet)
+            .call("getwalletinfo", &[])
+            .expect("the wallet's info");
+        info["birthtime"].as_u64().expect("a birth time")
+    }
+
     pub fn tip_time(&self) -> u64 {
         self.time_at(self.tip())
     }

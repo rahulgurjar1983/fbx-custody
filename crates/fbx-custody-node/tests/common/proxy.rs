@@ -1,7 +1,9 @@
 //! The node RPC proxy (spec 3a-3 section 9): a pass-through HTTP proxy in front of a real
 //! bitcoind's RPC port. It forwards every request to bitcoind unchanged and decides nothing; a test
 //! can hold a named method until it releases it or lets one request of it through, or drop it
-//! unanswered, and wait for each request to arrive or be answered.
+//! unanswered, and wait for each request to arrive or be answered. One hook changes an answer:
+//! `mark_incomplete` sets `completed` false in the next real answer of a method, as Core's answer
+//! for an aborted `scanblocks` reads.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::pin::pin;
@@ -25,6 +27,7 @@ pub enum Step {
 #[derive(Debug, Clone)]
 pub struct Event {
     pub method: String,
+    pub params: Value,
     pub step: Step,
     pub at: Instant,
 }
@@ -35,6 +38,7 @@ struct State {
     held: BTreeSet<String>,
     turns: BTreeMap<String, usize>,
     dropped: BTreeSet<String>,
+    incomplete: BTreeSet<String>,
 }
 
 #[derive(Default)]
@@ -44,13 +48,14 @@ struct Shared {
 }
 
 impl Shared {
-    fn record(&self, method: &str, step: Step) {
+    fn record(&self, method: &str, params: &Value, step: Step) {
         self.state
             .lock()
             .expect("the proxy state")
             .events
             .push(Event {
                 method: method.to_owned(),
+                params: params.clone(),
                 step,
                 at: Instant::now(),
             });
@@ -155,6 +160,15 @@ impl Proxy {
         self.shared.changed.notify_waiters();
     }
 
+    pub fn mark_incomplete(&self, method: &str) {
+        self.shared
+            .state
+            .lock()
+            .expect("the proxy state")
+            .incomplete
+            .insert(method.to_owned());
+    }
+
     pub fn drop_unanswered(&self, method: &str) {
         self.shared
             .state
@@ -250,7 +264,8 @@ async fn serve(stream: TcpStream, target: String, http: reqwest::Client, shared:
             .expect("the request body");
         let call: Value = serde_json::from_slice(&body).expect("a JSON-RPC request");
         let method = call["method"].as_str().expect("a method").to_owned();
-        shared.record(&method, Step::Arrived);
+        let params = call["params"].clone();
+        shared.record(&method, &params, Step::Arrived);
         shared.take_turn(&method).await;
         if shared
             .state
@@ -259,7 +274,7 @@ async fn serve(stream: TcpStream, target: String, http: reqwest::Client, shared:
             .dropped
             .contains(&method)
         {
-            shared.record(&method, Step::Dropped);
+            shared.record(&method, &params, Step::Dropped);
             return;
         }
         let mut forwarded = http
@@ -271,7 +286,18 @@ async fn serve(stream: TcpStream, target: String, http: reqwest::Client, shared:
         }
         let answer = forwarded.send().await.expect("bitcoind answers");
         let status = answer.status();
-        let bytes = answer.bytes().await.expect("bitcoind's answer");
+        let mut bytes = answer.bytes().await.expect("bitcoind's answer").to_vec();
+        if shared
+            .state
+            .lock()
+            .expect("the proxy state")
+            .incomplete
+            .remove(&method)
+        {
+            let mut reply: Value = serde_json::from_slice(&bytes).expect("a JSON-RPC answer");
+            reply["result"]["completed"] = Value::Bool(false);
+            bytes = serde_json::to_vec(&reply).expect("the answer encodes");
+        }
         let head = format!(
             "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
             status.as_u16(),
@@ -284,6 +310,6 @@ async fn serve(stream: TcpStream, target: String, http: reqwest::Client, shared:
         {
             return;
         }
-        shared.record(&method, Step::Answered);
+        shared.record(&method, &params, Step::Answered);
     }
 }
