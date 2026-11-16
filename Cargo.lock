@@ -255,6 +255,7 @@ dependencies = [
  "corepc-node",
  "corepc-types",
  "fbx-custody-api",
+ "fbx-custody-node",
  "reqwest",
  "serde",
  "serde_json",

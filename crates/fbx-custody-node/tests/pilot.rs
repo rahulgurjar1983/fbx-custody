@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fbx_custody_api::{Address, Custody, CustodyError, CustodyWrite, Network, Outpoint};
-use fbx_custody_node::{BitcoinNode, Journal, UNLOCK_SECONDS, chain_network};
+use fbx_custody_node::{BitcoinNode, Journal, Passphrase, UNLOCK_SECONDS, chain_network};
 use serde_json::{Value, json};
 
 mod common;
@@ -15,10 +15,8 @@ use common::{Chain, PASSPHRASE, account};
 const SMALL: u64 = 100_000;
 const BATCH: usize = 20;
 const BATCHES: usize = 4;
-const BACKENDS: usize = 4;
 const MANY_INPUTS: u64 = 10 * SMALL - 50_000;
-const ROUNDS: usize = 60;
-const PENDING: Duration = Duration::from_millis(300);
+const WAIT_BOUND: Duration = Duration::from_mins(1);
 const SHORT_UNLOCK: u64 = 1;
 
 async fn pilot_with_coins(chain: &Chain, wallet: &str) -> (BitcoinNode, Address) {
@@ -36,6 +34,12 @@ async fn pilot_with_coins(chain: &Chain, wallet: &str) -> (BitcoinNode, Address)
         chain.fund(to.as_str(), &[SMALL; BATCH]);
     }
     (custody, Address::new(chain.miner_address().to_string()))
+}
+
+async fn waiting(backend: &BitcoinNode, calls: usize) {
+    tokio::time::timeout(WAIT_BOUND, backend.wait_for_waiting_for_test(calls))
+        .await
+        .unwrap_or_else(|_| panic!("{calls} call(s) never waited for the wallet"));
 }
 
 fn sorted(mut coins: Vec<Outpoint>) -> Vec<Outpoint> {
@@ -265,58 +269,66 @@ async fn the_wallet_locks_after_one_signature() {
 async fn two_backends_on_one_wallet_never_overlap() {
     let chain = Chain::start();
     let (first, payee) = pilot_with_coins(&chain, "overlap").await;
-    let mut backends = vec![Arc::new(first)];
-    for i in 1..BACKENDS {
-        let url = if i % 2 == 1 {
-            chain.localhost_url()
-        } else {
-            chain.node.rpc_url()
-        };
-        backends.push(Arc::new(
-            chain
-                .pilot_at(&url, "overlap", PASSPHRASE, UNLOCK_SECONDS)
-                .await
-                .expect("another backend on the same wallet, by another URL"),
-        ));
-    }
-    let mut attempts = Vec::new();
-    let mut taken: Vec<Outpoint> = Vec::new();
-    for (i, backend) in backends.iter().enumerate() {
-        let attempt = backend
-            .prepare(&format!("w{i}"), 1, &payee, MANY_INPUTS, &taken)
+    let proxy = Proxy::start(&chain.node.rpc_url()).await;
+    let held = Arc::new(
+        chain
+            .pilot_at(&proxy.url, "overlap", PASSPHRASE, UNLOCK_SECONDS)
             .await
-            .expect("an attempt over coins no other attempt holds");
-        assert!(attempt.inputs.iter().all(|coin| !taken.contains(coin)));
-        taken.extend(attempt.inputs.iter().cloned());
-        attempts.push(attempt);
-    }
-    for round in 0..ROUNDS {
-        let running: Vec<_> = backends
-            .iter()
-            .zip(&attempts)
-            .map(|(backend, attempt)| {
-                let backend = Arc::clone(backend);
-                let attempt = attempt.clone();
-                tokio::spawn(async move { backend.cancel(std::slice::from_ref(&attempt), 2).await })
-            })
-            .collect();
-        for (signing, attempt) in running.into_iter().zip(&attempts) {
-            let cancel = signing
-                .await
-                .expect("the task runs")
-                .unwrap_or_else(|e| panic!("round {round}: every backend signs: {e}"));
-            assert_eq!(
-                sorted(cancel.inputs),
-                sorted(attempt.inputs.clone()),
-                "round {round}"
-            );
-        }
-        assert!(
-            backends[0].wallet_locked().await.expect("the lock reads"),
-            "round {round}"
-        );
-        assert_eq!(chain.unlocked_until("overlap"), Some(0), "round {round}");
-    }
+            .expect("a backend through the node RPC proxy"),
+    );
+    let other = Arc::new(
+        chain
+            .pilot_at(
+                &chain.localhost_url(),
+                "overlap",
+                PASSPHRASE,
+                UNLOCK_SECONDS,
+            )
+            .await
+            .expect("another backend on the same wallet, by another URL"),
+    );
+    let a = first
+        .prepare("a", 1, &payee, MANY_INPUTS, &[])
+        .await
+        .expect("an attempt");
+    let b = first
+        .prepare("b", 1, &payee, MANY_INPUTS, &a.inputs)
+        .await
+        .expect("an attempt over other coins");
+    assert!(a.inputs.iter().all(|coin| !b.inputs.contains(coin)));
+    let signs = proxy.count("signrawtransactionwithwallet", Step::Arrived);
+    proxy.hold("signrawtransactionwithwallet");
+    let one = {
+        let held = Arc::clone(&held);
+        let a = a.clone();
+        tokio::spawn(async move { held.cancel(std::slice::from_ref(&a), 2).await })
+    };
+    proxy
+        .reached("signrawtransactionwithwallet", Step::Arrived, signs + 1)
+        .await;
+    assert!(
+        chain.unlocked_until("overlap").is_some_and(|t| t > 0),
+        "the wallet is open for the first backend's signature"
+    );
+    let two = {
+        let other = Arc::clone(&other);
+        let b = b.clone();
+        tokio::spawn(async move { other.cancel(std::slice::from_ref(&b), 2).await })
+    };
+    waiting(&other, 1).await;
+    proxy.release("signrawtransactionwithwallet");
+    let one = one
+        .await
+        .expect("the task runs")
+        .expect("the first backend signs");
+    let two = two
+        .await
+        .expect("the task runs")
+        .expect("the second backend signs after the first locked");
+    assert_eq!(sorted(one.inputs), sorted(a.inputs.clone()));
+    assert_eq!(sorted(two.inputs), sorted(b.inputs.clone()));
+    assert!(other.wallet_locked().await.expect("the lock reads"));
+    assert_eq!(chain.unlocked_until("overlap"), Some(0));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -361,12 +373,11 @@ async fn an_abandoned_signing_call_still_locks_the_wallet() {
         let through = Arc::clone(&through);
         tokio::spawn(async move { through.wallet_locked().await })
     };
-    proxy
-        .stays_below("getwalletinfo", Step::Arrived, reads + 1, PENDING)
-        .await;
-    assert!(
-        !next.is_finished(),
-        "the next call waits for the abandoned one"
+    waiting(&through, 1).await;
+    assert_eq!(
+        proxy.count("getwalletinfo", Step::Arrived),
+        reads,
+        "the next call waits for the abandoned one and has read nothing"
     );
     proxy.release("walletprocesspsbt");
     assert!(
@@ -427,10 +438,12 @@ async fn a_failed_unlock_holds_the_wallet_until_its_timeout() {
         locking.at.duration_since(refused_at) >= Duration::from_secs(SHORT_UNLOCK),
         "the failed unlock held the wallet for the unlock timeout before it locked"
     );
-    proxy
-        .stays_below("walletpassphrase", Step::Arrived, 2, PENDING)
-        .await;
-    assert!(!next.is_finished(), "the next call waits for the lock");
+    waiting(&good, 1).await;
+    assert_eq!(
+        proxy.count("walletpassphrase", Step::Arrived),
+        1,
+        "the next call waits for the lock and has opened nothing"
+    );
     proxy.release("walletlock");
     let refused = failing.await.expect("the task runs");
     assert!(refused_unlock(&refused), "{refused:?}");
@@ -513,4 +526,119 @@ async fn an_open_wallet_is_locked_at_connect() {
         "locked at connect"
     );
     assert!(custody.wallet_locked().await.expect("the lock reads"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quarantine_outlives_every_backend() {
+    let on_a = Chain::start();
+    let on_b = Chain::start();
+    let (direct, payee) = pilot_with_coins(&on_a, "outlives").await;
+    let proxy = Proxy::start(&on_a.node.rpc_url()).await;
+    let through = on_a
+        .pilot_at(&proxy.url, "outlives", PASSPHRASE, UNLOCK_SECONDS)
+        .await
+        .expect("a backend on node A through the node RPC proxy");
+    proxy.drop_unanswered("walletlock");
+    let first = through.prepare("w1", 1, &payee, SMALL, &[]).await;
+    assert!(
+        matches!(&first, Err(CustodyError::Quarantined(_))),
+        "{first:?}"
+    );
+    drop(through);
+    drop(direct);
+    let (fresh, payee) = pilot_with_coins(&on_b, "outlives").await;
+    let refused = fresh.prepare("w2", 1, &payee, SMALL, &[]).await;
+    assert!(
+        matches!(&refused, Err(CustodyError::Quarantined(_))),
+        "node A's quarantine outlives every backend on it: {refused:?}"
+    );
+    assert_eq!(proxy.count("walletlock", Step::Dropped), 2);
+    assert_eq!(on_b.unlocked_until("outlives"), Some(0));
+    proxy.forward("walletlock");
+    fresh
+        .prepare("w3", 1, &payee, SMALL, &[])
+        .await
+        .expect("it signs once node A's lock is confirmed through node A");
+    assert_eq!(proxy.count("walletlock", Step::Answered), 2);
+    assert_eq!(on_a.unlocked_until("outlives"), Some(0));
+    assert_eq!(on_b.unlocked_until("outlives"), Some(0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panic_in_the_opening_quarantines_the_wallet() {
+    let chain = Chain::start();
+    let (_custody, payee) = pilot_with_coins(&chain, "panic").await;
+    let proxy = Proxy::start(&chain.node.rpc_url()).await;
+    let through = chain
+        .pilot_at(&proxy.url, "panic", PASSPHRASE, UNLOCK_SECONDS)
+        .await
+        .expect("a backend through the node RPC proxy");
+    let locks = proxy.count("walletlock", Step::Arrived);
+    through.panic_in_next_opening_for_test();
+    let first = through.prepare("w1", 1, &payee, SMALL, &[]).await;
+    assert!(
+        matches!(&first, Err(CustodyError::Quarantined(_))),
+        "{first:?}"
+    );
+    assert_eq!(
+        proxy.count("walletpassphrase", Step::Answered),
+        1,
+        "the wallet was opened"
+    );
+    assert_eq!(
+        proxy.count("walletlock", Step::Arrived),
+        locks,
+        "the task died before it could lock"
+    );
+    proxy.drop_unanswered("walletlock");
+    let again = through.prepare("w2", 1, &payee, SMALL, &[]).await;
+    assert!(
+        matches!(&again, Err(CustodyError::Quarantined(_))),
+        "{again:?}"
+    );
+    assert_eq!(
+        proxy.count("walletpassphrase", Step::Arrived),
+        1,
+        "a quarantined wallet is never opened"
+    );
+    proxy.forward("walletlock");
+    through
+        .prepare("w3", 1, &payee, SMALL, &[])
+        .await
+        .expect("it signs once a lock is confirmed");
+    assert_eq!(proxy.count("walletpassphrase", Step::Arrived), 2);
+    assert_eq!(chain.unlocked_until("panic"), Some(0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mainnet_never_shortens_the_unlock() {
+    let chain = Chain::start();
+    chain.encrypted_wallet("short-unlock");
+    let url = chain.node.rpc_url();
+    let shortened = BitcoinNode::connect_pilot_with_unlock(
+        chain.rpc_at(&url, "short-unlock"),
+        Journal::Mainnet,
+        Passphrase::new(PASSPHRASE.to_owned()),
+        SHORT_UNLOCK,
+    )
+    .await;
+    assert!(
+        matches!(&shortened, Err(CustodyError::Wallet(_))),
+        "a mainnet journal refuses a shorter unlock before anything else: {shortened:?}"
+    );
+    let full = BitcoinNode::connect_pilot_with_unlock(
+        chain.rpc_at(&url, "short-unlock"),
+        Journal::Mainnet,
+        Passphrase::new(PASSPHRASE.to_owned()),
+        UNLOCK_SECONDS,
+    )
+    .await;
+    assert!(
+        matches!(&full, Err(CustodyError::Chain(name)) if name == "regtest"),
+        "{full:?}"
+    );
+    chain
+        .pilot_at(&url, "short-unlock", PASSPHRASE, SHORT_UNLOCK)
+        .await
+        .expect("a test journal may shorten it");
 }

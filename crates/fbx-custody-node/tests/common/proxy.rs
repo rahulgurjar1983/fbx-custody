@@ -170,18 +170,6 @@ impl Proxy {
             .nth(nth - 1)
             .expect("the event")
     }
-
-    pub async fn stays_below(&self, method: &str, step: Step, nth: usize, wait: Duration) {
-        let came = tokio::time::timeout(
-            wait,
-            self.shared.until(|state| count(state, method, step) >= nth),
-        )
-        .await;
-        assert!(
-            came.is_err(),
-            "{method} {step:?} #{nth} came while it should be pending"
-        );
-    }
 }
 
 fn count(state: &State, method: &str, step: Step) -> usize {
