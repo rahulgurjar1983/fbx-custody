@@ -420,12 +420,13 @@ const NO_SUCH_LABEL: i64 = -11;
 
 impl BitcoinNode {
     /// Connects to the node for a test journal, refuses any chain but regtest and testnet4, and
-    /// loads the rail's wallet, creating it on first use.
+    /// loads the rail's wallet, creating it on first use. It refuses an encrypted wallet, which
+    /// only [`BitcoinNode::connect_pilot`] opens.
     ///
     /// # Errors
     ///
     /// Fails if the node cannot be reached, is on another chain, or the wallet cannot be loaded
-    /// or made.
+    /// or made, or is encrypted.
     pub async fn connect(rpc: Rpc) -> Result<Self, CustodyError> {
         Self::open(rpc, Journal::Test, None).await
     }
@@ -548,6 +549,14 @@ impl BitcoinNode {
             mark.quarantine(&node.link);
             lock_and_confirm(&node.link).await?;
             mark.clear(&node.link);
+        } else {
+            let rules: WalletRules = node.call("getwalletinfo", json!([]), true).await?;
+            if rules.unlocked_until.is_some() {
+                return Err(CustodyError::Wallet(format!(
+                    "{} is encrypted, and only the pilot's rules open an encrypted wallet",
+                    node.link.rpc.wallet
+                )));
+            }
         }
         Ok(node)
     }
