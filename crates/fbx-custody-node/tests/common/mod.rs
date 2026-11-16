@@ -2,6 +2,8 @@
 
 #![allow(dead_code, reason = "each test file uses part of these helpers")]
 
+pub mod proxy;
+
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -218,6 +220,33 @@ impl Chain {
         }
     }
 
+    pub fn rpc_at(&self, url: &str, wallet: &str) -> Rpc {
+        Rpc {
+            url: url.to_owned(),
+            ..self.rpc(wallet)
+        }
+    }
+
+    pub fn localhost_url(&self) -> String {
+        self.node.rpc_url().replace("127.0.0.1", "localhost")
+    }
+
+    pub async fn pilot_at(
+        &self,
+        url: &str,
+        wallet: &str,
+        passphrase: &str,
+        unlock_seconds: u64,
+    ) -> Result<BitcoinNode, CustodyError> {
+        BitcoinNode::connect_pilot_with_unlock(
+            self.rpc_at(url, wallet),
+            Journal::Test,
+            Passphrase::new(passphrase.to_owned()),
+            unlock_seconds,
+        )
+        .await
+    }
+
     pub async fn backend(&self) -> BitcoinNode {
         BitcoinNode::connect(self.rpc("fbx"))
             .await
@@ -307,7 +336,14 @@ impl Chain {
     }
 
     pub fn locked(&self) -> Vec<fbx_custody_api::Outpoint> {
-        let locks: Vec<Value> = self.fbx().call("listlockunspent", &[]).expect("the locks");
+        self.locked_in("fbx")
+    }
+
+    pub fn locked_in(&self, wallet: &str) -> Vec<fbx_custody_api::Outpoint> {
+        let locks: Vec<Value> = self
+            .wallet(wallet)
+            .call("listlockunspent", &[])
+            .expect("the locks");
         let mut out: Vec<_> = locks.iter().map(outpoint).collect();
         out.sort();
         out

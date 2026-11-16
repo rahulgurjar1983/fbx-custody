@@ -808,3 +808,33 @@ impl Custody for BitcoinNode {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, PoisonError};
+
+    use super::{registry, wallet_exclusion};
+
+    fn registered(name: &str) -> bool {
+        registry()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(name)
+    }
+
+    #[test]
+    fn the_process_forgets_a_wallet_no_backend_holds() {
+        let one = wallet_exclusion("forget-me");
+        let two = wallet_exclusion("forget-me");
+        assert!(Arc::ptr_eq(&one, &two), "one name, one exclusion");
+        let other = wallet_exclusion("Forget-me");
+        assert!(
+            !Arc::ptr_eq(&one, &other),
+            "names are compared case by case"
+        );
+        assert!(registered("forget-me") && registered("Forget-me"));
+        drop((one, two, other));
+        let _someone_else = wallet_exclusion("someone-else");
+        assert!(!registered("forget-me") && !registered("Forget-me"));
+    }
+}

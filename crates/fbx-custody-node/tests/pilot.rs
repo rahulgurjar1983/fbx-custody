@@ -2,13 +2,14 @@
 //! (spec 3a-3 slice 5; spec 1m section 4, "Bitcoin wallet").
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use fbx_custody_api::{Address, Custody, CustodyError, CustodyWrite, Network, Outpoint};
 use fbx_custody_node::{BitcoinNode, Journal, UNLOCK_SECONDS, chain_network};
 use serde_json::{Value, json};
 
 mod common;
+use common::proxy::{Proxy, Step};
 use common::{Chain, PASSPHRASE, account};
 
 const SMALL: u64 = 100_000;
@@ -17,17 +18,17 @@ const BATCHES: usize = 4;
 const BACKENDS: usize = 4;
 const MANY_INPUTS: u64 = 10 * SMALL - 50_000;
 const ROUNDS: usize = 60;
-const CATCHES: usize = 3;
-const ATTEMPTS: usize = 40;
+const PENDING: Duration = Duration::from_millis(300);
+const SHORT_UNLOCK: u64 = 1;
 
-async fn pilot_with_coins(chain: &Chain) -> (BitcoinNode, Address) {
-    chain.encrypted_wallet("fbx");
+async fn pilot_with_coins(chain: &Chain, wallet: &str) -> (BitcoinNode, Address) {
+    chain.encrypted_wallet(wallet);
     let _house: String = chain
-        .fbx()
+        .wallet(wallet)
         .call("getnewaddress", &[json!("house"), json!("bech32")])
         .expect("the operator labels the house");
     let custody = chain
-        .pilot("fbx", Journal::Test, PASSPHRASE)
+        .pilot(wallet, Journal::Test, PASSPHRASE)
         .await
         .expect("the pilot's backend connects");
     let to = custody.address(account(1)).await.expect("an address");
@@ -88,8 +89,10 @@ async fn main_only_for_a_mainnet_journal() {
     }
     assert_eq!(Network::BitcoinMainnet.name(), "bitcoin");
     let chain = Chain::start();
-    chain.encrypted_wallet("fbx");
-    let refused = chain.pilot("fbx", Journal::Mainnet, PASSPHRASE).await;
+    chain.encrypted_wallet("mainnet-rule");
+    let refused = chain
+        .pilot("mainnet-rule", Journal::Mainnet, PASSPHRASE)
+        .await;
     assert!(
         matches!(&refused, Err(CustodyError::Chain(name)) if name == "regtest"),
         "{refused:?}"
@@ -103,7 +106,7 @@ async fn main_only_for_a_mainnet_journal() {
     );
     assert!(!chain.wallets_on_disk().contains(&"never-made".to_owned()));
     let test = chain
-        .pilot("fbx", Journal::Test, PASSPHRASE)
+        .pilot("mainnet-rule", Journal::Test, PASSPHRASE)
         .await
         .expect("a test journal takes regtest");
     assert_eq!(test.network(), Network::BitcoinRegtest);
@@ -151,23 +154,23 @@ async fn the_wallet_fails_closed() {
         "{legacy}"
     );
     assert!(!chain.wallets_on_disk().contains(&"legacy".to_owned()));
-    chain.encrypted_wallet("fbx");
+    chain.encrypted_wallet("fails-closed");
     let unloaded: Value = chain
         .base()
-        .call("unloadwallet", &[json!("fbx")])
+        .call("unloadwallet", &[json!("fails-closed")])
         .expect("the wallet unloads");
     assert_eq!(unloaded["warning"], Value::Null, "{unloaded}");
     let custody = chain
-        .pilot("fbx", Journal::Test, PASSPHRASE)
+        .pilot("fails-closed", Journal::Test, PASSPHRASE)
         .await
         .expect("an encrypted descriptor wallet is loaded");
     let house = custody.house().await;
     assert!(matches!(&house, Err(CustodyError::Wallet(_))), "{house:?}");
     assert!(
-        !has_house_label(&chain, "fbx"),
+        !has_house_label(&chain, "fails-closed"),
         "the pilot's backend makes no house address"
     );
-    assert_eq!(chain.unlocked_until("fbx"), Some(0));
+    assert_eq!(chain.unlocked_until("fails-closed"), Some(0));
     let a = custody
         .address(account(1))
         .await
@@ -176,9 +179,13 @@ async fn the_wallet_fails_closed() {
         custody.address(account(1)).await.expect("the same address"),
         a
     );
-    assert_eq!(chain.unlocked_until("fbx"), Some(0), "still locked");
+    assert_eq!(
+        chain.unlocked_until("fails-closed"),
+        Some(0),
+        "still locked"
+    );
     let made: String = chain
-        .fbx()
+        .wallet("fails-closed")
         .call("getnewaddress", &[json!("house"), json!("bech32")])
         .expect("the operator labels the house");
     assert_eq!(
@@ -190,21 +197,21 @@ async fn the_wallet_fails_closed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_wallet_locks_after_one_signature() {
     let chain = Chain::start();
-    chain.encrypted_wallet("fbx");
+    chain.encrypted_wallet("one-signature");
     let _house: String = chain
-        .fbx()
+        .wallet("one-signature")
         .call("getnewaddress", &[json!("house"), json!("bech32")])
         .expect("the operator labels the house");
     let custody = chain
-        .pilot("fbx", Journal::Test, PASSPHRASE)
+        .pilot("one-signature", Journal::Test, PASSPHRASE)
         .await
         .expect("the pilot's backend connects");
     let to = custody.address(account(1)).await.expect("an address");
     chain.fund(to.as_str(), &[1_000_000]);
     let payee = Address::new(chain.miner_address().to_string());
-    assert_eq!(chain.unlocked_until("fbx"), Some(0));
+    assert_eq!(chain.unlocked_until("one-signature"), Some(0));
     let wrong = chain
-        .pilot("fbx", Journal::Test, "not the passphrase")
+        .pilot("one-signature", Journal::Test, "not the passphrase")
         .await
         .expect("the passphrase is not read at connect");
     let refused = wrong.prepare("w0", 1, &payee, 200_000, &[]).await;
@@ -218,9 +225,9 @@ async fn the_wallet_locks_after_one_signature() {
         ),
         "{refused:?}"
     );
-    assert_eq!(chain.unlocked_until("fbx"), Some(0));
+    assert_eq!(chain.unlocked_until("one-signature"), Some(0));
     assert_eq!(
-        chain.locked(),
+        chain.locked_in("one-signature"),
         Vec::new(),
         "a refused signing frees its coins"
     );
@@ -229,7 +236,7 @@ async fn the_wallet_locks_after_one_signature() {
         .await
         .expect("the send is signed");
     assert_eq!(
-        chain.unlocked_until("fbx"),
+        chain.unlocked_until("one-signature"),
         Some(0),
         "locked after the send"
     );
@@ -237,7 +244,7 @@ async fn the_wallet_locks_after_one_signature() {
     chain.settle();
     let bumped = custody.bump(&sent, 2).await.expect("the bump is signed");
     assert_eq!(
-        chain.unlocked_until("fbx"),
+        chain.unlocked_until("one-signature"),
         Some(0),
         "locked after the bump"
     );
@@ -247,7 +254,7 @@ async fn the_wallet_locks_after_one_signature() {
         .await
         .expect("the cancel is signed");
     assert_eq!(
-        chain.unlocked_until("fbx"),
+        chain.unlocked_until("one-signature"),
         Some(0),
         "locked after the cancel"
     );
@@ -257,14 +264,19 @@ async fn the_wallet_locks_after_one_signature() {
 #[tokio::test(flavor = "multi_thread")]
 async fn two_backends_on_one_wallet_never_overlap() {
     let chain = Chain::start();
-    let (first, payee) = pilot_with_coins(&chain).await;
+    let (first, payee) = pilot_with_coins(&chain, "overlap").await;
     let mut backends = vec![Arc::new(first)];
-    for _ in 1..BACKENDS {
+    for i in 1..BACKENDS {
+        let url = if i % 2 == 1 {
+            chain.localhost_url()
+        } else {
+            chain.node.rpc_url()
+        };
         backends.push(Arc::new(
             chain
-                .pilot("fbx", Journal::Test, PASSPHRASE)
+                .pilot_at(&url, "overlap", PASSPHRASE, UNLOCK_SECONDS)
                 .await
-                .expect("another backend on the same wallet"),
+                .expect("another backend on the same wallet, by another URL"),
         ));
     }
     let mut attempts = Vec::new();
@@ -303,14 +315,14 @@ async fn two_backends_on_one_wallet_never_overlap() {
             backends[0].wallet_locked().await.expect("the lock reads"),
             "round {round}"
         );
-        assert_eq!(chain.unlocked_until("fbx"), Some(0), "round {round}");
+        assert_eq!(chain.unlocked_until("overlap"), Some(0), "round {round}");
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_abandoned_signing_call_still_locks_the_wallet() {
     let chain = Chain::start();
-    let (custody, payee) = pilot_with_coins(&chain).await;
+    let (custody, payee) = pilot_with_coins(&chain, "abandoned").await;
     for ms in (0..=60).step_by(3) {
         let _abandoned = tokio::time::timeout(
             Duration::from_millis(ms),
@@ -321,92 +333,184 @@ async fn an_abandoned_signing_call_still_locks_the_wallet() {
             custody.wallet_locked().await.expect("the lock reads"),
             "abandoned after {ms} ms"
         );
-        assert_eq!(chain.unlocked_until("fbx"), Some(0), "after {ms} ms");
+        assert_eq!(chain.unlocked_until("abandoned"), Some(0), "after {ms} ms");
     }
-    let custody = Arc::new(custody);
-    let mut caught = 0;
-    for _ in 0..ATTEMPTS {
-        let running = {
-            let custody = Arc::clone(&custody);
-            let payee = payee.clone();
-            tokio::spawn(async move { custody.prepare("w2", 1, &payee, MANY_INPUTS, &[]).await })
-        };
-        while !running.is_finished() {
-            if chain.unlocked_until("fbx").is_some_and(|t| t > 0) {
-                running.abort();
-                caught += 1;
-                break;
-            }
-        }
-        assert!(
-            custody.wallet_locked().await.expect("the lock reads"),
-            "abandoned while the wallet was open"
-        );
-        assert_eq!(chain.unlocked_until("fbx"), Some(0));
-        if caught == CATCHES {
-            break;
-        }
-    }
-    assert_eq!(
-        caught, CATCHES,
-        "the test must abandon a call while the wallet is open"
+    let proxy = Proxy::start(&chain.node.rpc_url()).await;
+    let through = Arc::new(
+        chain
+            .pilot_at(&proxy.url, "abandoned", PASSPHRASE, UNLOCK_SECONDS)
+            .await
+            .expect("a backend through the node RPC proxy"),
     );
+    let locks = proxy.count("walletlock", Step::Answered);
+    proxy.hold("walletprocesspsbt");
+    let caller = {
+        let through = Arc::clone(&through);
+        let payee = payee.clone();
+        tokio::spawn(async move { through.prepare("w2", 1, &payee, MANY_INPUTS, &[]).await })
+    };
+    proxy.reached("walletprocesspsbt", Step::Arrived, 1).await;
+    assert!(
+        chain.unlocked_until("abandoned").is_some_and(|t| t > 0),
+        "the wallet is open for the signature"
+    );
+    caller.abort();
+    assert!(caller.await.is_err_and(|e| e.is_cancelled()));
+    let reads = proxy.count("getwalletinfo", Step::Arrived);
+    let next = {
+        let through = Arc::clone(&through);
+        tokio::spawn(async move { through.wallet_locked().await })
+    };
+    proxy
+        .stays_below("getwalletinfo", Step::Arrived, reads + 1, PENDING)
+        .await;
+    assert!(
+        !next.is_finished(),
+        "the next call waits for the abandoned one"
+    );
+    proxy.release("walletprocesspsbt");
+    assert!(
+        next.await.expect("the task runs").expect("the lock reads"),
+        "the wallet is locked before the next call reads it"
+    );
+    let locked = proxy.reached("walletlock", Step::Answered, locks + 1).await;
+    let read = proxy
+        .reached("getwalletinfo", Step::Arrived, reads + 2)
+        .await;
+    assert!(locked.at <= read.at, "the lock came before the next call");
+    assert_eq!(chain.unlocked_until("abandoned"), Some(0));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_unlock_holds_the_wallet_until_its_timeout() {
     let chain = Chain::start();
-    let (custody, payee) = pilot_with_coins(&chain).await;
+    let (_custody, payee) = pilot_with_coins(&chain, "failed-unlock").await;
+    let proxy = Proxy::start(&chain.node.rpc_url()).await;
     let wrong = Arc::new(
         chain
-            .pilot("fbx", Journal::Test, "not the passphrase")
+            .pilot_at(
+                &proxy.url,
+                "failed-unlock",
+                "not the passphrase",
+                SHORT_UNLOCK,
+            )
             .await
             .expect("the passphrase is not read at connect"),
     );
-    let hold = Duration::from_secs(UNLOCK_SECONDS);
-    let started = Instant::now();
-    let refused = wrong.prepare("w0", 1, &payee, SMALL, &[]).await;
-    assert!(refused_unlock(&refused), "{refused:?}");
-    assert!(
-        started.elapsed() >= hold,
-        "a failed unlock answers only after the unlock timeout: {:?}",
-        started.elapsed()
+    let good = Arc::new(
+        chain
+            .pilot_at(&proxy.url, "failed-unlock", PASSPHRASE, UNLOCK_SECONDS)
+            .await
+            .expect("the right passphrase"),
     );
-    assert_eq!(chain.unlocked_until("fbx"), Some(0));
-    let started = Instant::now();
-    let abandoned = tokio::time::timeout(
-        Duration::from_secs(3),
-        wrong.prepare("w0", 1, &payee, SMALL, &[]),
-    )
-    .await;
-    assert!(abandoned.is_err(), "the caller gives up inside the hold");
-    let signed = custody
-        .prepare("w1", 1, &payee, MANY_INPUTS, &[])
+    let locks = proxy.count("walletlock", Step::Arrived);
+    proxy.hold("walletlock");
+    let failing = {
+        let wrong = Arc::clone(&wrong);
+        let payee = payee.clone();
+        tokio::spawn(async move { wrong.prepare("w0", 1, &payee, SMALL, &[]).await })
+    };
+    let refused_at = proxy
+        .reached("walletpassphrase", Step::Answered, 1)
         .await
+        .at;
+    let next = {
+        let good = Arc::clone(&good);
+        let payee = payee.clone();
+        tokio::spawn(async move { good.prepare("w1", 1, &payee, MANY_INPUTS, &[]).await })
+    };
+    proxy
+        .reached("walletcreatefundedpsbt", Step::Answered, 2)
+        .await;
+    let locking = proxy.reached("walletlock", Step::Arrived, locks + 1).await;
+    assert!(
+        locking.at.duration_since(refused_at) >= Duration::from_secs(SHORT_UNLOCK),
+        "the failed unlock held the wallet for the unlock timeout before it locked"
+    );
+    proxy
+        .stays_below("walletpassphrase", Step::Arrived, 2, PENDING)
+        .await;
+    assert!(!next.is_finished(), "the next call waits for the lock");
+    proxy.release("walletlock");
+    let refused = failing.await.expect("the task runs");
+    assert!(refused_unlock(&refused), "{refused:?}");
+    let signed = next
+        .await
+        .expect("the task runs")
         .expect("the right passphrase signs after the hold");
     assert!(signed.inputs.len() >= 10);
+    let locked = proxy.reached("walletlock", Step::Answered, locks + 1).await;
+    let opened = proxy.reached("walletpassphrase", Step::Arrived, 2).await;
     assert!(
-        started.elapsed() >= hold,
-        "the next call waited out the failed unlock: {:?}",
-        started.elapsed()
+        locked.at <= opened.at,
+        "the next call opened the wallet only after the lock"
     );
-    assert_eq!(chain.unlocked_until("fbx"), Some(0));
+    assert_eq!(chain.unlocked_until("failed-unlock"), Some(0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lock_not_confirmed_quarantines_the_wallet() {
+    let chain = Chain::start();
+    let (_custody, payee) = pilot_with_coins(&chain, "quarantine").await;
+    let proxy = Proxy::start(&chain.node.rpc_url()).await;
+    let through = chain
+        .pilot_at(&proxy.url, "quarantine", PASSPHRASE, UNLOCK_SECONDS)
+        .await
+        .expect("a backend through the node RPC proxy");
+    proxy.drop_unanswered("walletlock");
+    let first = through.prepare("w1", 1, &payee, SMALL, &[]).await;
+    assert!(
+        matches!(&first, Err(CustodyError::Quarantined(_))),
+        "{first:?}"
+    );
+    assert_eq!(proxy.count("walletlock", Step::Dropped), 1);
+    let again = through.prepare("w2", 1, &payee, SMALL, &[]).await;
+    assert!(
+        matches!(&again, Err(CustodyError::Quarantined(_))),
+        "{again:?}"
+    );
+    assert_eq!(
+        proxy.count("walletlock", Step::Dropped),
+        2,
+        "a quarantined wallet is locked first"
+    );
+    assert_eq!(
+        proxy.count("walletpassphrase", Step::Arrived),
+        1,
+        "a quarantined wallet is never opened"
+    );
+    proxy.forward("walletlock");
+    through
+        .prepare("w3", 1, &payee, SMALL, &[])
+        .await
+        .expect("it signs once a lock is confirmed");
+    assert_eq!(proxy.count("walletpassphrase", Step::Arrived), 2);
+    assert!(through.wallet_locked().await.expect("the lock reads"));
+    assert_eq!(chain.unlocked_until("quarantine"), Some(0));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_open_wallet_is_locked_at_connect() {
     let chain = Chain::start();
-    chain.encrypted_wallet("fbx");
+    chain.encrypted_wallet("open-at-connect");
     let opened: Value = chain
-        .fbx()
+        .wallet("open-at-connect")
         .call("walletpassphrase", &[json!(PASSPHRASE), json!(600)])
         .expect("another client opens the wallet");
     assert_eq!(opened, Value::Null);
-    assert!(chain.unlocked_until("fbx").is_some_and(|t| t > 0));
+    assert!(
+        chain
+            .unlocked_until("open-at-connect")
+            .is_some_and(|t| t > 0)
+    );
     let custody = chain
-        .pilot("fbx", Journal::Test, PASSPHRASE)
+        .pilot("open-at-connect", Journal::Test, PASSPHRASE)
         .await
         .expect("the pilot's backend connects");
-    assert_eq!(chain.unlocked_until("fbx"), Some(0), "locked at connect");
+    assert_eq!(
+        chain.unlocked_until("open-at-connect"),
+        Some(0),
+        "locked at connect"
+    );
     assert!(custody.wallet_locked().await.expect("the lock reads"));
 }
