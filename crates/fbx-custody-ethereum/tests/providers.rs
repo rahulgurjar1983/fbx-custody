@@ -6,6 +6,14 @@ use fbx_custody_ethereum::{Anvil, Finality, PairError, PairedReader};
 use std::time::Duration;
 use support::{Fault, Proxy, rpc};
 
+struct Release<'a>(&'a Proxy);
+
+impl Drop for Release<'_> {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
 async fn setup() -> (Anvil, Proxy, PairedReader) {
     let node = Anvil::start().await;
     for _ in 0..3 {
@@ -251,22 +259,36 @@ async fn unresolved_disagreement_survives_unrelated_reads() {
     let second_hash = second["hash"].as_str().unwrap().to_owned();
     let mut wrong = second.clone();
     wrong["hash"] = serde_json::json!(format!("0x{}", "cd".repeat(32)));
+    let held_pair = PairedReader::new(
+        node.rpc().url(),
+        &proxy.url(),
+        Duration::from_mins(1),
+        Finality::Depth(3),
+        Duration::from_mins(30),
+        Duration::from_secs(10),
+    );
+    held_pair.startup().await.unwrap();
     proxy.set(Fault::Hold("eth_blockNumber"));
-    let (in_flight, failed) = tokio::join!(pair.final_height(), async {
-        while proxy.held() == 0 {
-            tokio::task::yield_now().await;
-        }
+    let (in_flight, failed) = tokio::join!(held_pair.final_height(), async {
+        let _release = Release(&proxy);
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while proxy.held() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the finality read reaches the held request");
         proxy.set(Fault::RewriteTag("0x2", wrong));
-        let failed = pair.in_chain(2, &second_hash).await;
-        proxy.release();
-        failed
+        tokio::time::timeout(Duration::from_secs(20), held_pair.in_chain(2, &second_hash))
+            .await
+            .expect("the block check answers while the finality read is held")
     });
     assert!(matches!(failed, Err(PairError::Disagreement { .. })));
     assert!(matches!(in_flight, Err(PairError::Paused)));
-    assert!(pair.paused());
+    assert!(held_pair.paused());
     proxy.set(Fault::None);
-    pair.final_height().await.unwrap();
-    assert!(!pair.paused());
+    held_pair.final_height().await.unwrap();
+    assert!(!held_pair.paused());
 }
 
 #[tokio::test]
