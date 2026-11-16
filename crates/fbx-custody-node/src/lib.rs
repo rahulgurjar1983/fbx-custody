@@ -321,6 +321,19 @@ async fn supervise(
     }
 }
 
+/// Runs one signing call of a backend without the pilot's rules, holding the wallet's exclusion
+/// until the call answers or passes its bound: it first locks and confirms the wallet on each
+/// quarantined node, and never opens the wallet.
+async fn plain(
+    link: Link,
+    mut mark: tokio::sync::OwnedMutexGuard<Mark>,
+    method: &'static str,
+    params: Value,
+) -> Result<Value, CustodyError> {
+    mark.confirm_all().await?;
+    link.call(method, params, true).await
+}
+
 #[derive(Deserialize)]
 struct Reply {
     result: Value,
@@ -583,6 +596,14 @@ impl BitcoinNode {
         }
     }
 
+    /// Whether a call holds this wallet's exclusion now, for tests only (the `test-util`
+    /// feature).
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub fn exclusion_held_for_test(&self) -> bool {
+        self.wallet.mark.try_lock().is_err()
+    }
+
     /// Returns once at least `calls` calls in this process wait for this wallet's exclusion, for
     /// tests only (the `test-util` feature), so a test proves a call is pending without sleeping.
     #[cfg(feature = "test-util")]
@@ -596,31 +617,29 @@ impl BitcoinNode {
     }
 
     /// Runs one wallet call that needs the keys: a signature, or Bitcoin Core's `psbtbumpfee`,
-    /// which refuses a locked wallet. It waits for the wallet's exclusion. Without the pilot's
-    /// rules it then locks and confirms the wallet on each quarantined node and runs the call
-    /// without opening the wallet. Under them it hands the exclusion to a supervising task of its
-    /// own that opens the wallet for this call alone. A caller that gives up while waiting has
-    /// opened nothing; one that gives up later stops nothing.
+    /// which refuses a locked wallet. It waits for the wallet's exclusion, then hands it to a task
+    /// of its own. Without the pilot's rules that task locks and confirms the wallet on each
+    /// quarantined node and runs the call without opening the wallet; under them it supervises an
+    /// opening of the wallet for this call alone. A caller that gives up while waiting has opened
+    /// nothing; one that gives up later stops nothing.
     async fn signing<T: DeserializeOwned>(
         &self,
         method: &'static str,
         params: Value,
     ) -> Result<T, CustodyError> {
-        let Some(pilot) = &self.pilot else {
-            let mut mark = self.wallet.take().await;
-            mark.confirm_all().await?;
-            return self.call(method, params, true).await;
-        };
         let mark = self.wallet.take().await;
-        let supervisor = tokio::spawn(supervise(
-            self.link.clone(),
-            Arc::clone(&pilot.passphrase),
-            pilot.unlock_seconds,
-            pilot.panic_after_open.swap(false, Ordering::SeqCst),
-            mark,
-            method,
-            params,
-        ));
+        let supervisor = match &self.pilot {
+            None => tokio::spawn(plain(self.link.clone(), mark, method, params)),
+            Some(pilot) => tokio::spawn(supervise(
+                self.link.clone(),
+                Arc::clone(&pilot.passphrase),
+                pilot.unlock_seconds,
+                pilot.panic_after_open.swap(false, Ordering::SeqCst),
+                mark,
+                method,
+                params,
+            )),
+        };
         let answer = supervisor.await.map_err(|e| {
             CustodyError::Quarantined(format!("the task that supervises {method} ended: {e}"))
         })??;
