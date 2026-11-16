@@ -9,6 +9,9 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-util = []
+
 [dependencies]
 fbx-custody-api = { path = "../fbx-custody-api" }
 bitcoin = { version = "0.32", default-features = false, features = ["std", "serde"] }
@@ -16,8 +19,9 @@ corepc-types = "0.12"
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["sync"] }
+tokio = { version = "1", features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
+fbx-custody-node = { path = ".", features = ["test-util"] }
 corepc-node = { version = "0.12", features = ["30_2"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }

@@ -1,0 +1,256 @@
+//! The node RPC proxy (spec 3a-3 section 9): a pass-through HTTP proxy in front of a real
+//! bitcoind's RPC port. It forwards every request to bitcoind unchanged and decides nothing; a test
+//! can hold a named method until it releases it, or drop it unanswered, and wait for each request
+//! to arrive or be answered.
+
+use std::collections::BTreeSet;
+use std::pin::pin;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
+
+const WAIT_BOUND: Duration = Duration::from_mins(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Arrived,
+    Answered,
+    Dropped,
+}
+
+#[derive(Debug, Clone)]
+pub struct Event {
+    pub method: String,
+    pub step: Step,
+    pub at: Instant,
+}
+
+#[derive(Default)]
+struct State {
+    events: Vec<Event>,
+    held: BTreeSet<String>,
+    dropped: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+    changed: Notify,
+}
+
+impl Shared {
+    fn record(&self, method: &str, step: Step) {
+        self.state
+            .lock()
+            .expect("the proxy state")
+            .events
+            .push(Event {
+                method: method.to_owned(),
+                step,
+                at: Instant::now(),
+            });
+        self.changed.notify_waiters();
+    }
+
+    async fn until(&self, done: impl Fn(&State) -> bool) {
+        loop {
+            let mut changed = pin!(self.changed.notified());
+            changed.as_mut().enable();
+            if done(&self.state.lock().expect("the proxy state")) {
+                return;
+            }
+            changed.await;
+        }
+    }
+}
+
+pub struct Proxy {
+    pub url: String,
+    shared: Arc<Shared>,
+}
+
+impl Proxy {
+    pub async fn start(target: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the proxy listens");
+        let url = format!(
+            "http://{}",
+            listener.local_addr().expect("the proxy's address")
+        );
+        let shared = Arc::new(Shared::default());
+        let http = reqwest::Client::new();
+        let target = target.trim_end_matches('/').to_owned();
+        let serving = Arc::clone(&shared);
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(serve(
+                    stream,
+                    target.clone(),
+                    http.clone(),
+                    Arc::clone(&serving),
+                ));
+            }
+        });
+        Self { url, shared }
+    }
+
+    pub fn hold(&self, method: &str) {
+        self.shared
+            .state
+            .lock()
+            .expect("the proxy state")
+            .held
+            .insert(method.to_owned());
+        self.shared.changed.notify_waiters();
+    }
+
+    pub fn release(&self, method: &str) {
+        self.shared
+            .state
+            .lock()
+            .expect("the proxy state")
+            .held
+            .remove(method);
+        self.shared.changed.notify_waiters();
+    }
+
+    pub fn drop_unanswered(&self, method: &str) {
+        self.shared
+            .state
+            .lock()
+            .expect("the proxy state")
+            .dropped
+            .insert(method.to_owned());
+    }
+
+    pub fn forward(&self, method: &str) {
+        self.shared
+            .state
+            .lock()
+            .expect("the proxy state")
+            .dropped
+            .remove(method);
+    }
+
+    pub fn count(&self, method: &str, step: Step) -> usize {
+        count(
+            &self.shared.state.lock().expect("the proxy state"),
+            method,
+            step,
+        )
+    }
+
+    pub fn events(&self) -> Vec<Event> {
+        self.shared
+            .state
+            .lock()
+            .expect("the proxy state")
+            .events
+            .clone()
+    }
+
+    pub async fn reached(&self, method: &str, step: Step, nth: usize) -> Event {
+        tokio::time::timeout(
+            WAIT_BOUND,
+            self.shared.until(|state| count(state, method, step) >= nth),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{method} {step:?} #{nth} never came"));
+        self.events()
+            .into_iter()
+            .filter(|e| e.method == method && e.step == step)
+            .nth(nth - 1)
+            .expect("the event")
+    }
+}
+
+fn count(state: &State, method: &str, step: Step) -> usize {
+    state
+        .events
+        .iter()
+        .filter(|e| e.method == method && e.step == step)
+        .count()
+}
+
+async fn serve(stream: TcpStream, target: String, http: reqwest::Client, shared: Arc<Shared>) {
+    let mut reader = BufReader::new(stream);
+    loop {
+        let mut request = String::new();
+        if reader.read_line(&mut request).await.unwrap_or(0) == 0 {
+            return;
+        }
+        let path = request
+            .split_whitespace()
+            .nth(1)
+            .expect("a request path")
+            .to_owned();
+        let mut length = 0usize;
+        let mut auth = None;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                return;
+            }
+            let line = line.trim_end();
+            if line.is_empty() {
+                break;
+            }
+            let (name, value) = line.split_once(':').expect("a header");
+            match name.trim().to_ascii_lowercase().as_str() {
+                "content-length" => length = value.trim().parse().expect("a length"),
+                "authorization" => auth = Some(value.trim().to_owned()),
+                _ => {}
+            }
+        }
+        let mut body = vec![0; length];
+        reader
+            .read_exact(&mut body)
+            .await
+            .expect("the request body");
+        let call: Value = serde_json::from_slice(&body).expect("a JSON-RPC request");
+        let method = call["method"].as_str().expect("a method").to_owned();
+        shared.record(&method, Step::Arrived);
+        shared.until(|state| !state.held.contains(&method)).await;
+        if shared
+            .state
+            .lock()
+            .expect("the proxy state")
+            .dropped
+            .contains(&method)
+        {
+            shared.record(&method, Step::Dropped);
+            return;
+        }
+        let mut forwarded = http
+            .post(format!("{target}{path}"))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body);
+        if let Some(auth) = auth {
+            forwarded = forwarded.header(reqwest::header::AUTHORIZATION, auth);
+        }
+        let answer = forwarded.send().await.expect("bitcoind answers");
+        let status = answer.status();
+        let bytes = answer.bytes().await.expect("bitcoind's answer");
+        let head = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            status.as_u16(),
+            status.canonical_reason().unwrap_or("Status"),
+            bytes.len()
+        );
+        let stream = reader.get_mut();
+        if stream.write_all(head.as_bytes()).await.is_err()
+            || stream.write_all(&bytes).await.is_err()
+        {
+            return;
+        }
+        shared.record(&method, Step::Answered);
+    }
+}

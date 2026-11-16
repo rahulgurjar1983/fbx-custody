@@ -18,6 +18,19 @@ with no `setup-*` or cache action, its own Cargo and rustup homes under
 - Tests make their regtest nodes under `TEMPDIR_ROOT` (default `/dev/shm`); CI sets it to
   `/dev/shm/fbx-custody-ci`.
 
+## The node backend (specs 3a-1, 3a-2 and 3a-3 slice 5)
+
+`fbx-custody-node` keeps one Bitcoin rail's keys in a Bitcoin Core descriptor wallet. For a test
+journal it makes its wallet on first use. Under the pilot's rules (`connect_pilot`: the mainnet
+journal, and certification on testnet4) it makes no wallet and no house address, refuses a
+missing, unencrypted or legacy wallet, and opens the wallet for one signing call at a time. It
+also gives the custody service a deposit's `origin`, the wallet's `holdings`, the `tip` and the
+final `spenders` of a set of coins.
+
+- Verify: `eval "$(check/bitcoind.sh)"`, then `cargo test -p fbx-custody-node --locked > test.log
+  2>&1 && python3 check/test_inventory.py test.log`: `PASS`, with the `read`, `write`, `pilot`
+  and `service` test binaries in the inventory.
+
 ## The custody drill (spec 3a-D, certification only)
 
 `fbx-custody-drill` runs the node backend on testnet4 or regtest for testers: a deposit address

@@ -2,13 +2,15 @@
 
 #![allow(dead_code, reason = "each test file uses part of these helpers")]
 
+pub mod proxy;
+
 use std::path::PathBuf;
 use std::str::FromStr;
 
 use bitcoin::{Amount, Network as BtcNetwork};
 use corepc_node::{Conf, Node};
-use fbx_custody_api::AccountId;
-use fbx_custody_node::{BitcoinNode, Rpc};
+use fbx_custody_api::{AccountId, CustodyError};
+use fbx_custody_node::{BitcoinNode, Journal, Passphrase, Rpc};
 use serde_json::{Value, json};
 
 pub struct Chain {
@@ -203,23 +205,105 @@ impl Chain {
         self.settle();
     }
 
-    pub async fn backend(&self) -> BitcoinNode {
+    pub fn rpc(&self, wallet: &str) -> Rpc {
         let cookie = self
             .node
             .params
             .get_cookie_values()
             .expect("the cookie reads")
             .expect("a cookie");
-        BitcoinNode::connect(Rpc {
+        Rpc {
             url: self.node.rpc_url(),
             user: cookie.user,
             password: cookie.password,
-            wallet: "fbx".to_owned(),
-        })
+            wallet: wallet.to_owned(),
+        }
+    }
+
+    pub fn rpc_at(&self, url: &str, wallet: &str) -> Rpc {
+        Rpc {
+            url: url.to_owned(),
+            ..self.rpc(wallet)
+        }
+    }
+
+    pub fn localhost_url(&self) -> String {
+        self.node.rpc_url().replace("127.0.0.1", "localhost")
+    }
+
+    pub async fn pilot_at(
+        &self,
+        url: &str,
+        wallet: &str,
+        passphrase: &str,
+        unlock_seconds: u64,
+    ) -> Result<BitcoinNode, CustodyError> {
+        BitcoinNode::connect_pilot_with_unlock(
+            self.rpc_at(url, wallet),
+            Journal::Test,
+            Passphrase::new(passphrase.to_owned()),
+            unlock_seconds,
+        )
         .await
-        .expect("the backend connects")
+    }
+
+    pub async fn backend(&self) -> BitcoinNode {
+        BitcoinNode::connect(self.rpc("fbx"))
+            .await
+            .expect("the backend connects")
+    }
+
+    pub async fn pilot(
+        &self,
+        wallet: &str,
+        journal: Journal,
+        passphrase: &str,
+    ) -> Result<BitcoinNode, CustodyError> {
+        BitcoinNode::connect_pilot(
+            self.rpc(wallet),
+            journal,
+            Passphrase::new(passphrase.to_owned()),
+        )
+        .await
+    }
+
+    pub fn encrypted_wallet(&self, name: &str) {
+        let made: Value = self
+            .node
+            .client
+            .call(
+                "createwallet",
+                &[json!(name), json!(false), json!(false), json!(PASSPHRASE)],
+            )
+            .expect("an encrypted descriptor wallet");
+        assert_eq!(made["name"], json!(name));
+    }
+
+    pub fn wallets_on_disk(&self) -> Vec<String> {
+        let dir: Value = self
+            .node
+            .client
+            .call("listwalletdir", &[])
+            .expect("the wallet directory");
+        dir["wallets"]
+            .as_array()
+            .expect("wallets")
+            .iter()
+            .map(|w| w["name"].as_str().expect("a name").to_owned())
+            .collect()
+    }
+
+    pub fn unlocked_until(&self, wallet: &str) -> Option<u64> {
+        let info: Value = self
+            .wallet(wallet)
+            .call("getwalletinfo", &[])
+            .expect("the wallet's info");
+        info.get("unlocked_until")
+            .map(|t| t.as_u64().expect("a time"))
     }
 }
+
+pub const PASSPHRASE: &str = "fbx pilot test passphrase 3a-3";
 
 pub fn account(n: u8) -> AccountId {
     AccountId::new([n; 16])
@@ -252,7 +336,14 @@ impl Chain {
     }
 
     pub fn locked(&self) -> Vec<fbx_custody_api::Outpoint> {
-        let locks: Vec<Value> = self.fbx().call("listlockunspent", &[]).expect("the locks");
+        self.locked_in("fbx")
+    }
+
+    pub fn locked_in(&self, wallet: &str) -> Vec<fbx_custody_api::Outpoint> {
+        let locks: Vec<Value> = self
+            .wallet(wallet)
+            .call("listlockunspent", &[])
+            .expect("the locks");
         let mut out: Vec<_> = locks.iter().map(outpoint).collect();
         out.sort();
         out
@@ -324,6 +415,16 @@ impl Chain {
             .node
             .client
             .call("generateblock", &[json!(to.to_string()), json!(txs)])
+            .expect("a block");
+        self.settle();
+        block["hash"].as_str().expect("a hash").to_owned()
+    }
+
+    pub fn mine_with_coinbase_to(&self, to: &str) -> String {
+        let block: Value = self
+            .node
+            .client
+            .call("generateblock", &[json!(to), json!([])])
             .expect("a block");
         self.settle();
         block["hash"].as_str().expect("a hash").to_owned()

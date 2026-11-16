@@ -1,8 +1,8 @@
 //! The `Custody` interface (spec 3): what a backend tells the custody service about one rail.
 //!
-//! This is the read half: deposit addresses, final deposits behind a cursor, whether a block is
-//! still in the chain, and the rail's holdings at a height. The write half (prepare, broadcast,
-//! status) is spec 3a-2.
+//! This is the read half: deposit addresses, final deposits behind a cursor and their origin,
+//! whether a block is still in the chain, the tip, and the rail's holdings. The write half
+//! (prepare, broadcast, status, spenders) is spec 3a-2's, with spec 3a-3's additions.
 
 use std::fmt;
 
@@ -13,6 +13,8 @@ pub enum Network {
     BitcoinRegtest,
     /// Bitcoin testnet4, for certification.
     BitcoinTestnet4,
+    /// Bitcoin's main chain, for the pilot's mainnet journal only.
+    BitcoinMainnet,
 }
 
 impl Network {
@@ -22,6 +24,7 @@ impl Network {
         match self {
             Self::BitcoinRegtest => "bitcoin-regtest",
             Self::BitcoinTestnet4 => "bitcoin-testnet4",
+            Self::BitcoinMainnet => "bitcoin",
         }
     }
 }
@@ -87,6 +90,16 @@ pub struct BlockRef {
     pub hash: String,
     /// Its height when it was read.
     pub height: u64,
+}
+
+/// The node's best block and its header time, which the custody service compares before and
+/// after a step's chain reads (spec 3a-3 section 6, "The tip rule").
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Tip {
+    /// The best block.
+    pub block: BlockRef,
+    /// Its header time, in Unix seconds.
+    pub time: u64,
 }
 
 /// What names one transfer across reorganisations: the network, the transaction, the token, the
@@ -178,6 +191,15 @@ pub enum CustodyError {
     Chain(String),
     /// A cursor this backend did not make.
     Cursor(String),
+    /// The wallet breaks a rule the backend runs under: missing, unencrypted, legacy, or with no
+    /// house address it may not make.
+    Wallet(String),
+    /// A deposit's origin cannot be told: an input with no address, a coinbase input, or an
+    /// input whose previous output the node does not give.
+    Origin(String),
+    /// The wallet's lock after an opening was not confirmed, so the backend opens it for no call
+    /// until a later lock is confirmed.
+    Quarantined(String),
 }
 
 impl fmt::Display for CustodyError {
@@ -197,6 +219,9 @@ impl fmt::Display for CustodyError {
                 "the node is on chain {chain}, which this backend may not serve"
             ),
             Self::Cursor(text) => write!(f, "the cursor {text:?} is not one this backend made"),
+            Self::Wallet(detail) => write!(f, "the wallet is refused: {detail}"),
+            Self::Origin(detail) => write!(f, "the deposit's origin cannot be told: {detail}"),
+            Self::Quarantined(detail) => write!(f, "the wallet is quarantined: {detail}"),
         }
     }
 }
@@ -235,6 +260,20 @@ pub trait Custody {
 
     /// The rail's holdings from blocks at or below `at` only, in base units.
     fn balance(&self, at: u64) -> impl Future<Output = Result<u64, CustodyError>> + Send;
+
+    /// The addresses a final deposit came from: every input's, sorted and each once. An input
+    /// with no address is an error, never left out.
+    fn origin(
+        &self,
+        deposit: &Deposit,
+    ) -> impl Future<Output = Result<Vec<Address>, CustodyError>> + Send;
+
+    /// Everything the rail's keys control, unconfirmed, immature and locked coins included, in
+    /// base units.
+    fn holdings(&self) -> impl Future<Output = Result<u64, CustodyError>> + Send;
+
+    /// The node's best block and its header time.
+    fn tip(&self) -> impl Future<Output = Result<Tip, CustodyError>> + Send;
 }
 
 /// One coin a transaction spends.
@@ -244,6 +283,23 @@ pub struct Outpoint {
     pub txid: String,
     /// Its output index.
     pub vout: u32,
+}
+
+/// What an attempt reserves so that no other attempt can confirm beside it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Reserved {
+    /// The coins it spends, sorted and each once.
+    Outpoints(Vec<Outpoint>),
+}
+
+impl Reserved {
+    /// The coins, sorted and each once.
+    #[must_use]
+    pub fn outpoints(mut coins: Vec<Outpoint>) -> Self {
+        coins.sort();
+        coins.dedup();
+        Self::Outpoints(coins)
+    }
 }
 
 /// What an attempt does (spec 3a-2, "Every transaction is an attempt").
@@ -385,4 +441,11 @@ pub trait CustodyWrite: Custody {
 
     /// The house address of this rail: change and cancels go there.
     fn house(&self) -> impl Future<Output = Result<Address, CustodyError>> + Send;
+
+    /// Every final transaction that spends one of the reserved coins, or a coin they came from.
+    /// A spend in the mempool or under finality is not one.
+    fn spenders(
+        &self,
+        reserved: &Reserved,
+    ) -> impl Future<Output = Result<Vec<Spender>, CustodyError>> + Send;
 }

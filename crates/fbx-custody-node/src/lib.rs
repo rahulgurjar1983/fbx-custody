@@ -1,22 +1,25 @@
 //! The `node` backend for one Bitcoin rail: our own keys, in one Bitcoin Core descriptor wallet,
 //! read over JSON-RPC (spec 3a-1).
 //!
-//! It serves regtest (CI) and testnet4 (certification) only and refuses any other chain, so it
-//! never holds a coin of value.
+//! For a test journal it serves regtest (CI) and testnet4 (certification) only; it takes the
+//! main chain only when told the journal is the pilot's mainnet one, and then always under the
+//! pilot's wallet rules (spec 3a-3 section 6; spec 1m section 4, "Bitcoin wallet").
 
 mod write;
 
 pub use write::{FEE_RATE, SCAN_BLOCKS};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, PoisonError};
 use std::time::Duration;
 
 use corepc_types::model::{TransactionCategory, TransactionItem};
 use corepc_types::v30::ListSinceBlock;
 use fbx_custody_api::{
     AccountId, Address, BlockRef, Cursor, Custody, CustodyError, Deposit, Identity, Network,
-    Pending,
+    Pending, Tip,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -28,13 +31,44 @@ pub const RPC_BOUND: Duration = Duration::from_secs(10);
 /// The confirmations that make a Bitcoin block final (spec 3, "Finality").
 pub const FINAL_CONFIRMATIONS: u64 = 6;
 
-/// The network a node's chain name stands for, if this backend may serve it.
+/// How long one signing call may keep the wallet open, in seconds (spec 3a-3 section 10,
+/// decided 14).
+pub const UNLOCK_SECONDS: u64 = 5;
+
+/// The journal a backend serves, which decides the chains it may take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Journal {
+    /// A test journal: regtest or testnet4.
+    Test,
+    /// The pilot's mainnet journal: the main chain only.
+    Mainnet,
+}
+
+/// The network a node's chain name stands for, if this backend may serve it for `journal`.
 #[must_use]
-pub fn chain_network(chain: &str) -> Option<Network> {
-    match chain {
-        "regtest" => Some(Network::BitcoinRegtest),
-        "testnet4" => Some(Network::BitcoinTestnet4),
+pub fn chain_network(chain: &str, journal: Journal) -> Option<Network> {
+    match (journal, chain) {
+        (Journal::Test, "regtest") => Some(Network::BitcoinRegtest),
+        (Journal::Test, "testnet4") => Some(Network::BitcoinTestnet4),
+        (Journal::Mainnet, "main") => Some(Network::BitcoinMainnet),
         _ => None,
+    }
+}
+
+/// The wallet's passphrase, which the backend sends only to open the wallet for one signing call.
+pub struct Passphrase(String);
+
+impl Passphrase {
+    /// Wraps the passphrase's text.
+    #[must_use]
+    pub const fn new(text: String) -> Self {
+        Self(text)
+    }
+}
+
+impl fmt::Debug for Passphrase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Passphrase(..)")
     }
 }
 
@@ -64,10 +98,240 @@ impl fmt::Debug for Rpc {
 /// The Bitcoin node backend for one rail.
 #[derive(Debug)]
 pub struct BitcoinNode {
-    http: reqwest::Client,
-    rpc: Rpc,
+    link: Link,
     network: Network,
     making_address: tokio::sync::Mutex<()>,
+    wallet: Arc<Shared>,
+    pilot: Option<Pilot>,
+}
+
+#[derive(Debug, Clone)]
+struct Link {
+    http: reqwest::Client,
+    rpc: Rpc,
+}
+
+#[derive(Debug)]
+struct Pilot {
+    passphrase: Arc<Passphrase>,
+    unlock_seconds: u64,
+    panic_after_open: AtomicBool,
+}
+
+/// What every backend in the process on one wallet name shares: the exclusion with its mark, and
+/// the count of calls waiting for it.
+#[derive(Debug)]
+struct Shared {
+    mark: Arc<tokio::sync::Mutex<Mark>>,
+    waiting: tokio::sync::watch::Sender<usize>,
+}
+
+impl Shared {
+    /// Waits for the exclusion, counted among the waiting calls until it has it or gives up.
+    async fn take(&self) -> tokio::sync::OwnedMutexGuard<Mark> {
+        self.waiting.send_modify(|n| *n = n.saturating_add(1));
+        let _counted = Waiting(&self.waiting);
+        Arc::clone(&self.mark).lock_owned().await
+    }
+}
+
+/// One call counted as waiting for the exclusion; dropping it uncounts the call.
+struct Waiting<'a>(&'a tokio::sync::watch::Sender<usize>);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n = n.saturating_sub(1));
+    }
+}
+
+/// What the wallet's exclusion guards: the nodes, by the link that reached each, on which the
+/// wallet is quarantined, so that its lock there must be confirmed before any backend on this
+/// wallet name opens it again.
+#[derive(Debug, Default)]
+struct Mark {
+    quarantined: Vec<Link>,
+}
+
+impl Mark {
+    fn quarantine(&mut self, link: &Link) {
+        if !self.quarantined.iter().any(|q| q.rpc.url == link.rpc.url) {
+            self.quarantined.push(link.clone());
+        }
+    }
+
+    fn clear(&mut self, link: &Link) {
+        self.quarantined.retain(|q| q.rpc.url != link.rpc.url);
+    }
+
+    /// Locks and confirms the wallet on every quarantined node, and clears each that confirms.
+    async fn confirm_all(&mut self) -> Result<(), CustodyError> {
+        let mut failed = Vec::new();
+        for link in self.quarantined.clone() {
+            match lock_and_confirm(&link).await {
+                Ok(()) => self.clear(&link),
+                Err(e) => failed.push(format!("{}: {e}", link.rpc.url)),
+            }
+        }
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(CustodyError::Quarantined(format!(
+                "the wallet's lock is still not confirmed on {}",
+                failed.join("; ")
+            )))
+        }
+    }
+}
+
+type Registry = BTreeMap<String, Arc<Shared>>;
+
+fn registry() -> &'static std::sync::Mutex<Registry> {
+    static WALLETS: OnceLock<std::sync::Mutex<Registry>> = OnceLock::new();
+    WALLETS.get_or_init(std::sync::Mutex::default)
+}
+
+/// The one exclusion of every backend in this process on the wallet `name`, compared case by
+/// case, whatever the RPC URL. The registry holds it strongly, and forgets a name only when no
+/// backend or call holds it and no node is quarantined on it.
+fn wallet_exclusion(name: &str) -> Arc<Shared> {
+    let mut wallets = registry().lock().unwrap_or_else(PoisonError::into_inner);
+    wallets.retain(|_, shared| {
+        Arc::strong_count(shared) > 1
+            || Arc::strong_count(&shared.mark) > 1
+            || shared
+                .mark
+                .try_lock()
+                .map_or(true, |mark| !mark.quarantined.is_empty())
+    });
+    Arc::clone(wallets.entry(name.to_owned()).or_insert_with(|| {
+        Arc::new(Shared {
+            mark: Arc::new(tokio::sync::Mutex::new(Mark::default())),
+            waiting: tokio::sync::watch::Sender::new(0),
+        })
+    }))
+}
+
+/// Locks the wallet and confirms Bitcoin Core reports it locked.
+async fn lock_and_confirm(link: &Link) -> Result<(), CustodyError> {
+    link.call::<Value>("walletlock", json!([]), true).await?;
+    let rules: WalletRules = link.call("getwalletinfo", json!([]), true).await?;
+    match rules.unlocked_until {
+        Some(0) => Ok(()),
+        other => Err(CustodyError::Wallet(format!(
+            "{} is still open after walletlock: unlocked_until {other:?}",
+            link.rpc.wallet
+        ))),
+    }
+}
+
+/// What one opening of the wallet gave: the call's answer, and whether the lock after it was
+/// confirmed.
+struct Opened {
+    answer: Result<Value, CustodyError>,
+    locked: Result<(), CustodyError>,
+}
+
+/// Opens the wallet for one call, runs the call in a task of its own (so a panic there still
+/// reaches the lock), and locks the wallet again. After an opening that fails it waits the unlock
+/// timeout before it locks.
+async fn open_call_lock(
+    link: Link,
+    passphrase: Arc<Passphrase>,
+    unlock_seconds: u64,
+    panic_after_open: bool,
+    method: &'static str,
+    params: Value,
+) -> Opened {
+    if let Err(refused) = link
+        .call::<Value>(
+            "walletpassphrase",
+            json!([passphrase.0, unlock_seconds]),
+            true,
+        )
+        .await
+    {
+        tokio::time::sleep(Duration::from_secs(unlock_seconds)).await;
+        return Opened {
+            answer: Err(refused),
+            locked: lock_and_confirm(&link).await,
+        };
+    }
+    assert!(
+        !panic_after_open,
+        "the test-util hook ends the opening task with the wallet open"
+    );
+    let calling = link.clone();
+    let answer = tokio::spawn(async move { calling.call::<Value>(method, params, true).await })
+        .await
+        .unwrap_or_else(|e| {
+            Err(CustodyError::Wallet(format!(
+                "{method} ended without an answer: {e}"
+            )))
+        });
+    Opened {
+        answer,
+        locked: lock_and_confirm(&link).await,
+    }
+}
+
+/// Holds the wallet's exclusion, taken by the caller before this task starts, for one opening.
+/// It runs as a task of its own, so a caller that gives up stops none of it. Every node where the
+/// wallet is quarantined is locked and confirmed first, or the call is refused. The wallet is
+/// marked quarantined on this node before it is opened, and the mark is cleared only once its
+/// lock is confirmed, so a lock that fails, or an opening task that ends abnormally, leaves it
+/// quarantined.
+async fn supervise(
+    link: Link,
+    passphrase: Arc<Passphrase>,
+    unlock_seconds: u64,
+    panic_after_open: bool,
+    mut mark: tokio::sync::OwnedMutexGuard<Mark>,
+    method: &'static str,
+    params: Value,
+) -> Result<Value, CustodyError> {
+    mark.confirm_all().await?;
+    mark.quarantine(&link);
+    let wallet = link.rpc.wallet.clone();
+    let opening = tokio::spawn(open_call_lock(
+        link.clone(),
+        passphrase,
+        unlock_seconds,
+        panic_after_open,
+        method,
+        params,
+    ));
+    match opening.await {
+        Ok(Opened {
+            answer,
+            locked: Ok(()),
+        }) => {
+            mark.clear(&link);
+            answer
+        }
+        Ok(Opened {
+            answer,
+            locked: Err(lock),
+        }) => Err(CustodyError::Quarantined(match answer {
+            Ok(_) => format!("{wallet} is not confirmed locked after {method}: {lock}"),
+            Err(e) => format!("{e}; and {wallet} is not confirmed locked: {lock}"),
+        })),
+        Err(e) => Err(CustodyError::Quarantined(format!(
+            "the task that opened {wallet} for {method} ended: {e}"
+        ))),
+    }
+}
+
+/// Runs one signing call of a backend without the pilot's rules, holding the wallet's exclusion
+/// until the call answers or passes its bound: it first locks and confirms the wallet on each
+/// quarantined node, and never opens the wallet.
+async fn plain(
+    link: Link,
+    mut mark: tokio::sync::OwnedMutexGuard<Mark>,
+    method: &'static str,
+    params: Value,
+) -> Result<Value, CustodyError> {
+    mark.confirm_all().await?;
+    link.call(method, params, true).await
 }
 
 #[derive(Deserialize)]
@@ -85,6 +349,57 @@ struct RpcError {
 #[derive(Deserialize)]
 struct ChainInfo {
     chain: String,
+}
+
+#[derive(Deserialize)]
+struct Best {
+    bestblockhash: String,
+}
+
+#[derive(Deserialize)]
+struct TipHeader {
+    height: u64,
+    time: u64,
+}
+
+#[derive(Deserialize)]
+struct WalletRules {
+    descriptors: bool,
+    unlocked_until: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct Balances {
+    mine: Mine,
+}
+
+#[derive(Deserialize)]
+struct Mine {
+    trusted: f64,
+    untrusted_pending: f64,
+    immature: f64,
+}
+
+#[derive(Deserialize)]
+struct Spent {
+    vin: Vec<SpentInput>,
+}
+
+#[derive(Deserialize)]
+struct SpentInput {
+    coinbase: Option<String>,
+    prevout: Option<Prevout>,
+}
+
+#[derive(Deserialize)]
+struct Prevout {
+    #[serde(rename = "scriptPubKey")]
+    script: PrevScript,
+}
+
+#[derive(Deserialize)]
+struct PrevScript {
+    address: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -117,14 +432,68 @@ const WALLET_NOT_FOUND: i64 = -18;
 const NO_SUCH_LABEL: i64 = -11;
 
 impl BitcoinNode {
-    /// Connects to the node, refuses any chain but regtest and testnet4, and loads the rail's
-    /// wallet, creating it on first use.
+    /// Connects to the node for a test journal, refuses any chain but regtest and testnet4, and
+    /// loads the rail's wallet, creating it on first use. It refuses an encrypted wallet, which
+    /// only [`BitcoinNode::connect_pilot`] opens.
     ///
     /// # Errors
     ///
     /// Fails if the node cannot be reached, is on another chain, or the wallet cannot be loaded
-    /// or made.
+    /// or made, or is encrypted.
     pub async fn connect(rpc: Rpc) -> Result<Self, CustodyError> {
+        Self::open(rpc, Journal::Test, None).await
+    }
+
+    /// Connects to the node under the pilot's wallet rules: the chain `journal` allows, and an
+    /// existing encrypted descriptor wallet, opened with `passphrase` for one signing call at a
+    /// time. It creates no wallet and no house address.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the node cannot be reached or is on a chain `journal` does not allow, or the
+    /// wallet is missing, unencrypted or not a descriptor wallet.
+    pub async fn connect_pilot(
+        rpc: Rpc,
+        journal: Journal,
+        passphrase: Passphrase,
+    ) -> Result<Self, CustodyError> {
+        Self::open(rpc, journal, Some((passphrase, UNLOCK_SECONDS))).await
+    }
+
+    /// As [`BitcoinNode::connect_pilot`], with a shorter unlock timeout, for tests only (the
+    /// `test-util` feature): the `walletpassphrase` timeout and the hold after a failed opening
+    /// both become `unlock_seconds`, from 1 to [`UNLOCK_SECONDS`], and never shorter than
+    /// [`UNLOCK_SECONDS`] on a mainnet journal.
+    ///
+    /// # Errors
+    ///
+    /// As [`BitcoinNode::connect_pilot`], and refuses, before it reaches the node, an
+    /// `unlock_seconds` outside 1 to [`UNLOCK_SECONDS`] or under it on a mainnet journal.
+    #[cfg(feature = "test-util")]
+    pub async fn connect_pilot_with_unlock(
+        rpc: Rpc,
+        journal: Journal,
+        passphrase: Passphrase,
+        unlock_seconds: u64,
+    ) -> Result<Self, CustodyError> {
+        if journal == Journal::Mainnet && unlock_seconds != UNLOCK_SECONDS {
+            return Err(CustodyError::Wallet(format!(
+                "a mainnet journal keeps the {UNLOCK_SECONDS} s unlock timeout, not {unlock_seconds} s"
+            )));
+        }
+        if !(1..=UNLOCK_SECONDS).contains(&unlock_seconds) {
+            return Err(CustodyError::Wallet(format!(
+                "an unlock timeout of {unlock_seconds} s is outside 1 to {UNLOCK_SECONDS} s"
+            )));
+        }
+        Self::open(rpc, journal, Some((passphrase, unlock_seconds))).await
+    }
+
+    async fn open(
+        rpc: Rpc,
+        journal: Journal,
+        pilot: Option<(Passphrase, u64)>,
+    ) -> Result<Self, CustodyError> {
         let http = reqwest::Client::builder()
             .timeout(RPC_BOUND)
             .build()
@@ -132,14 +501,22 @@ impl BitcoinNode {
                 method: "connect",
                 detail: e.to_string(),
             })?;
+        let pilot = pilot.map(|(passphrase, unlock_seconds)| Pilot {
+            passphrase: Arc::new(passphrase),
+            unlock_seconds,
+            panic_after_open: AtomicBool::new(false),
+        });
+        let wallet = wallet_exclusion(&rpc.wallet);
         let mut node = Self {
-            http,
-            rpc,
+            link: Link { http, rpc },
             network: Network::BitcoinRegtest,
             making_address: tokio::sync::Mutex::new(()),
+            wallet,
+            pilot,
         };
         let info: ChainInfo = node.call("getblockchaininfo", json!([]), false).await?;
-        node.network = chain_network(&info.chain).ok_or(CustodyError::Chain(info.chain))?;
+        node.network =
+            chain_network(&info.chain, journal).ok_or(CustodyError::Chain(info.chain))?;
         let indexes: Value = node.call("getindexinfo", json!([]), false).await?;
         if indexes.get("txindex").is_none() {
             return Err(CustodyError::Chain(
@@ -147,13 +524,20 @@ impl BitcoinNode {
             ));
         }
         let loaded: Vec<String> = node.call("listwallets", json!([]), false).await?;
-        if !loaded.contains(&node.rpc.wallet) {
-            let wallet = node.rpc.wallet.clone();
+        if !loaded.contains(&node.link.rpc.wallet) {
+            let wallet = node.link.rpc.wallet.clone();
             match node
                 .call::<Value>("loadwallet", json!([wallet]), false)
                 .await
             {
                 Ok(_) => {}
+                Err(CustodyError::Rpc { code, message, .. })
+                    if code == WALLET_NOT_FOUND && node.pilot.is_some() =>
+                {
+                    return Err(CustodyError::Wallet(format!(
+                        "{wallet} cannot be loaded ({message}), and under the pilot's rules the backend makes none"
+                    )));
+                }
                 Err(CustodyError::Rpc { code, .. }) if code == WALLET_NOT_FOUND => {
                     node.call::<Value>("createwallet", json!([wallet]), false)
                         .await?;
@@ -161,9 +545,121 @@ impl BitcoinNode {
                 Err(e) => return Err(e),
             }
         }
+        if node.pilot.is_some() {
+            let rules: WalletRules = node.call("getwalletinfo", json!([]), true).await?;
+            if !rules.descriptors {
+                return Err(CustodyError::Wallet(format!(
+                    "{} is a legacy wallet, not a descriptor wallet",
+                    node.link.rpc.wallet
+                )));
+            }
+            if rules.unlocked_until.is_none() {
+                return Err(CustodyError::Wallet(format!(
+                    "{} is not encrypted",
+                    node.link.rpc.wallet
+                )));
+            }
+            let mut mark = node.wallet.take().await;
+            mark.quarantine(&node.link);
+            lock_and_confirm(&node.link).await?;
+            mark.clear(&node.link);
+        } else {
+            let rules: WalletRules = node.call("getwalletinfo", json!([]), true).await?;
+            if rules.unlocked_until.is_some() {
+                return Err(CustodyError::Wallet(format!(
+                    "{} is encrypted, and only the pilot's rules open an encrypted wallet",
+                    node.link.rpc.wallet
+                )));
+            }
+        }
         Ok(node)
     }
 
+    /// Whether Bitcoin Core reports the wallet locked. It reads only once no signing call on the
+    /// wallet's name is running in this process.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the node cannot be reached or its answer does not decode.
+    pub async fn wallet_locked(&self) -> Result<bool, CustodyError> {
+        let _held = self.wallet.take().await;
+        let rules: WalletRules = self.call("getwalletinfo", json!([]), true).await?;
+        Ok(rules.unlocked_until == Some(0))
+    }
+
+    /// Makes the next opening's task panic once the wallet is open, for tests only (the
+    /// `test-util` feature): the task ends without locking it, as a crash would.
+    #[cfg(feature = "test-util")]
+    pub fn panic_in_next_opening_for_test(&self) {
+        if let Some(pilot) = &self.pilot {
+            pilot.panic_after_open.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether a call holds this wallet's exclusion now, for tests only (the `test-util`
+    /// feature).
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub fn exclusion_held_for_test(&self) -> bool {
+        self.wallet.mark.try_lock().is_err()
+    }
+
+    /// Returns once at least `calls` calls in this process wait for this wallet's exclusion, for
+    /// tests only (the `test-util` feature), so a test proves a call is pending without sleeping.
+    #[cfg(feature = "test-util")]
+    pub async fn wait_for_waiting_for_test(&self, calls: usize) {
+        let mut seen = self.wallet.waiting.subscribe();
+        while *seen.borrow_and_update() < calls {
+            if seen.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Runs one wallet call that needs the keys: a signature, or Bitcoin Core's `psbtbumpfee`,
+    /// which refuses a locked wallet. It waits for the wallet's exclusion, then hands it to a task
+    /// of its own. Without the pilot's rules that task locks and confirms the wallet on each
+    /// quarantined node and runs the call without opening the wallet; under them it supervises an
+    /// opening of the wallet for this call alone. A caller that gives up while waiting has opened
+    /// nothing; one that gives up later stops nothing.
+    async fn signing<T: DeserializeOwned>(
+        &self,
+        method: &'static str,
+        params: Value,
+    ) -> Result<T, CustodyError> {
+        let mark = self.wallet.take().await;
+        let supervisor = match &self.pilot {
+            None => tokio::spawn(plain(self.link.clone(), mark, method, params)),
+            Some(pilot) => tokio::spawn(supervise(
+                self.link.clone(),
+                Arc::clone(&pilot.passphrase),
+                pilot.unlock_seconds,
+                pilot.panic_after_open.swap(false, Ordering::SeqCst),
+                mark,
+                method,
+                params,
+            )),
+        };
+        let answer = supervisor.await.map_err(|e| {
+            CustodyError::Quarantined(format!("the task that supervises {method} ended: {e}"))
+        })??;
+        serde_json::from_value(answer).map_err(|e| CustodyError::Decode {
+            method,
+            detail: e.to_string(),
+        })
+    }
+
+    async fn call<T: DeserializeOwned>(
+        &self,
+        method: &'static str,
+        params: Value,
+        wallet: bool,
+    ) -> Result<T, CustodyError> {
+        self.link.call(method, params, wallet).await
+    }
+}
+
+impl Link {
     async fn call<T: DeserializeOwned>(
         &self,
         method: &'static str,
@@ -204,7 +700,9 @@ impl BitcoinNode {
         }
         serde_json::from_value(reply.result).map_err(decode)
     }
+}
 
+impl BitcoinNode {
     async fn wallet_tip(&self) -> Result<u64, CustodyError> {
         let info: WalletInfo = self.call("getwalletinfo", json!([]), true).await?;
         Ok(info.lastprocessedblock.height)
@@ -446,5 +944,101 @@ impl Custody for BitcoinNode {
             method: "listsinceblock",
             detail: format!("the wallet's holdings at height {at} come to {total} satoshis: {e}"),
         })
+    }
+
+    async fn origin(&self, deposit: &Deposit) -> Result<Vec<Address>, CustodyError> {
+        let txid = &deposit.identity.txid;
+        let spent: Spent = self
+            .call(
+                "getrawtransaction",
+                json!([txid, 2, deposit.block.hash]),
+                false,
+            )
+            .await?;
+        if spent.vin.is_empty() {
+            return Err(CustodyError::Origin(format!("{txid} has no input")));
+        }
+        let mut from = BTreeSet::new();
+        for (i, input) in spent.vin.into_iter().enumerate() {
+            if input.coinbase.is_some() {
+                return Err(CustodyError::Origin(format!(
+                    "input {i} of {txid} is a coinbase"
+                )));
+            }
+            let prevout = input.prevout.ok_or_else(|| {
+                CustodyError::Origin(format!(
+                    "the node gives no previous output for input {i} of {txid}"
+                ))
+            })?;
+            let address = prevout.script.address.ok_or_else(|| {
+                CustodyError::Origin(format!(
+                    "input {i} of {txid} spends a script with no address"
+                ))
+            })?;
+            from.insert(address);
+        }
+        Ok(from.into_iter().map(Address::new).collect())
+    }
+
+    async fn holdings(&self) -> Result<u64, CustodyError> {
+        let balances: Balances = self.call("getbalances", json!([]), true).await?;
+        let mut total = 0u64;
+        for part in [
+            balances.mine.trusted,
+            balances.mine.untrusted_pending,
+            balances.mine.immature,
+        ] {
+            total = total
+                .checked_add(write::to_sats("getbalances", part)?)
+                .ok_or_else(|| CustodyError::Decode {
+                    method: "getbalances",
+                    detail: "the wallet's holdings do not fit".to_owned(),
+                })?;
+        }
+        Ok(total)
+    }
+
+    async fn tip(&self) -> Result<Tip, CustodyError> {
+        let best: Best = self.call("getblockchaininfo", json!([]), false).await?;
+        let header: TipHeader = self
+            .call("getblockheader", json!([best.bestblockhash, true]), false)
+            .await?;
+        Ok(Tip {
+            block: BlockRef {
+                hash: best.bestblockhash,
+                height: header.height,
+            },
+            time: header.time,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, PoisonError};
+
+    use super::{registry, wallet_exclusion};
+
+    fn registered(name: &str) -> bool {
+        registry()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(name)
+    }
+
+    #[test]
+    fn the_process_forgets_a_wallet_no_backend_holds() {
+        let one = wallet_exclusion("forget-me");
+        let two = wallet_exclusion("forget-me");
+        assert!(Arc::ptr_eq(&one, &two), "one name, one exclusion");
+        let other = wallet_exclusion("Forget-me");
+        assert!(
+            !Arc::ptr_eq(&one, &other),
+            "names are compared case by case"
+        );
+        assert!(registered("forget-me") && registered("Forget-me"));
+        drop((one, two, other));
+        let _someone_else = wallet_exclusion("someone-else");
+        assert!(!registered("forget-me") && !registered("Forget-me"));
     }
 }
