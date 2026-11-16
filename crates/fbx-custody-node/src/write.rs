@@ -2,6 +2,7 @@
 //! signs, never broadcasts on its own, and remembers nothing the journal does not hand back.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, OnceLock, PoisonError};
 
 use fbx_custody_api::{
     Address, AttemptKind, BlockRef, Broadcast, CustodyError, CustodyWrite, Outpoint, Reserved,
@@ -10,7 +11,7 @@ use fbx_custody_api::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{BitcoinNode, FINAL_CONFIRMATIONS};
+use crate::{BitcoinNode, FINAL_CONFIRMATIONS, VIEW_TRIES, View, moved};
 
 /// The fee rate a send pays, in satoshis per virtual byte. Certification sets testnet4's.
 pub const FEE_RATE: u64 = 2;
@@ -18,6 +19,10 @@ pub const FEE_RATE: u64 = 2;
 /// How far below the tip a spender is looked for when nothing narrower is known: a week of
 /// blocks, the watch window spec 3 sets for removals.
 pub const SCAN_BLOCKS: u64 = 1008;
+
+/// The most blocks one `scanblocks` call covers, so that each call stays under
+/// [`crate::RPC_BOUND`]. A first guess, to be measured on the pilot's node once its sync is done.
+pub const SCAN_CHUNK: u64 = 1_000;
 
 /// The name `getindexinfo` gives the BIP 158 basic block filter index.
 pub(crate) const FILTER_INDEX: &str = "basic block filter index";
@@ -174,6 +179,20 @@ struct Bumped {
     psbt: String,
 }
 
+type Scans = BTreeMap<String, Arc<tokio::sync::Mutex<()>>>;
+
+/// The one lock of this process on scans of the node at `url`, since Bitcoin Core runs one scan at
+/// a time. The registry forgets a URL once no scan holds its lock.
+fn scan_exclusion(url: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static SCANS: OnceLock<std::sync::Mutex<Scans>> = OnceLock::new();
+    let mut scans = SCANS
+        .get_or_init(std::sync::Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    scans.retain(|_, lock| Arc::strong_count(lock) > 1);
+    Arc::clone(scans.entry(url.to_owned()).or_default())
+}
+
 fn btc(sats: u64) -> String {
     format!("{}.{:08}", sats / SATS_PER_BTC, sats % SATS_PER_BTC)
 }
@@ -326,7 +345,7 @@ impl BitcoinNode {
         Ok(self.header(block).await?.height)
     }
 
-    async fn index_synced(&self) -> Result<(), CustodyError> {
+    pub(crate) async fn index_synced(&self) -> Result<(), CustodyError> {
         let indexes: BTreeMap<String, Index> = self.call("getindexinfo", json!([]), false).await?;
         match indexes.get(FILTER_INDEX) {
             Some(Index { synced: true }) => Ok(()),
@@ -344,10 +363,6 @@ impl BitcoinNode {
         Ok(pool.iter().any(|t| t == txid))
     }
 
-    async fn block_count(&self) -> Result<u64, CustodyError> {
-        self.call("getblockcount", json!([]), false).await
-    }
-
     /// Whether the chain's coin set holds `coin` unspent, the mempool aside.
     async fn unspent_in_chain(&self, coin: &Outpoint) -> Result<bool, CustodyError> {
         let out: Value = self
@@ -357,32 +372,47 @@ impl BitcoinNode {
     }
 
     /// The blocks from `from` to `to` whose BIP 158 basic filter holds `script`: a block that pays
-    /// it or spends a coin it locks, or a false positive.
+    /// it or spends a coin it locks, or a false positive. It scans [`SCAN_CHUNK`] blocks per call,
+    /// one call at a time per node URL in this process; any chunk that fails or does not complete
+    /// is an error.
     async fn touching(
         &self,
         script: &str,
         from: u64,
         to: u64,
     ) -> Result<Vec<String>, CustodyError> {
-        if from > to {
-            return Ok(Vec::new());
+        let mut found = Vec::new();
+        let mut start = from;
+        while start <= to {
+            let stop = start
+                .checked_add(SCAN_CHUNK - 1)
+                .map_or(to, |end| end.min(to));
+            let node = scan_exclusion(&self.link.rpc.url);
+            let one_at_a_time = node.lock().await;
+            let scanned: Scanned = self
+                .call(
+                    "scanblocks",
+                    json!(["start", [format!("raw({script})")], start, stop]),
+                    false,
+                )
+                .await?;
+            drop(one_at_a_time);
+            if !scanned.completed {
+                return Err(CustodyError::Decode {
+                    method: "scanblocks",
+                    detail: format!("the scan of heights {start} to {stop} did not complete"),
+                });
+            }
+            found.extend(scanned.relevant_blocks);
+            let Some(next) = stop.checked_add(1) else {
+                break;
+            };
+            start = next;
         }
-        let scanned: Scanned = self
-            .call(
-                "scanblocks",
-                json!(["start", [format!("raw({script})")], from, to]),
-                false,
-            )
-            .await?;
-        if !scanned.completed {
-            return Err(CustodyError::Decode {
-                method: "scanblocks",
-                detail: format!("the scan of heights {from} to {to} did not complete"),
-            });
-        }
-        Ok(scanned.relevant_blocks)
+        Ok(found)
     }
 
+    /// The block `hash`, read once per walk, and only while the node has it in the chain.
     async fn block<'a>(
         &self,
         hash: &str,
@@ -392,6 +422,12 @@ impl BitcoinNode {
             std::collections::btree_map::Entry::Occupied(slot) => Ok(slot.into_mut()),
             std::collections::btree_map::Entry::Vacant(slot) => {
                 let block: Block = self.call("getblock", json!([hash, 2]), false).await?;
+                if self.header(hash).await?.confirmations < 1 {
+                    return Err(CustodyError::Decode {
+                        method: "getblock",
+                        detail: format!("block {hash} left the chain during the read"),
+                    });
+                }
                 Ok(slot.insert(block))
             }
         }
@@ -403,10 +439,10 @@ impl BitcoinNode {
         txid: &str,
         script: &str,
         from: u64,
+        view: &View,
         blocks: &mut BTreeMap<String, Block>,
     ) -> Result<Option<u64>, CustodyError> {
-        let tip = self.block_count().await?;
-        for hash in self.touching(script, from, tip).await? {
+        for hash in self.touching(script, from, view.height).await? {
             let block = self.block(&hash, blocks).await?;
             if block.tx.iter().any(|tx| tx.txid == txid) {
                 return Ok(Some(block.height));
@@ -421,10 +457,10 @@ impl BitcoinNode {
         script: &str,
         from: u64,
         not: Option<&str>,
+        view: &View,
         blocks: &mut BTreeMap<String, Block>,
     ) -> Result<Option<Spender>, CustodyError> {
-        let tip = self.block_count().await?;
-        let Some(last) = tip.checked_sub(FINAL_CONFIRMATIONS - 1) else {
+        let Some(last) = view.height.checked_sub(FINAL_CONFIRMATIONS - 1) else {
             return Ok(None);
         };
         for hash in self.touching(script, from, last).await? {
@@ -494,6 +530,7 @@ impl BitcoinNode {
         &self,
         coin: &Outpoint,
         before: Option<&Before>,
+        view: &View,
         blocks: &mut BTreeMap<String, Block>,
     ) -> Result<Maker, CustodyError> {
         if let Some(WalletTx {
@@ -521,7 +558,7 @@ impl BitcoinNode {
                 });
             }
             if let Some(height) = self
-                .made_in_chain(&coin.txid, &b.script, from, blocks)
+                .made_in_chain(&coin.txid, &b.script, from, view, blocks)
                 .await?
             {
                 return Ok(Maker::Chain {
@@ -552,6 +589,7 @@ impl BitcoinNode {
         &self,
         coins: &[Outpoint],
         not: Option<&str>,
+        view: &View,
     ) -> Result<Vec<Spender>, CustodyError> {
         let mut blocks = BTreeMap::new();
         let mut spenders: Vec<Spender> = Vec::new();
@@ -574,10 +612,10 @@ impl BitcoinNode {
             if self.unspent_in_chain(&at).await? {
                 continue;
             }
-            match self.maker(&at, before.as_ref(), &mut blocks).await? {
+            match self.maker(&at, before.as_ref(), view, &mut blocks).await? {
                 Maker::Chain { from, script } => {
                     if let Some(s) = self
-                        .final_spender(&at, &script, from, not, &mut blocks)
+                        .final_spender(&at, &script, from, not, view, &mut blocks)
                         .await?
                         && !spenders.iter().any(|known| known.txid == s.txid)
                     {
@@ -614,6 +652,45 @@ impl BitcoinNode {
             }
         }
         Ok(spenders)
+    }
+
+    /// The status of `signed` under the chain view `view`.
+    async fn status_in(&self, signed: &Signed, view: &View) -> Result<Status, CustodyError> {
+        if let Some(hash) = self
+            .wallet_tx(&signed.txid)
+            .await?
+            .and_then(|w| w.blockhash)
+        {
+            let tx: NodeTx = self
+                .call("getrawtransaction", json!([signed.txid, 1, hash]), false)
+                .await?;
+            if tx.in_active_chain && tx.confirmations >= FINAL_CONFIRMATIONS {
+                let height = self.height_of(&hash).await?;
+                return Ok(Status::Final {
+                    txid: signed.txid.clone(),
+                    block: BlockRef { hash, height },
+                    network_fee: signed.fee,
+                });
+            }
+            if tx.in_active_chain && tx.confirmations >= 1 {
+                return Ok(Status::InFlight {
+                    txid: signed.txid.clone(),
+                    confirmations: tx.confirmations,
+                });
+            }
+        }
+        if self.in_mempool(&signed.txid).await? {
+            return Ok(Status::InFlight {
+                txid: signed.txid.clone(),
+                confirmations: 0,
+            });
+        }
+        let spenders = self.gone(&signed.inputs, Some(&signed.txid), view).await?;
+        if spenders.is_empty() {
+            Ok(Status::NotSent)
+        } else {
+            Ok(Status::Dead { spenders })
+        }
     }
 
     /// Whether the transaction `txid` pays every payment `attempt` makes: the same scripts and
@@ -969,56 +1046,42 @@ impl CustodyWrite for BitcoinNode {
     }
 
     async fn status(&self, signed: &Signed) -> Result<Status, CustodyError> {
-        self.index_synced().await?;
-        if let Some(hash) = self
-            .wallet_tx(&signed.txid)
-            .await?
-            .and_then(|w| w.blockhash)
-        {
-            let tx: NodeTx = self
-                .call("getrawtransaction", json!([signed.txid, 1, hash]), false)
-                .await?;
-            if tx.in_active_chain && tx.confirmations >= FINAL_CONFIRMATIONS {
-                let height = self.height_of(&hash).await?;
-                return Ok(Status::Final {
-                    txid: signed.txid.clone(),
-                    block: BlockRef { hash, height },
-                    network_fee: signed.fee,
-                });
-            }
-            if tx.in_active_chain && tx.confirmations >= 1 {
-                return Ok(Status::InFlight {
-                    txid: signed.txid.clone(),
-                    confirmations: tx.confirmations,
-                });
+        for _ in 0..VIEW_TRIES {
+            let view = self.pin().await?;
+            let read = self.status_in(signed, &view).await;
+            if self.unmoved(&view).await? {
+                return read;
             }
         }
-        if self.in_mempool(&signed.txid).await? {
-            return Ok(Status::InFlight {
-                txid: signed.txid.clone(),
-                confirmations: 0,
-            });
-        }
-        let spenders = self.gone(&signed.inputs, Some(&signed.txid)).await?;
-        if spenders.is_empty() {
-            Ok(Status::NotSent)
-        } else {
-            Ok(Status::Dead { spenders })
-        }
+        Err(moved("status"))
     }
 
     async fn attempts_final(
         &self,
         attempts: &[Signed],
     ) -> Result<Vec<(u32, Status)>, CustodyError> {
-        let mut out = Vec::new();
-        for a in attempts {
-            let status = self.status(a).await?;
-            if matches!(status, Status::Final { .. }) {
-                out.push((a.attempt, status));
+        for _ in 0..VIEW_TRIES {
+            let view = self.pin().await?;
+            let mut read = Ok(Vec::new());
+            for a in attempts {
+                match self.status_in(a, &view).await {
+                    Ok(status @ Status::Final { .. }) => {
+                        if let Ok(out) = &mut read {
+                            out.push((a.attempt, status));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        read = Err(e);
+                        break;
+                    }
+                }
+            }
+            if self.unmoved(&view).await? {
+                return read;
             }
         }
-        Ok(out)
+        Err(moved("attempts_final"))
     }
 
     async fn house(&self) -> Result<Address, CustodyError> {
@@ -1035,9 +1098,14 @@ impl CustodyWrite for BitcoinNode {
     }
 
     async fn spenders(&self, reserved: &Reserved) -> Result<Vec<Spender>, CustodyError> {
-        self.index_synced().await?;
-        match reserved {
-            Reserved::Outpoints(coins) => self.gone(coins, None).await,
+        let Reserved::Outpoints(coins) = reserved;
+        for _ in 0..VIEW_TRIES {
+            let view = self.pin().await?;
+            let read = self.gone(coins, None, &view).await;
+            if self.unmoved(&view).await? {
+                return read;
+            }
         }
+        Err(moved("spenders"))
     }
 }

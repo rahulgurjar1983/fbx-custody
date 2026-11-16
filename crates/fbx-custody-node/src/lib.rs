@@ -7,7 +7,7 @@
 
 mod write;
 
-pub use write::{FEE_RATE, SCAN_BLOCKS};
+pub use write::{FEE_RATE, SCAN_BLOCKS, SCAN_CHUNK};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -34,6 +34,14 @@ pub const FINAL_CONFIRMATIONS: u64 = 6;
 /// How long before a wallet's birth time Bitcoin Core's own rescan of it starts, in seconds: its
 /// `TIMESTAMP_WINDOW`. The wallet's birth height is the first block at or after that time.
 pub const BIRTH_WINDOW: u64 = 7200;
+
+/// The margin, in seconds, the birth check keeps below [`BIRTH_WINDOW`] for block times out of
+/// order: it reads one pruned block's time, not the running maximum Core's rescan uses.
+pub const BIRTH_MARGIN: u64 = 86_400;
+
+/// How many times a read under one chain view is made again when the tip moves during it, before
+/// it is an error.
+pub const VIEW_TRIES: usize = 3;
 
 /// How long one signing call may keep the wallet open, in seconds (spec 3a-3 section 10,
 /// decided 14).
@@ -443,6 +451,19 @@ struct Labelled {
     purpose: String,
 }
 
+/// The best block a read pinned, and its height.
+struct View {
+    hash: String,
+    height: u64,
+}
+
+fn moved(what: &'static str) -> CustodyError {
+    CustodyError::Decode {
+        method: what,
+        detail: format!("the tip moved during each of {VIEW_TRIES} reads; read again"),
+    }
+}
+
 const WALLET_NOT_FOUND: i64 = -18;
 const NO_SUCH_LABEL: i64 = -11;
 
@@ -593,8 +614,8 @@ impl BitcoinNode {
     }
 
     /// Refuses a wallet born below the node's `pruneheight`: one whose birth time, less
-    /// [`BIRTH_WINDOW`], is at or before the time of the newest pruned block, or that has no birth
-    /// time while the node has pruned blocks.
+    /// [`BIRTH_WINDOW`] and [`BIRTH_MARGIN`], is at or before the time of the newest pruned block,
+    /// or that has no birth time while the node has pruned blocks.
     async fn born_after_the_pruned_blocks(&self) -> Result<(), CustodyError> {
         let pruning: Pruning = self.call("getblockchaininfo", json!([]), false).await?;
         let Some(first_kept) = pruning.pruneheight.filter(|_| pruning.pruned) else {
@@ -616,14 +637,37 @@ impl BitcoinNode {
         let header: TipHeader = self
             .call("getblockheader", json!([hash, true]), false)
             .await?;
-        let rescan_from = birthtime.saturating_sub(BIRTH_WINDOW);
+        let rescan_from = birthtime
+            .saturating_sub(BIRTH_WINDOW)
+            .saturating_sub(BIRTH_MARGIN);
         if header.time >= rescan_from {
             return Err(CustodyError::Chain(format!(
-                "the node has pruned the blocks up to {newest_pruned}, whose time {} is at or after {wallet}'s birth time {birthtime} less {BIRTH_WINDOW} s",
+                "the node has pruned the blocks up to {newest_pruned}, whose time {} is at or after {wallet}'s birth time {birthtime} less {BIRTH_WINDOW} s and {BIRTH_MARGIN} s",
                 header.time
             )));
         }
         Ok(())
+    }
+
+    /// Starts a read under one chain view: the best block and its height, once the filter index is
+    /// synced and the wallet is still born after the pruned blocks.
+    async fn pin(&self) -> Result<View, CustodyError> {
+        let hash: String = self.call("getbestblockhash", json!([]), false).await?;
+        let header: Header = self
+            .call("getblockheader", json!([hash, true]), false)
+            .await?;
+        self.index_synced().await?;
+        self.born_after_the_pruned_blocks().await?;
+        Ok(View {
+            hash,
+            height: header.height,
+        })
+    }
+
+    /// Whether the best block is still the one `view` pinned.
+    async fn unmoved(&self, view: &View) -> Result<bool, CustodyError> {
+        let best: String = self.call("getbestblockhash", json!([]), false).await?;
+        Ok(best == view.hash)
     }
 
     /// Whether Bitcoin Core reports the wallet locked. It reads only once no signing call on the
@@ -860,6 +904,52 @@ fn count_identical(deposits: &mut [Deposit]) {
     }
 }
 
+impl BitcoinNode {
+    /// The origin of `deposit`, read from its block while the node has that block in the chain.
+    async fn origin_in(&self, deposit: &Deposit) -> Result<Vec<Address>, CustodyError> {
+        let header: Header = self
+            .call("getblockheader", json!([deposit.block.hash, true]), false)
+            .await?;
+        if header.confirmations < 1 {
+            return Err(CustodyError::Origin(format!(
+                "the deposit's block {} is not in the chain",
+                deposit.block.hash
+            )));
+        }
+        let txid = &deposit.identity.txid;
+        let spent: Spent = self
+            .call(
+                "getrawtransaction",
+                json!([txid, 2, deposit.block.hash]),
+                false,
+            )
+            .await?;
+        if spent.vin.is_empty() {
+            return Err(CustodyError::Origin(format!("{txid} has no input")));
+        }
+        let mut from = BTreeSet::new();
+        for (i, input) in spent.vin.into_iter().enumerate() {
+            if input.coinbase.is_some() {
+                return Err(CustodyError::Origin(format!(
+                    "input {i} of {txid} is a coinbase"
+                )));
+            }
+            let prevout = input.prevout.ok_or_else(|| {
+                CustodyError::Origin(format!(
+                    "the node gives no previous output for input {i} of {txid}"
+                ))
+            })?;
+            let address = prevout.script.address.ok_or_else(|| {
+                CustodyError::Origin(format!(
+                    "input {i} of {txid} spends a script with no address"
+                ))
+            })?;
+            from.insert(address);
+        }
+        Ok(from.into_iter().map(Address::new).collect())
+    }
+}
+
 impl Custody for BitcoinNode {
     fn network(&self) -> Network {
         self.network
@@ -998,39 +1088,15 @@ impl Custody for BitcoinNode {
     }
 
     async fn origin(&self, deposit: &Deposit) -> Result<Vec<Address>, CustodyError> {
-        let txid = &deposit.identity.txid;
-        let spent: Spent = self
-            .call(
-                "getrawtransaction",
-                json!([txid, 2, deposit.block.hash]),
-                false,
-            )
-            .await?;
-        if spent.vin.is_empty() {
-            return Err(CustodyError::Origin(format!("{txid} has no input")));
-        }
-        let mut from = BTreeSet::new();
-        for (i, input) in spent.vin.into_iter().enumerate() {
-            if input.coinbase.is_some() {
-                return Err(CustodyError::Origin(format!(
-                    "input {i} of {txid} is a coinbase"
-                )));
+        for _ in 0..VIEW_TRIES {
+            let view = self.pin().await?;
+            let read = self.origin_in(deposit).await;
+            if self.unmoved(&view).await? {
+                return read;
             }
-            let prevout = input.prevout.ok_or_else(|| {
-                CustodyError::Origin(format!(
-                    "the node gives no previous output for input {i} of {txid}"
-                ))
-            })?;
-            let address = prevout.script.address.ok_or_else(|| {
-                CustodyError::Origin(format!(
-                    "input {i} of {txid} spends a script with no address"
-                ))
-            })?;
-            from.insert(address);
         }
-        Ok(from.into_iter().map(Address::new).collect())
+        Err(moved("origin"))
     }
-
     async fn holdings(&self) -> Result<u64, CustodyError> {
         let balances: Balances = self.call("getbalances", json!([]), true).await?;
         let mut total = 0u64;
