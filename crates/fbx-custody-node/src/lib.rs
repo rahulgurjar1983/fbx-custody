@@ -31,6 +31,10 @@ pub const RPC_BOUND: Duration = Duration::from_secs(10);
 /// The confirmations that make a Bitcoin block final (spec 3, "Finality").
 pub const FINAL_CONFIRMATIONS: u64 = 6;
 
+/// How long before a wallet's birth time Bitcoin Core's own rescan of it starts, in seconds: its
+/// `TIMESTAMP_WINDOW`. The wallet's birth height is the first block at or after that time.
+pub const BIRTH_WINDOW: u64 = 7200;
+
 /// How long one signing call may keep the wallet open, in seconds (spec 3a-3 section 10,
 /// decided 14).
 pub const UNLOCK_SECONDS: u64 = 5;
@@ -352,6 +356,17 @@ struct ChainInfo {
 }
 
 #[derive(Deserialize)]
+struct Pruning {
+    pruned: bool,
+    pruneheight: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct Birth {
+    birthtime: Option<u64>,
+}
+
+#[derive(Deserialize)]
 struct Best {
     bestblockhash: String,
 }
@@ -518,9 +533,10 @@ impl BitcoinNode {
         node.network =
             chain_network(&info.chain, journal).ok_or(CustodyError::Chain(info.chain))?;
         let indexes: Value = node.call("getindexinfo", json!([]), false).await?;
-        if indexes.get("txindex").is_none() {
+        if indexes.get(write::FILTER_INDEX).is_none() {
             return Err(CustodyError::Chain(
-                "the node runs without -txindex, which the backend needs to place coins".to_owned(),
+                "the node runs without -blockfilterindex, which the backend needs to find spenders"
+                    .to_owned(),
             ));
         }
         let loaded: Vec<String> = node.call("listwallets", json!([]), false).await?;
@@ -572,7 +588,42 @@ impl BitcoinNode {
                 )));
             }
         }
+        node.born_after_the_pruned_blocks().await?;
         Ok(node)
+    }
+
+    /// Refuses a wallet born below the node's `pruneheight`: one whose birth time, less
+    /// [`BIRTH_WINDOW`], is at or before the time of the newest pruned block, or that has no birth
+    /// time while the node has pruned blocks.
+    async fn born_after_the_pruned_blocks(&self) -> Result<(), CustodyError> {
+        let pruning: Pruning = self.call("getblockchaininfo", json!([]), false).await?;
+        let Some(first_kept) = pruning.pruneheight.filter(|_| pruning.pruned) else {
+            return Ok(());
+        };
+        let Some(newest_pruned) = first_kept.checked_sub(1) else {
+            return Ok(());
+        };
+        let wallet = &self.link.rpc.wallet;
+        let birth: Birth = self.call("getwalletinfo", json!([]), true).await?;
+        let Some(birthtime) = birth.birthtime else {
+            return Err(CustodyError::Chain(format!(
+                "{wallet} has no birth time, and the node has pruned the blocks below {first_kept}"
+            )));
+        };
+        let hash: String = self
+            .call("getblockhash", json!([newest_pruned]), false)
+            .await?;
+        let header: TipHeader = self
+            .call("getblockheader", json!([hash, true]), false)
+            .await?;
+        let rescan_from = birthtime.saturating_sub(BIRTH_WINDOW);
+        if header.time >= rescan_from {
+            return Err(CustodyError::Chain(format!(
+                "the node has pruned the blocks up to {newest_pruned}, whose time {} is at or after {wallet}'s birth time {birthtime} less {BIRTH_WINDOW} s",
+                header.time
+            )));
+        }
+        Ok(())
     }
 
     /// Whether Bitcoin Core reports the wallet locked. It reads only once no signing call on the

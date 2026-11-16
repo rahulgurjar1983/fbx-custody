@@ -19,12 +19,14 @@ pub const FEE_RATE: u64 = 2;
 /// blocks, the watch window spec 3 sets for removals.
 pub const SCAN_BLOCKS: u64 = 1008;
 
+/// The name `getindexinfo` gives the BIP 158 basic block filter index.
+pub(crate) const FILTER_INDEX: &str = "basic block filter index";
+
 /// The most coins one `status` follows up a dead maker's inputs before it gives up with an error,
 /// never a wrong `NotSent`.
 const MAX_COINS_WALKED: usize = 256;
 
 const NOT_IN_WALLET: i64 = -5;
-const NO_SUCH_TX: i64 = -5;
 const ALREADY_IN_CHAIN: i64 = -27;
 const MISSING_INPUTS: i64 = -25;
 const REJECTED: i64 = -26;
@@ -64,6 +66,14 @@ struct Decoded {
 struct Input {
     txid: Option<String>,
     vout: Option<u32>,
+    prevout: Option<Prevout>,
+}
+
+#[derive(Deserialize)]
+struct Prevout {
+    height: u64,
+    #[serde(rename = "scriptPubKey")]
+    script: Script,
 }
 
 #[derive(Deserialize)]
@@ -82,6 +92,7 @@ struct Script {
 #[derive(Deserialize)]
 struct WalletTx {
     decoded: Option<Decoded>,
+    blockhash: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -103,12 +114,14 @@ struct NodeTx {
     decoded: Decoded,
     #[serde(default)]
     confirmations: u64,
-    blockhash: Option<String>,
+    #[serde(default)]
+    in_active_chain: bool,
 }
 
 #[derive(Deserialize)]
 struct Header {
     height: u64,
+    confirmations: i64,
 }
 
 #[derive(Deserialize)]
@@ -117,8 +130,43 @@ struct Index {
 }
 
 #[derive(Deserialize)]
-struct Indexes {
-    txindex: Option<Index>,
+struct Scanned {
+    relevant_blocks: Vec<String>,
+    completed: bool,
+}
+
+#[derive(Deserialize)]
+struct ChainTip {
+    height: u64,
+    hash: String,
+    branchlen: u64,
+    status: String,
+}
+
+#[derive(Deserialize)]
+struct BranchBlock {
+    tx: Vec<String>,
+    previousblockhash: Option<String>,
+}
+
+/// What a block off the chain says of one input of a transaction in it: the input's previous
+/// script, the height its maker had in that branch, and the height where the branch left the
+/// chain.
+#[derive(Clone)]
+struct Before {
+    script: String,
+    made: u64,
+    fork: u64,
+}
+
+/// Where the maker of a coin the walk follows is.
+enum Maker {
+    /// In the chain: a spender is looked for from height `from`, by the coin's `script`.
+    Chain { from: u64, script: String },
+    /// In the mempool: its inputs are followed.
+    Mempool { tx: Decoded },
+    /// Off the chain, in a branch that forks at `fork`: its inputs are followed.
+    Off { tx: Decoded, fork: u64 },
 }
 
 #[derive(Deserialize)]
@@ -153,6 +201,17 @@ fn inputs(method: &'static str, tx: &Decoded) -> Result<Vec<Outpoint>, CustodyEr
             }),
         })
         .collect()
+}
+
+fn output_script(tx: &Decoded, vout: u32) -> Result<String, CustodyError> {
+    usize::try_from(vout)
+        .ok()
+        .and_then(|i| tx.vout.get(i))
+        .map(|o| o.script.hex.clone())
+        .ok_or_else(|| CustodyError::Decode {
+            method: "gettransaction",
+            detail: format!("{} has no output {vout}", tx.txid),
+        })
 }
 
 fn outpoints(coins: &[Outpoint]) -> Value {
@@ -258,33 +317,24 @@ impl BitcoinNode {
         to_sats("gettransaction", out.value)
     }
 
-    async fn placed(&self, txid: &str) -> Result<Option<NodeTx>, CustodyError> {
-        match self
-            .call::<NodeTx>("getrawtransaction", json!([txid, 1]), false)
+    async fn header(&self, block: &str) -> Result<Header, CustodyError> {
+        self.call("getblockheader", json!([block, true]), false)
             .await
-        {
-            Ok(tx) => Ok(Some(tx)),
-            Err(CustodyError::Rpc { code, .. }) if code == NO_SUCH_TX => Ok(None),
-            Err(e) => Err(e),
-        }
     }
 
     async fn height_of(&self, block: &str) -> Result<u64, CustodyError> {
-        let header: Header = self
-            .call("getblockheader", json!([block, true]), false)
-            .await?;
-        Ok(header.height)
+        Ok(self.header(block).await?.height)
     }
 
     async fn index_synced(&self) -> Result<(), CustodyError> {
-        let indexes: Indexes = self.call("getindexinfo", json!([]), false).await?;
-        match indexes.txindex {
+        let indexes: BTreeMap<String, Index> = self.call("getindexinfo", json!([]), false).await?;
+        match indexes.get(FILTER_INDEX) {
             Some(Index { synced: true }) => Ok(()),
             Some(_) => Err(CustodyError::Chain(
-                "the node's transaction index is still catching up".to_owned(),
+                "the node's block filter index is still catching up".to_owned(),
             )),
             None => Err(CustodyError::Chain(
-                "the node runs without -txindex".to_owned(),
+                "the node runs without -blockfilterindex".to_owned(),
             )),
         }
     }
@@ -298,26 +348,87 @@ impl BitcoinNode {
         self.call("getblockcount", json!([]), false).await
     }
 
+    /// Whether the chain's coin set holds `coin` unspent, the mempool aside.
+    async fn unspent_in_chain(&self, coin: &Outpoint) -> Result<bool, CustodyError> {
+        let out: Value = self
+            .call("gettxout", json!([coin.txid, coin.vout, false]), false)
+            .await?;
+        Ok(!out.is_null())
+    }
+
+    /// The blocks from `from` to `to` whose BIP 158 basic filter holds `script`: a block that pays
+    /// it or spends a coin it locks, or a false positive.
+    async fn touching(
+        &self,
+        script: &str,
+        from: u64,
+        to: u64,
+    ) -> Result<Vec<String>, CustodyError> {
+        if from > to {
+            return Ok(Vec::new());
+        }
+        let scanned: Scanned = self
+            .call(
+                "scanblocks",
+                json!(["start", [format!("raw({script})")], from, to]),
+                false,
+            )
+            .await?;
+        if !scanned.completed {
+            return Err(CustodyError::Decode {
+                method: "scanblocks",
+                detail: format!("the scan of heights {from} to {to} did not complete"),
+            });
+        }
+        Ok(scanned.relevant_blocks)
+    }
+
+    async fn block<'a>(
+        &self,
+        hash: &str,
+        blocks: &'a mut BTreeMap<String, Block>,
+    ) -> Result<&'a Block, CustodyError> {
+        match blocks.entry(hash.to_owned()) {
+            std::collections::btree_map::Entry::Occupied(slot) => Ok(slot.into_mut()),
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                let block: Block = self.call("getblock", json!([hash, 2]), false).await?;
+                Ok(slot.insert(block))
+            }
+        }
+    }
+
+    /// The height of the block in the chain that holds `txid`, found by a script it pays.
+    async fn made_in_chain(
+        &self,
+        txid: &str,
+        script: &str,
+        from: u64,
+        blocks: &mut BTreeMap<String, Block>,
+    ) -> Result<Option<u64>, CustodyError> {
+        let tip = self.block_count().await?;
+        for hash in self.touching(script, from, tip).await? {
+            let block = self.block(&hash, blocks).await?;
+            if block.tx.iter().any(|tx| tx.txid == txid) {
+                return Ok(Some(block.height));
+            }
+        }
+        Ok(None)
+    }
+
     async fn final_spender(
         &self,
         coin: &Outpoint,
+        script: &str,
         from: u64,
         not: Option<&str>,
-        blocks: &mut BTreeMap<u64, Block>,
+        blocks: &mut BTreeMap<String, Block>,
     ) -> Result<Option<Spender>, CustodyError> {
         let tip = self.block_count().await?;
         let Some(last) = tip.checked_sub(FINAL_CONFIRMATIONS - 1) else {
             return Ok(None);
         };
-        for height in from..=last {
-            if let std::collections::btree_map::Entry::Vacant(slot) = blocks.entry(height) {
-                let hash: String = self.call("getblockhash", json!([height]), false).await?;
-                let block: Block = self.call("getblock", json!([hash, 2]), false).await?;
-                slot.insert(block);
-            }
-            let Some(block) = blocks.get(&height) else {
-                continue;
-            };
+        for hash in self.touching(script, from, last).await? {
+            let block = self.block(&hash, blocks).await?;
             for tx in &block.tx {
                 if Some(tx.txid.as_str()) != not
                     && tx
@@ -338,6 +449,105 @@ impl BitcoinNode {
         Ok(None)
     }
 
+    /// The transaction `txid` in a branch that left the chain, with each input's previous output,
+    /// and the height where its branch forks.
+    async fn off_chain(&self, txid: &str) -> Result<Option<(Decoded, u64)>, CustodyError> {
+        let tips: Vec<ChainTip> = self.call("getchaintips", json!([]), false).await?;
+        let mut read = BTreeSet::new();
+        for branch in tips
+            .iter()
+            .filter(|t| t.status == "valid-fork" || t.status == "invalid")
+        {
+            let fork = branch.height.checked_sub(branch.branchlen).ok_or_else(|| {
+                CustodyError::Decode {
+                    method: "getchaintips",
+                    detail: format!("the branch at {} is longer than its height", branch.hash),
+                }
+            })?;
+            let mut hash = branch.hash.clone();
+            for _ in 0..branch.branchlen {
+                if !read.insert(hash.clone()) {
+                    break;
+                }
+                let block: BranchBlock = self.call("getblock", json!([hash, 1]), false).await?;
+                if block.tx.iter().any(|t| t == txid) {
+                    let tx: NodeTx = self
+                        .call("getrawtransaction", json!([txid, 2, hash]), false)
+                        .await?;
+                    return Ok(Some((tx.decoded, fork)));
+                }
+                hash = block
+                    .previousblockhash
+                    .ok_or_else(|| CustodyError::Decode {
+                        method: "getblock",
+                        detail: format!("the branch block {hash} has no parent"),
+                    })?;
+            }
+        }
+        Ok(None)
+    }
+
+    /// Where the maker of `coin` is: a wallet transaction by the block the wallet names, if the
+    /// node has that block in the chain; an input of a block off the chain by its previous
+    /// script, above the branch's fork; then the mempool; then the branches that left the chain.
+    async fn maker(
+        &self,
+        coin: &Outpoint,
+        before: Option<&Before>,
+        blocks: &mut BTreeMap<String, Block>,
+    ) -> Result<Maker, CustodyError> {
+        if let Some(WalletTx {
+            decoded: Some(tx),
+            blockhash: Some(block),
+        }) = self.wallet_tx(&coin.txid).await?
+        {
+            let header = self.header(&block).await?;
+            if header.confirmations >= 1 {
+                return Ok(Maker::Chain {
+                    from: header.height,
+                    script: output_script(&tx, coin.vout)?,
+                });
+            }
+        }
+        if let Some(b) = before {
+            let from = b
+                .fork
+                .checked_add(1)
+                .ok_or_else(|| overflow("the fork's height"))?;
+            if b.made <= b.fork {
+                return Ok(Maker::Chain {
+                    from,
+                    script: b.script.clone(),
+                });
+            }
+            if let Some(height) = self
+                .made_in_chain(&coin.txid, &b.script, from, blocks)
+                .await?
+            {
+                return Ok(Maker::Chain {
+                    from: height,
+                    script: b.script.clone(),
+                });
+            }
+        }
+        if self.in_mempool(&coin.txid).await? {
+            let pooled: NodeTx = self
+                .call("getrawtransaction", json!([coin.txid, 1]), false)
+                .await?;
+            return Ok(Maker::Mempool { tx: pooled.decoded });
+        }
+        match self.off_chain(&coin.txid).await? {
+            Some((tx, fork)) => Ok(Maker::Off { tx, fork }),
+            None => Err(CustodyError::Decode {
+                method: "status",
+                detail: format!(
+                    "the node cannot place {}, which made a coin it needs",
+                    coin.txid
+                ),
+            }),
+        }
+    }
+
     async fn gone(
         &self,
         coins: &[Outpoint],
@@ -346,8 +556,9 @@ impl BitcoinNode {
         let mut blocks = BTreeMap::new();
         let mut spenders: Vec<Spender> = Vec::new();
         let mut seen = BTreeSet::new();
-        let mut frontier = coins.to_vec();
-        while let Some(at) = frontier.pop() {
+        let mut frontier: Vec<(Outpoint, Option<Before>)> =
+            coins.iter().map(|c| (c.clone(), None)).collect();
+        while let Some((at, before)) = frontier.pop() {
             if !seen.insert(at.clone()) {
                 continue;
             }
@@ -360,44 +571,54 @@ impl BitcoinNode {
                     ),
                 });
             }
-            let maker = self.placed(&at.txid).await?;
-            if let Some(NodeTx {
-                confirmations,
-                blockhash: Some(block),
-                ..
-            }) = &maker
-                && *confirmations >= 1
-            {
-                let from = self.height_of(block).await?;
-                if let Some(s) = self.final_spender(&at, from, not, &mut blocks).await?
-                    && !spenders.iter().any(|known| known.txid == s.txid)
-                {
-                    spenders.push(s);
-                }
+            if self.unspent_in_chain(&at).await? {
                 continue;
             }
-            let decoded = match maker {
-                Some(tx) => tx.decoded,
-                None => self
-                    .wallet_tx(&at.txid)
-                    .await?
-                    .and_then(|w| w.decoded)
-                    .ok_or_else(|| CustodyError::Decode {
-                        method: "status",
-                        detail: format!(
-                            "neither the node nor the wallet can place {}, which made a coin it needs",
-                            at.txid
-                        ),
-                    })?,
-            };
-            frontier.extend(inputs("getrawtransaction", &decoded)?);
+            match self.maker(&at, before.as_ref(), &mut blocks).await? {
+                Maker::Chain { from, script } => {
+                    if let Some(s) = self
+                        .final_spender(&at, &script, from, not, &mut blocks)
+                        .await?
+                        && !spenders.iter().any(|known| known.txid == s.txid)
+                    {
+                        spenders.push(s);
+                    }
+                }
+                Maker::Mempool { tx } => {
+                    frontier.extend(
+                        inputs("getrawtransaction", &tx)?
+                            .into_iter()
+                            .map(|c| (c, None)),
+                    );
+                }
+                Maker::Off { tx, fork } => {
+                    for (input, coin) in tx.vin.iter().zip(inputs("getrawtransaction", &tx)?) {
+                        let prevout =
+                            input.prevout.as_ref().ok_or_else(|| CustodyError::Decode {
+                                method: "getrawtransaction",
+                                detail: format!(
+                                    "the node gives no previous output for {}:{}, an input of {}",
+                                    coin.txid, coin.vout, tx.txid
+                                ),
+                            })?;
+                        frontier.push((
+                            coin,
+                            Some(Before {
+                                script: prevout.script.hex.clone(),
+                                made: prevout.height,
+                                fork,
+                            }),
+                        ));
+                    }
+                }
+            }
         }
         Ok(spenders)
     }
 
     /// Whether the transaction `txid` pays every payment `attempt` makes: the same scripts and
     /// amounts, change aside. A bump does; a cancel to the house does not.
-    async fn pays_like(&self, attempt: &Signed, txid: &str) -> Result<bool, CustodyError> {
+    async fn pays_like(&self, attempt: &Signed, spender: &Spender) -> Result<bool, CustodyError> {
         let ours = self.decode(&attempt.tx).await?;
         let change = attempt.change.and_then(|c| usize::try_from(c).ok());
         let payments: Vec<(&str, String)> = ours
@@ -407,9 +628,13 @@ impl BitcoinNode {
             .filter(|(i, _)| Some(*i) != change)
             .map(|(_, o)| (o.script.hex.as_str(), format!("{:.8}", o.value)))
             .collect();
-        let Some(theirs) = self.placed(txid).await? else {
-            return Ok(false);
-        };
+        let theirs: NodeTx = self
+            .call(
+                "getrawtransaction",
+                json!([spender.txid, 1, spender.block.hash]),
+                false,
+            )
+            .await?;
         let paid: Vec<(&str, String)> = theirs
             .decoded
             .vout
@@ -616,7 +841,7 @@ impl CustodyWrite for BitcoinNode {
                 }
                 Status::Dead { spenders } if left_out => {
                     for spender in &spenders {
-                        if self.pays_like(a, &spender.txid).await? {
+                        if self.pays_like(a, spender).await? {
                             return Err(refused(format!(
                                 "attempt {}'s coins went to {}, which pays its payee: the withdrawal has paid",
                                 a.attempt, spender.txid
@@ -745,29 +970,34 @@ impl CustodyWrite for BitcoinNode {
 
     async fn status(&self, signed: &Signed) -> Result<Status, CustodyError> {
         self.index_synced().await?;
-        if let Some(tx) = self.placed(&signed.txid).await? {
-            if let Some(hash) = tx.blockhash
-                && tx.confirmations >= 1
-            {
-                if tx.confirmations >= FINAL_CONFIRMATIONS {
-                    let height = self.height_of(&hash).await?;
-                    return Ok(Status::Final {
-                        txid: signed.txid.clone(),
-                        block: BlockRef { hash, height },
-                        network_fee: signed.fee,
-                    });
-                }
+        if let Some(hash) = self
+            .wallet_tx(&signed.txid)
+            .await?
+            .and_then(|w| w.blockhash)
+        {
+            let tx: NodeTx = self
+                .call("getrawtransaction", json!([signed.txid, 1, hash]), false)
+                .await?;
+            if tx.in_active_chain && tx.confirmations >= FINAL_CONFIRMATIONS {
+                let height = self.height_of(&hash).await?;
+                return Ok(Status::Final {
+                    txid: signed.txid.clone(),
+                    block: BlockRef { hash, height },
+                    network_fee: signed.fee,
+                });
+            }
+            if tx.in_active_chain && tx.confirmations >= 1 {
                 return Ok(Status::InFlight {
                     txid: signed.txid.clone(),
                     confirmations: tx.confirmations,
                 });
             }
-            if self.in_mempool(&signed.txid).await? {
-                return Ok(Status::InFlight {
-                    txid: signed.txid.clone(),
-                    confirmations: 0,
-                });
-            }
+        }
+        if self.in_mempool(&signed.txid).await? {
+            return Ok(Status::InFlight {
+                txid: signed.txid.clone(),
+                confirmations: 0,
+            });
         }
         let spenders = self.gone(&signed.inputs, Some(&signed.txid)).await?;
         if spenders.is_empty() {
