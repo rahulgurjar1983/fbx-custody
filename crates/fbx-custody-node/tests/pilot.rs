@@ -529,6 +529,23 @@ async fn an_open_wallet_is_locked_at_connect() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_test_backend_refuses_an_encrypted_wallet() {
+    let chain = Chain::start();
+    chain.encrypted_wallet("shared-name");
+    let pilot = chain
+        .pilot("shared-name", Journal::Test, PASSPHRASE)
+        .await
+        .expect("the pilot's backend connects");
+    let refused = BitcoinNode::connect(chain.rpc("shared-name")).await;
+    assert!(
+        matches!(&refused, Err(CustodyError::Wallet(text)) if text.contains("encrypted")),
+        "{:?}",
+        refused.err()
+    );
+    assert!(pilot.wallet_locked().await.expect("the lock reads"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_quarantine_outlives_every_backend() {
     let on_a = Chain::start();
     let on_b = Chain::start();
