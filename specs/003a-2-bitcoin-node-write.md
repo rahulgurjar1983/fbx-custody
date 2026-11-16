@@ -101,10 +101,16 @@ coin's script alone). The rules:
   `status` shows no scan. Until then the node URL stays unsettled: the next chunk first aborts and
   confirms again, and is an error if that fails. The backend aborts only after its own chunk ended
   so. While it holds the lock it starts no other scan, and the service's node runs no other
-  client's scans. "Scan already in progress" on a chunk's start is so another client's scan: an
-  error, and the backend does not abort it. A timeout, a dropped answer, "Scan already in progress"
+  client's scans. "Scan already in progress" on a chunk's start is so another client's scan, or a
+  late request of this process's own (below): an error either way, and the backend does not abort
+  it. A timeout, a dropped answer, "Scan already in progress"
   and a chunk whose `completed` is false (Core's answer for an aborted scan) are each an error,
-  never an empty set of spenders. Measured on 30.2 (2026-11-17): `scanblocks status` with no scan
+  never an empty set of spenders. The bound that remains: a `start` or an `abort` whose call ended
+  without an answer can still reach Core after the settling `status`, and so start a scan, or stop
+  a later one, out of order. A later chunk then meets "Scan already in progress" or `completed:
+  false`, which is an error the read's caller retries, never a verdict. Core's RPC carries no
+  request id that would let the backend tell such a late request apart, so this costs availability
+  only. Measured on 30.2 (2026-11-17): `scanblocks status` with no scan
   answers null, and with one running `{"progress": 0, "current_height": 0}`; a second `start`
   while one runs is -8 "Scan already in progress, use action "abort" or "status""; `abort` answers
   `true` when it stopped a scan, whose own answer is then `completed: false`, and `false` when none
