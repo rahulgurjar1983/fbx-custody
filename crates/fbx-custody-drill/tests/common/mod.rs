@@ -17,7 +17,8 @@ pub struct Chain {
 impl Chain {
     pub fn start() -> Self {
         let mut conf = Conf::default();
-        conf.args.push("-txindex=1");
+        conf.args
+            .extend(["-prune=550", "-fastprune", "-blockfilterindex=1"]);
         conf.wallet = Some("miner".to_owned());
         conf.tmpdir = Some(regtest_root());
         let node = Node::with_conf(
@@ -79,8 +80,8 @@ impl Chain {
         let tx: Value = self
             .node
             .client
-            .call("getrawtransaction", &[json!(txid), json!(true)])
-            .expect("the transaction");
+            .call("gettransaction", &[json!(txid)])
+            .expect("the miner's transaction");
         tx["blockhash"].as_str().expect("mined").to_owned()
     }
 

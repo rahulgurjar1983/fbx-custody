@@ -20,6 +20,7 @@ pub struct Chain {
 impl Chain {
     pub fn without_index() -> Self {
         let mut conf = Conf::default();
+        conf.args.extend(PRUNED);
         conf.wallet = Some("miner".to_owned());
         conf.tmpdir = Some(regtest_root());
         let node = Node::with_conf(
@@ -33,7 +34,8 @@ impl Chain {
 
     pub fn bare() -> Self {
         let mut conf = Conf::default();
-        conf.args.push("-txindex=1");
+        conf.args.extend(PRUNED);
+        conf.args.push("-blockfilterindex=1");
         conf.wallet = Some("miner".to_owned());
         conf.tmpdir = Some(regtest_root());
         let node = Node::with_conf(
@@ -47,7 +49,8 @@ impl Chain {
 
     pub fn start() -> Self {
         let mut conf = Conf::default();
-        conf.args.push("-txindex=1");
+        conf.args.extend(PRUNED);
+        conf.args.push("-blockfilterindex=1");
         conf.wallet = Some("miner".to_owned());
         conf.tmpdir = Some(regtest_root());
         let node = Node::with_conf(
@@ -64,6 +67,19 @@ impl Chain {
             info["version"],
             json!(300_200),
             "the tests run on Bitcoin Core 30.2"
+        );
+        let chain_info: Value = node
+            .client
+            .call("getblockchaininfo", &[])
+            .expect("the chain's info");
+        assert_eq!(chain_info["pruned"], json!(true), "the tests run pruned");
+        let indexes: Value = node
+            .client
+            .call("getindexinfo", &[])
+            .expect("the node's indexes");
+        assert!(
+            indexes.get("txindex").is_none() && indexes.get("basic block filter index").is_some(),
+            "the tests run with block filters and no transaction index: {indexes}"
         );
         let chain = Self { node };
         chain.mine(101);
@@ -303,6 +319,10 @@ impl Chain {
     }
 }
 
+pub const PRUNED: [&str; 2] = ["-prune=550", "-fastprune"];
+
+pub const BURY: usize = 500;
+
 pub const PASSPHRASE: &str = "fbx pilot test passphrase 3a-3";
 
 pub fn account(n: u8) -> AccountId {
@@ -468,6 +488,23 @@ impl Chain {
             .expect("signed");
         assert_eq!(signed["complete"], json!(true), "{signed}");
         self.send_raw(signed["hex"].as_str().expect("hex"))
+    }
+
+    pub fn prune_below(&self, height: u64) -> u64 {
+        let pruned: u64 = self
+            .node
+            .client
+            .call("pruneblockchain", &[json!(height)])
+            .expect("the node prunes");
+        let info: Value = self
+            .node
+            .client
+            .call("getblockchaininfo", &[])
+            .expect("the chain's info");
+        assert_eq!(info["pruned"], json!(true));
+        let first_kept = info["pruneheight"].as_u64().expect("a prune height");
+        assert_eq!(first_kept, pruned + 1);
+        first_kept
     }
 
     pub fn fund(&self, to: &str, coins: &[u64]) {

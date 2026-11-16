@@ -9,7 +9,7 @@ use fbx_custody_node::BitcoinNode;
 use serde_json::{Value, json};
 
 mod common;
-use common::{Chain, account};
+use common::{BURY, Chain, account};
 
 const COIN: u64 = 1_000_000;
 
@@ -867,25 +867,157 @@ async fn a_cancel_refuses_to_leave_out_an_attempt_whose_bump_is_mined() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_node_without_a_transaction_index_is_refused() {
+async fn a_node_without_a_block_filter_index_is_refused() {
     let chain = Chain::without_index();
-    let cookie = chain
-        .node
-        .params
-        .get_cookie_values()
-        .expect("the cookie reads")
-        .expect("a cookie");
-    let refused = BitcoinNode::connect(fbx_custody_node::Rpc {
-        url: chain.node.rpc_url(),
-        user: cookie.user,
-        password: cookie.password,
-        wallet: "fbx".to_owned(),
-    })
-    .await
-    .expect_err("the backend needs -txindex to place coins");
+    let refused = BitcoinNode::connect(chain.rpc("fbx"))
+        .await
+        .expect_err("the backend needs -blockfilterindex to find spenders");
     assert!(
-        matches!(refused, fbx_custody_api::CustodyError::Chain(ref why) if why.contains("txindex")),
+        matches!(refused, fbx_custody_api::CustodyError::Chain(ref why) if why.contains("-blockfilterindex")),
         "{refused:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wallet_born_before_the_pruned_blocks_is_refused() {
+    let (chain, custody) = funded(&[COIN]).await;
+    drop(custody);
+    chain.mine(BURY);
+    let first_kept = chain.prune_below(chain.tip() - 300);
+    assert!(first_kept > 1, "blocks are pruned");
+    let refused = BitcoinNode::connect(chain.rpc("fbx"))
+        .await
+        .expect_err("blocks since the wallet's birth are pruned");
+    assert!(
+        matches!(refused, fbx_custody_api::CustodyError::Chain(ref why) if why.contains("pruned")),
+        "{refused:?}"
+    );
+}
+
+fn block_height_of(wallet: &corepc_node::Client, txid: &str) -> u64 {
+    let tx: Value = wallet
+        .call("gettransaction", &[json!(txid)])
+        .expect("the wallet's transaction");
+    tx["blockheight"].as_u64().expect("in a block")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pruned_block_is_an_error_never_a_verdict() {
+    let (chain, custody) = funded(&[COIN, COIN]).await;
+    let a = send(&chain, &custody, 200_000, &[]).await;
+    custody.broadcast(&a).await.expect("sent");
+    chain.settle();
+    chain.mine(6);
+    assert!(matches!(
+        custody.status(&a).await.expect("a status"),
+        Status::Final { .. }
+    ));
+    let b = send(&chain, &custody, 200_000, &[]).await;
+    let k = chain.conflict(&chain.fbx(), &b.inputs);
+    let k_block = chain.mine_with(&[k]);
+    chain.mine(5);
+    assert!(is_dead(&custody.status(&b).await.expect("a status")));
+    let fbx = chain.fbx();
+    let mut needed = vec![block_height_of(&fbx, &a.txid), chain.height_of(&k_block)];
+    needed.extend(b.inputs.iter().map(|c| block_height_of(&fbx, &c.txid)));
+    chain.mine(BURY);
+    let first_kept = chain.prune_below(chain.tip() - 300);
+    assert!(
+        needed.iter().all(|h| *h < first_kept),
+        "{needed:?} are pruned below {first_kept}"
+    );
+    let final_one = custody.status(&a).await;
+    assert!(
+        final_one.is_err(),
+        "a final attempt's pruned block: {final_one:?}"
+    );
+    let dead_one = custody.status(&b).await;
+    assert!(
+        dead_one.is_err(),
+        "a spent coin's pruned maker: {dead_one:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unspent_coin_needs_no_block() {
+    let (chain, custody) = funded(&[COIN]).await;
+    let a = send(&chain, &custody, 200_000, &[]).await;
+    let fbx = chain.fbx();
+    let made: Vec<u64> = a
+        .inputs
+        .iter()
+        .map(|c| block_height_of(&fbx, &c.txid))
+        .collect();
+    chain.mine(BURY);
+    let first_kept = chain.prune_below(chain.tip() - 300);
+    assert!(
+        made.iter().all(|h| *h < first_kept),
+        "{made:?} below {first_kept}"
+    );
+    assert_eq!(
+        custody.status(&a).await.expect("a status"),
+        Status::NotSent,
+        "the coins are unspent, whatever blocks are pruned"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_double_spend_two_makers_up_is_found() {
+    let chain = Chain::start();
+    let custody = chain.backend().await;
+    let to = custody.address(account(1)).await.expect("an address");
+    let miner = chain.wallet("miner");
+    let made: Value = chain
+        .node
+        .client
+        .call("createwallet", &[json!("other")])
+        .expect("another wallet");
+    assert_eq!(made["name"], json!("other"));
+    let other = chain.wallet("other");
+    let theirs_address: String = other
+        .call("getnewaddress", &[])
+        .expect("an address of theirs");
+    let grandparent = chain.pay(&theirs_address, 3 * COIN);
+    let grandparent_tx: Value = miner
+        .call(
+            "gettransaction",
+            &[json!(grandparent), json!(false), json!(true)],
+        )
+        .expect("the grandparent");
+    let oldest: Vec<Outpoint> = grandparent_tx["decoded"]["vin"]
+        .as_array()
+        .expect("inputs")
+        .iter()
+        .map(common::outpoint)
+        .collect();
+    let grandparent_block = chain.mine_with(std::slice::from_ref(&grandparent));
+    let deposit: String = other
+        .call(
+            "sendtoaddress",
+            &[
+                json!(to.as_str()),
+                json!(bitcoin::Amount::from_sat(2 * COIN).to_btc()),
+            ],
+        )
+        .expect("they pay the backend");
+    chain.settle();
+    chain.mine_with(std::slice::from_ref(&deposit));
+    chain.mine(6);
+    let a = send(&chain, &custody, 300_000, &[]).await;
+    assert!(a.inputs.iter().all(|i| i.txid == deposit));
+    chain.replace(&grandparent_block);
+    let k = chain.conflict(&miner, &oldest);
+    chain.mine_with(std::slice::from_ref(&k));
+    chain.mine(6);
+    let ktxid: Value = chain
+        .node
+        .client
+        .call("decoderawtransaction", &[json!(k)])
+        .expect("decoded");
+    assert_eq!(
+        spenders(&custody.status(&a).await.expect("a status")),
+        vec![ktxid["txid"].as_str().expect("a txid").to_owned()],
+        "the double spend two makers up is found by outpoint"
     );
 }
 

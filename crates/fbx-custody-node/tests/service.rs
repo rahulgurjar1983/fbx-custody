@@ -10,7 +10,7 @@ use fbx_custody_api::{
 use serde_json::{Value, json};
 
 mod common;
-use common::{Chain, account, outpoint};
+use common::{BURY, Chain, account, outpoint};
 
 const COIN: u64 = 1_000_000;
 
@@ -381,4 +381,40 @@ async fn spenders_are_only_final_spends() {
         spenders(custody.spenders(&reserved).await.expect("spenders")),
         both
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pruned_block_is_an_error_for_origin_and_spenders() {
+    let chain = Chain::start();
+    let custody = chain.backend().await;
+    let to = custody.address(account(1)).await.expect("an address");
+    chain.fund(to.as_str(), &[COIN]);
+    let (found, _) = custody.deposits(None).await.expect("the feed reads");
+    let [deposit] = found.as_slice() else {
+        panic!("one deposit: {found:?}");
+    };
+    assert!(custody.origin(deposit).await.is_ok(), "its block is kept");
+    let unspent: Vec<Value> = chain
+        .fbx()
+        .call("listunspent", &[])
+        .expect("the backend's coins");
+    let coin = outpoint(&unspent[0]);
+    let spent = chain.spend_to(&chain.fbx(), &coin, &chain.miner_address().to_string());
+    chain.mine(6);
+    let reserved = Reserved::outpoints(vec![coin]);
+    let before = custody.spenders(&reserved).await.expect("spenders");
+    assert_eq!(
+        before.iter().map(|s| s.txid.clone()).collect::<Vec<_>>(),
+        vec![spent]
+    );
+    chain.mine(BURY);
+    let first_kept = chain.prune_below(chain.tip() - 300);
+    assert!(
+        deposit.block.height < first_kept && before[0].block.height < first_kept,
+        "both blocks are pruned below {first_kept}"
+    );
+    let origin = custody.origin(deposit).await;
+    assert!(origin.is_err(), "a pruned deposit block: {origin:?}");
+    let after = custody.spenders(&reserved).await;
+    assert!(after.is_err(), "a pruned maker's block: {after:?}");
 }
