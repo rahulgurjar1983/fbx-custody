@@ -521,7 +521,11 @@ impl CustodyWrite for BitcoinNode {
         if before.vsize == 0 {
             return Err(refused(format!("{} has no size", attempt.txid)));
         }
-        let rate = attempt.fee.div_ceil(before.vsize) + FEE_RATE;
+        let rate = attempt
+            .fee
+            .div_ceil(before.vsize)
+            .checked_add(FEE_RATE)
+            .ok_or_else(|| refused(format!("{}'s fee rate does not fit", attempt.txid)))?;
         let bumped: Bumped = self
             .signing(
                 "psbtbumpfee",
@@ -643,9 +647,13 @@ impl CustodyWrite for BitcoinNode {
                 .ok_or_else(|| overflow("the replaced fees"))?;
         }
         let count = u64::try_from(coins.len()).map_err(|_e| overflow("the coin count"))?;
-        let size = BYTES_OVERHEAD + BYTES_PER_OUTPUT + BYTES_PER_INPUT * count;
-        let fee = replaced
-            .checked_add(size * (FEE_RATE + 1))
+        let size = BYTES_PER_INPUT
+            .checked_mul(count)
+            .and_then(|inputs| inputs.checked_add(BYTES_OVERHEAD + BYTES_PER_OUTPUT))
+            .ok_or_else(|| overflow("the cancel's size"))?;
+        let fee = size
+            .checked_mul(FEE_RATE + 1)
+            .and_then(|rate| replaced.checked_add(rate))
             .ok_or_else(|| overflow("the cancel's fee"))?;
         let paid = total
             .checked_sub(fee)
