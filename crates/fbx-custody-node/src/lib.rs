@@ -11,7 +11,8 @@ pub use write::{FEE_RATE, SCAN_BLOCKS};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::{Arc, OnceLock, PoisonError, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, PoisonError};
 use std::time::Duration;
 
 use corepc_types::model::{TransactionCategory, TransactionItem};
@@ -112,8 +113,35 @@ struct Link {
 #[derive(Debug)]
 struct Pilot {
     passphrase: Arc<Passphrase>,
-    wallet: Arc<tokio::sync::Mutex<Mark>>,
+    wallet: Arc<Shared>,
     unlock_seconds: u64,
+    panic_after_open: AtomicBool,
+}
+
+/// What every backend in the process on one wallet name shares: the exclusion with its mark, and
+/// the count of calls waiting for it.
+#[derive(Debug)]
+struct Shared {
+    mark: Arc<tokio::sync::Mutex<Mark>>,
+    waiting: tokio::sync::watch::Sender<usize>,
+}
+
+impl Shared {
+    /// Waits for the exclusion, counted among the waiting calls until it has it or gives up.
+    async fn take(&self) -> tokio::sync::OwnedMutexGuard<Mark> {
+        self.waiting.send_modify(|n| *n = n.saturating_add(1));
+        let _counted = Waiting(&self.waiting);
+        Arc::clone(&self.mark).lock_owned().await
+    }
+}
+
+/// One call counted as waiting for the exclusion; dropping it uncounts the call.
+struct Waiting<'a>(&'a tokio::sync::watch::Sender<usize>);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n = n.saturating_sub(1));
+    }
 }
 
 /// What the wallet's exclusion guards: the nodes, by the link that reached each, on which the
@@ -155,7 +183,7 @@ impl Mark {
     }
 }
 
-type Registry = BTreeMap<String, Weak<tokio::sync::Mutex<Mark>>>;
+type Registry = BTreeMap<String, Arc<Shared>>;
 
 fn registry() -> &'static std::sync::Mutex<Registry> {
     static WALLETS: OnceLock<std::sync::Mutex<Registry>> = OnceLock::new();
@@ -163,16 +191,24 @@ fn registry() -> &'static std::sync::Mutex<Registry> {
 }
 
 /// The one exclusion of every backend in this process on the wallet `name`, compared case by
-/// case, whatever the RPC URL. A name no backend holds any more is forgotten.
-fn wallet_exclusion(name: &str) -> Arc<tokio::sync::Mutex<Mark>> {
+/// case, whatever the RPC URL. The registry holds it strongly, and forgets a name only when no
+/// backend or call holds it and no node is quarantined on it.
+fn wallet_exclusion(name: &str) -> Arc<Shared> {
     let mut wallets = registry().lock().unwrap_or_else(PoisonError::into_inner);
-    wallets.retain(|_, held| held.strong_count() > 0);
-    if let Some(live) = wallets.get(name).and_then(Weak::upgrade) {
-        return live;
-    }
-    let made = Arc::new(tokio::sync::Mutex::new(Mark::default()));
-    wallets.insert(name.to_owned(), Arc::downgrade(&made));
-    made
+    wallets.retain(|_, shared| {
+        Arc::strong_count(shared) > 1
+            || Arc::strong_count(&shared.mark) > 1
+            || shared
+                .mark
+                .try_lock()
+                .map_or(true, |mark| !mark.quarantined.is_empty())
+    });
+    Arc::clone(wallets.entry(name.to_owned()).or_insert_with(|| {
+        Arc::new(Shared {
+            mark: Arc::new(tokio::sync::Mutex::new(Mark::default())),
+            waiting: tokio::sync::watch::Sender::new(0),
+        })
+    }))
 }
 
 /// Locks the wallet and confirms Bitcoin Core reports it locked.
@@ -202,6 +238,7 @@ async fn open_call_lock(
     link: Link,
     passphrase: Arc<Passphrase>,
     unlock_seconds: u64,
+    panic_after_open: bool,
     method: &'static str,
     params: Value,
 ) -> Opened {
@@ -219,6 +256,10 @@ async fn open_call_lock(
             locked: lock_and_confirm(&link).await,
         };
     }
+    assert!(
+        !panic_after_open,
+        "the test-util hook ends the opening task with the wallet open"
+    );
     let calling = link.clone();
     let answer = tokio::spawn(async move { calling.call::<Value>(method, params, true).await })
         .await
@@ -243,6 +284,7 @@ async fn supervise(
     link: Link,
     passphrase: Arc<Passphrase>,
     unlock_seconds: u64,
+    panic_after_open: bool,
     mut mark: tokio::sync::OwnedMutexGuard<Mark>,
     method: &'static str,
     params: Value,
@@ -254,6 +296,7 @@ async fn supervise(
         link.clone(),
         passphrase,
         unlock_seconds,
+        panic_after_open,
         method,
         params,
     ));
@@ -403,20 +446,27 @@ impl BitcoinNode {
         Self::open(rpc, journal, Some((passphrase, UNLOCK_SECONDS))).await
     }
 
-    /// As [`BitcoinNode::connect_pilot`], with a shorter unlock timeout for tests: the
-    /// `walletpassphrase` timeout and the hold after a failed opening both become
-    /// `unlock_seconds`, from 1 to [`UNLOCK_SECONDS`].
+    /// As [`BitcoinNode::connect_pilot`], with a shorter unlock timeout, for tests only (the
+    /// `test-util` feature): the `walletpassphrase` timeout and the hold after a failed opening
+    /// both become `unlock_seconds`, from 1 to [`UNLOCK_SECONDS`], and never shorter than
+    /// [`UNLOCK_SECONDS`] on a mainnet journal.
     ///
     /// # Errors
     ///
-    /// As [`BitcoinNode::connect_pilot`], and refuses an `unlock_seconds` outside 1 to
-    /// [`UNLOCK_SECONDS`].
+    /// As [`BitcoinNode::connect_pilot`], and refuses, before it reaches the node, an
+    /// `unlock_seconds` outside 1 to [`UNLOCK_SECONDS`] or under it on a mainnet journal.
+    #[cfg(feature = "test-util")]
     pub async fn connect_pilot_with_unlock(
         rpc: Rpc,
         journal: Journal,
         passphrase: Passphrase,
         unlock_seconds: u64,
     ) -> Result<Self, CustodyError> {
+        if journal == Journal::Mainnet && unlock_seconds != UNLOCK_SECONDS {
+            return Err(CustodyError::Wallet(format!(
+                "a mainnet journal keeps the {UNLOCK_SECONDS} s unlock timeout, not {unlock_seconds} s"
+            )));
+        }
         if !(1..=UNLOCK_SECONDS).contains(&unlock_seconds) {
             return Err(CustodyError::Wallet(format!(
                 "an unlock timeout of {unlock_seconds} s is outside 1 to {UNLOCK_SECONDS} s"
@@ -441,6 +491,7 @@ impl BitcoinNode {
             passphrase: Arc::new(passphrase),
             wallet: wallet_exclusion(&rpc.wallet),
             unlock_seconds,
+            panic_after_open: AtomicBool::new(false),
         });
         let mut node = Self {
             link: Link { http, rpc },
@@ -493,7 +544,7 @@ impl BitcoinNode {
                     node.link.rpc.wallet
                 )));
             }
-            let mut mark = pilot.wallet.lock().await;
+            let mut mark = pilot.wallet.take().await;
             mark.quarantine(&node.link);
             lock_and_confirm(&node.link).await?;
             mark.clear(&node.link);
@@ -509,11 +560,35 @@ impl BitcoinNode {
     /// Fails if the node cannot be reached or its answer does not decode.
     pub async fn wallet_locked(&self) -> Result<bool, CustodyError> {
         let _held = match &self.pilot {
-            Some(pilot) => Some(pilot.wallet.lock().await),
+            Some(pilot) => Some(pilot.wallet.take().await),
             None => None,
         };
         let rules: WalletRules = self.call("getwalletinfo", json!([]), true).await?;
         Ok(rules.unlocked_until == Some(0))
+    }
+
+    /// Makes the next opening's task panic once the wallet is open, for tests only (the
+    /// `test-util` feature): the task ends without locking it, as a crash would.
+    #[cfg(feature = "test-util")]
+    pub fn panic_in_next_opening_for_test(&self) {
+        if let Some(pilot) = &self.pilot {
+            pilot.panic_after_open.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Returns once at least `calls` calls in this process wait for this wallet's exclusion, for
+    /// tests only (the `test-util` feature), so a test proves a call is pending without sleeping.
+    #[cfg(feature = "test-util")]
+    pub async fn wait_for_waiting_for_test(&self, calls: usize) {
+        let Some(pilot) = &self.pilot else {
+            return;
+        };
+        let mut seen = pilot.wallet.waiting.subscribe();
+        while *seen.borrow_and_update() < calls {
+            if seen.changed().await.is_err() {
+                return;
+            }
+        }
     }
 
     /// Runs one wallet call that needs the keys: a signature, or Bitcoin Core's `psbtbumpfee`,
@@ -529,11 +604,12 @@ impl BitcoinNode {
         let Some(pilot) = &self.pilot else {
             return self.call(method, params, true).await;
         };
-        let mark = Arc::clone(&pilot.wallet).lock_owned().await;
+        let mark = pilot.wallet.take().await;
         let supervisor = tokio::spawn(supervise(
             self.link.clone(),
             Arc::clone(&pilot.passphrase),
             pilot.unlock_seconds,
+            pilot.panic_after_open.swap(false, Ordering::SeqCst),
             mark,
             method,
             params,
