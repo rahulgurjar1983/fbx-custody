@@ -58,6 +58,7 @@ async fn in_chain_detects_a_deep_reorg() {
 #[tokio::test]
 async fn provider_disagreement_pauses_the_rail() {
     let (node, proxy, pair) = setup().await;
+    assert!(pair.paused());
     pair.startup().await.unwrap();
     proxy.set(Fault::Rewrite("eth_blockNumber", serde_json::json!("0x2")));
     assert_eq!(pair.final_height().await.unwrap().height, 0);
@@ -66,6 +67,13 @@ async fn provider_disagreement_pauses_the_rail() {
     assert!(matches!(
         pair.startup().await,
         Err(PairError::Disagreement { .. })
+    ));
+    assert!(pair.paused());
+    assert!(matches!(
+        pair.final_height().await,
+        Err(PairError::Disagreement {
+            method: "eth_chainId"
+        })
     ));
     assert!(pair.paused());
     proxy.set(Fault::None);
@@ -230,6 +238,31 @@ async fn unresolved_disagreement_survives_unrelated_reads() {
         pair.final_height().await,
         Err(PairError::Disagreement { .. })
     ));
+    assert!(pair.paused());
+    proxy.set(Fault::None);
+    pair.final_height().await.unwrap();
+    assert!(!pair.paused());
+    let second = rpc(
+        node.rpc().url(),
+        "eth_getBlockByNumber",
+        serde_json::json!(["0x2", false]),
+    )
+    .await;
+    let second_hash = second["hash"].as_str().unwrap().to_owned();
+    let mut wrong = second.clone();
+    wrong["hash"] = serde_json::json!(format!("0x{}", "cd".repeat(32)));
+    proxy.set(Fault::Hold("eth_blockNumber"));
+    let (in_flight, failed) = tokio::join!(pair.final_height(), async {
+        while proxy.held() == 0 {
+            tokio::task::yield_now().await;
+        }
+        proxy.set(Fault::RewriteTag("0x2", wrong));
+        let failed = pair.in_chain(2, &second_hash).await;
+        proxy.release();
+        failed
+    });
+    assert!(matches!(failed, Err(PairError::Disagreement { .. })));
+    assert!(matches!(in_flight, Err(PairError::Paused)));
     assert!(pair.paused());
     proxy.set(Fault::None);
     pair.final_height().await.unwrap();

@@ -6,7 +6,7 @@ use std::{
     net::{TcpListener, TcpStream},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::Duration,
@@ -16,6 +16,7 @@ use std::{
 pub enum Fault {
     None,
     Delay(&'static str, Duration),
+    Hold(&'static str),
     Drop(&'static str),
     Rewrite(&'static str, Value),
     Stale(Value),
@@ -26,6 +27,8 @@ pub struct Proxy {
     url: String,
     stop: Arc<AtomicBool>,
     fault: Arc<Mutex<Fault>>,
+    held: Arc<AtomicUsize>,
+    release: Arc<AtomicBool>,
 }
 
 impl Proxy {
@@ -38,18 +41,30 @@ impl Proxy {
         let upstream = upstream.trim_start_matches("http://").to_owned();
         let thread_stop = Arc::clone(&stop);
         let thread_fault = Arc::clone(&fault);
+        let held = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(AtomicBool::new(false));
+        let thread_held = Arc::clone(&held);
+        let thread_release = Arc::clone(&release);
         thread::spawn(move || {
             while !thread_stop.load(Ordering::SeqCst) {
                 if let Ok((stream, _)) = listener.accept() {
                     let fault = Arc::clone(&thread_fault);
                     let upstream = upstream.clone();
-                    thread::spawn(move || serve(stream, &upstream, &fault));
+                    let held = Arc::clone(&thread_held);
+                    let release = Arc::clone(&thread_release);
+                    thread::spawn(move || serve(stream, &upstream, &fault, &held, &release));
                 } else {
                     thread::sleep(Duration::from_millis(5));
                 }
             }
         });
-        Self { url, stop, fault }
+        Self {
+            url,
+            stop,
+            fault,
+            held,
+            release,
+        }
     }
     pub fn url(&self) -> String {
         self.url.clone()
@@ -57,10 +72,17 @@ impl Proxy {
     pub fn set(&self, fault: Fault) {
         *self.fault.lock().unwrap() = fault;
     }
+    pub fn held(&self) -> usize {
+        self.held.load(Ordering::SeqCst)
+    }
+    pub fn release(&self) {
+        self.release.store(true, Ordering::SeqCst);
+    }
 }
 impl Drop for Proxy {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.release.store(true, Ordering::SeqCst);
     }
 }
 
@@ -91,7 +113,13 @@ fn read_message(stream: &mut TcpStream) -> Vec<u8> {
     }
     bytes
 }
-fn serve(mut stream: TcpStream, upstream: &str, fault: &Mutex<Fault>) {
+fn serve(
+    mut stream: TcpStream,
+    upstream: &str,
+    fault: &Mutex<Fault>,
+    held: &AtomicUsize,
+    release: &AtomicBool,
+) {
     let request = read_message(&mut stream);
     let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
         return;
@@ -102,6 +130,12 @@ fn serve(mut stream: TcpStream, upstream: &str, fault: &Mutex<Fault>) {
     match &action {
         Fault::Drop(m) if *m == method => return,
         Fault::Delay(m, duration) if *m == method => thread::sleep(*duration),
+        Fault::Hold(m) if *m == method => {
+            held.fetch_add(1, Ordering::SeqCst);
+            while !release.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
         Fault::Stale(value) if method == "eth_getBlockByNumber" && body["params"][0] != "0x0" => {
             let body =
                 serde_json::json!({"jsonrpc":"2.0", "id":body["id"], "result":value}).to_string();
