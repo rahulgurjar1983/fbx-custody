@@ -629,7 +629,7 @@ that needs it fails naming it when it is missing, as node tests do for `BITCOIND
 decides in the exchange's place. Four test tools change no decision: a pass-through proxy between
 the service and the exchange that holds or drops one chosen answer; a TCP proxy in front of
 bitcoind's RPC port that holds one chosen request and releases it later (bitcoind decides every
-answer); the injected clock; and the library's stop point, which ends a pass after a numbered
+answer, except that one test of 3a-2 marks a real `scanblocks` answer incomplete); the injected clock; and the library's stop point, which ends a pass after a numbered
 point of 6d. Explorers in tests are a second regtest node behind Esplora's three routes; price
 sources are a local server replaying recorded Kraken and Coinbase bodies. No test sleeps to wait:
 it polls for the record or block it needs. Seeds are pinned. A row marked "blocked" names what it

@@ -82,19 +82,34 @@ coin's script alone). The rules:
   verdict. Inside a read the final blocks are those 6 or more deep under the pinned tip, and each
   block `scanblocks` names is checked in the chain (`getblockheader`, confirmations 1 or more)
   before its transactions count. This closes the race between the wallet read and the mempool read
-  of `status`. A transaction leaves the mempool for a block only when a block is connected, and that
-  moves the tip. So when the tip has not moved, no block was mined between the two reads, and an
-  attempt seen in neither was in neither. The one way back to the same tip is `invalidateblock`
-  then `reconsiderblock`, which the runbook forbids on the service's node (spec 3a-3 section 10,
-  for the owner point 12).
+  of `status` when the attempt is mined. Its inclusion in a block connects a block, which moves the
+  tip, and the pin catches that; a different block at the same height moves it too, since the hash
+  changes. Eviction, expiry and replacement can take a transaction out of the mempool with no tip
+  change. Then `NotSent` is the node's honest current view: the attempt is in no block and not in
+  the mempool, and the final-spender walk reads chain state only, so no such departure gives a
+  false `Dead` or `Final`. The one way back to the same tip is `invalidateblock` then
+  `reconsiderblock`, which the runbook forbids on the service's node (spec 3a-3 section 10, for the
+  owner point 12).
 - `origin` refuses a deposit whose block is not in the chain under its pinned tip
   (`getblockheader`): an `Origin` error, never the inputs of a block that left the chain.
 - `scanblocks` runs in chunks of `SCAN_CHUNK` (1,000) blocks, each its own call with start and stop
   heights, each under the 10 s `RPC_BOUND`. Core runs one scan at a time, so one lock per node URL,
-  shared by the whole process, lets one chunk run at a time. "Scan already in progress", a timeout,
-  a dropped answer and a chunk whose `completed` is false are each an error, never an empty set of
-  spenders. The chunk size is a first guess. It is measured on the pilot's node once its sync is
-  done (Rahul measures it); a chunk that passes `RPC_BOUND` there means a smaller one.
+  shared by the whole process, lets one chunk run at a time. A chunk runs in a task of its own that
+  holds the lock, so a caller that gives up stops nothing. When a chunk's call ends without an
+  answer (a timeout, or a dropped answer), Core may still be scanning. So the task, still holding
+  the lock, sends `scanblocks abort`, then `scanblocks status`, and releases the lock only once
+  `status` shows no scan. Until then the node URL stays unsettled: the next chunk first aborts and
+  confirms again, and is an error if that fails. The backend aborts only after its own chunk ended
+  so. While it holds the lock it starts no other scan, and the service's node runs no other
+  client's scans. "Scan already in progress" on a chunk's start is so another client's scan: an
+  error, and the backend does not abort it. A timeout, a dropped answer, "Scan already in progress"
+  and a chunk whose `completed` is false (Core's answer for an aborted scan) are each an error,
+  never an empty set of spenders. Measured on 30.2 (2026-11-17): `scanblocks status` with no scan
+  answers null, and with one running `{"progress": 0, "current_height": 0}`; a second `start`
+  while one runs is -8 "Scan already in progress, use action "abort" or "status""; `abort` answers
+  `true` when it stopped a scan, whose own answer is then `completed: false`, and `false` when none
+  ran. The chunk size is a first guess. It is measured on the pilot's node before launch, once its
+  sync is done (Rahul measures it); a chunk that passes `RPC_BOUND` there means a smaller one.
 - Without the index, `getrawtransaction` places a transaction only in the mempool, or in a block it
   is told. Measured on 30.2: without a block, a confirmed transaction is -5 "No such mempool
   transaction". With its block it answers, with `prevout` at verbosity 2, also for a block off the
@@ -149,15 +164,18 @@ Every test runs on a pruned node with `-blockfilterindex` and no `-txindex`. The
 | A final attempt whose block is replaced is `InFlight` or `NotSent` again, never `Final` | `a_replaced_final_attempt_is_not_final` |
 | A double spend of the input of an outside maker's own outside maker, both of which leave the chain, is found, and the attempt is `Dead` with it as its proof | `a_double_spend_two_makers_up_is_found` |
 | The backend refuses a node without `-blockfilterindex` | `a_node_without_a_block_filter_index_is_refused` |
-| The backend refuses a wallet born before the node's pruned blocks | `a_wallet_born_before_the_pruned_blocks_is_refused` |
+| The backend refuses a wallet born before the node's pruned blocks, the node's time set by `setmocktime` so the pruned blocks' times are known | `a_wallet_born_before_the_pruned_blocks_is_refused` |
 | Once a block `status` needs is pruned, `status` is an error naming the call and Core's "Block not available", never `NotSent` and never `Dead`: a final attempt's own block (`getrawtransaction`), and the maker's block of a coin a final conflict spent (`getblock`). The birth check refuses such a read first, so the test prunes while the read waits at the node RPC proxy: the call held, the blocks pruned, the call released, after the check passed | `a_pruned_block_is_an_error_never_a_verdict` |
 | A never-broadcast attempt whose coins are unspent is `NotSent` with their blocks pruned: the UTXO set says so, not a missing block (pruned while `gettxout` waits at the proxy) | `an_unspent_coin_needs_no_block` |
-| A backend connected before its wallet's blocks were pruned refuses its next `status` | `a_backend_refuses_once_its_wallets_blocks_are_pruned` |
+| A backend connected before its wallet's blocks were pruned refuses its next `status`, the node's time set by `setmocktime` | `a_backend_refuses_once_its_wallets_blocks_are_pruned` |
 | With block times set by `setmocktime`, a wallet born less than two hours and a day after the newest pruned block's time is refused, and one born more is taken. A pruned block whose time is later than the newest pruned block's (times out of order) is inside the margin: the wallet born two hours after it is refused | `the_birth_check_keeps_a_day_of_margin`, `a_pruned_block_out_of_time_order_is_inside_the_margin` |
 | A block mined between the wallet read and the mempool read of `status` (the node RPC proxy holds `getrawmempool`, the test mines, then releases it) gives `InFlight` with 1 confirmation, never `NotSent` | `a_send_mined_during_status_is_not_reported_not_sent` |
 | A final conflict's block replaced while `status` reads it (the proxy holds `getblock`) gives no `Dead`: the read is made again, and the attempt is `NotSent` | `a_reorg_during_a_scan_gives_no_false_dead` |
 | A tip that moves during each of `VIEW_TRIES` reads (the proxy lets one `getrawmempool` through per block mined) is an error, never a verdict | `a_chain_that_keeps_moving_is_an_error_not_a_verdict` |
 | A spender in the last of several `SCAN_CHUNK` chunks is found, with one `scanblocks` call per chunk; the last chunk dropped unanswered (by the proxy) is an error, never an empty set | `a_scan_in_chunks_finds_a_spender_in_the_last_chunk`, `a_dropped_scan_chunk_is_an_error` |
+| After a dropped chunk the backend sends `scanblocks abort` and then `scanblocks status` before it lets the next scan start, and the next read finds the spender | `a_dropped_scan_chunk_is_aborted_before_the_next_read` |
+| A `scanblocks` answer with `completed` false is an error, never an empty set (the proxy marks one real answer incomplete, as Core marks an aborted scan's: a scan of 1,000 regtest blocks ends too fast to abort on cue) | `an_incomplete_scan_is_an_error` |
+| A different block at the same height that replaces the tip while `status` reads (the proxy holds the read's closing `getbestblockhash`; the test invalidates the tip and mines another) makes the read run again: no verdict from the old view | `a_same_height_reorg_during_a_read_is_read_again` |
 
 The exchange-side records (`kind`, a failure keyed by occurrence and its reversal, including fail,
 reverse, fail, reverse) are tested with the records in the format that brings spec 3's kinds.
