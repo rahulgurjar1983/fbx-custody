@@ -1,9 +1,9 @@
 //! The node RPC proxy (spec 3a-3 section 9): a pass-through HTTP proxy in front of a real
 //! bitcoind's RPC port. It forwards every request to bitcoind unchanged and decides nothing; a test
-//! can hold a named method until it releases it, or drop it unanswered, and wait for each request
-//! to arrive or be answered.
+//! can hold a named method until it releases it or lets one request of it through, or drop it
+//! unanswered, and wait for each request to arrive or be answered.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -33,6 +33,7 @@ pub struct Event {
 struct State {
     events: Vec<Event>,
     held: BTreeSet<String>,
+    turns: BTreeMap<String, usize>,
     dropped: BTreeSet<String>,
 }
 
@@ -54,6 +55,26 @@ impl Shared {
                 at: Instant::now(),
             });
         self.changed.notify_waiters();
+    }
+
+    async fn take_turn(&self, method: &str) {
+        loop {
+            let mut changed = pin!(self.changed.notified());
+            changed.as_mut().enable();
+            {
+                let mut state = self.state.lock().expect("the proxy state");
+                if !state.held.contains(method) {
+                    return;
+                }
+                if let Some(turns) = state.turns.get_mut(method)
+                    && *turns > 0
+                {
+                    *turns -= 1;
+                    return;
+                }
+            }
+            changed.await;
+        }
     }
 
     async fn until(&self, done: impl Fn(&State) -> bool) {
@@ -119,6 +140,18 @@ impl Proxy {
             .expect("the proxy state")
             .held
             .remove(method);
+        self.shared.changed.notify_waiters();
+    }
+
+    pub fn let_through(&self, method: &str) {
+        *self
+            .shared
+            .state
+            .lock()
+            .expect("the proxy state")
+            .turns
+            .entry(method.to_owned())
+            .or_insert(0) += 1;
         self.shared.changed.notify_waiters();
     }
 
@@ -218,7 +251,7 @@ async fn serve(stream: TcpStream, target: String, http: reqwest::Client, shared:
         let call: Value = serde_json::from_slice(&body).expect("a JSON-RPC request");
         let method = call["method"].as_str().expect("a method").to_owned();
         shared.record(&method, Step::Arrived);
-        shared.until(|state| !state.held.contains(&method)).await;
+        shared.take_turn(&method).await;
         if shared
             .state
             .lock()

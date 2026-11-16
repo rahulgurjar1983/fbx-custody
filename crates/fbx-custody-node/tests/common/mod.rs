@@ -323,6 +323,8 @@ pub const PRUNED: [&str; 2] = ["-prune=550", "-fastprune"];
 
 pub const BURY: usize = 500;
 
+pub const DAY: u64 = 86_400;
+
 pub const PASSPHRASE: &str = "fbx pilot test passphrase 3a-3";
 
 pub fn account(n: u8) -> AccountId {
@@ -488,6 +490,28 @@ impl Chain {
             .expect("signed");
         assert_eq!(signed["complete"], json!(true), "{signed}");
         self.send_raw(signed["hex"].as_str().expect("hex"))
+    }
+
+    pub fn set_time(&self, unix: u64) {
+        let set: Value = self
+            .node
+            .client
+            .call("setmocktime", &[json!(unix)])
+            .expect("the node's clock is set");
+        assert_eq!(set, Value::Null);
+    }
+
+    pub fn time_at(&self, height: u64) -> u64 {
+        let header: Value = self
+            .node
+            .client
+            .call("getblockheader", &[json!(self.block_at(height))])
+            .expect("a header");
+        header["time"].as_u64().expect("a time")
+    }
+
+    pub fn tip_time(&self) -> u64 {
+        self.time_at(self.tip())
     }
 
     pub fn prune_below(&self, height: u64) -> u64 {

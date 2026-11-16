@@ -1,17 +1,23 @@
 //! The Bitcoin node backend's write side against a real Bitcoin Core on regtest (spec 3a-2).
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use fbx_custody_api::{
     Address, AttemptKind, Broadcast, Custody, CustodyWrite, Outpoint, Signed, Status,
 };
-use fbx_custody_node::BitcoinNode;
+use fbx_custody_node::{BIRTH_WINDOW, BitcoinNode};
 use serde_json::{Value, json};
 
 mod common;
-use common::{BURY, Chain, account};
+use common::proxy::{Proxy, Step};
+use common::{BURY, Chain, DAY, account};
 
 const COIN: u64 = 1_000_000;
+
+const VIEW_TRIES: usize = 3;
+
+const SCAN_CHUNK: u64 = 1_000;
 
 async fn funded(coins: &[u64]) -> (Chain, BitcoinNode) {
     let chain = Chain::start();
@@ -19,6 +25,29 @@ async fn funded(coins: &[u64]) -> (Chain, BitcoinNode) {
     let to = custody.address(account(1)).await.expect("an address");
     chain.fund(to.as_str(), coins);
     (chain, custody)
+}
+
+async fn through_proxy(coins: &[u64]) -> (Chain, Proxy, Arc<BitcoinNode>) {
+    let chain = Chain::start();
+    let proxy = Proxy::start(&chain.node.rpc_url()).await;
+    let custody = BitcoinNode::connect(chain.rpc_at(&proxy.url, "fbx"))
+        .await
+        .expect("a backend through the node RPC proxy");
+    let to = custody.address(account(1)).await.expect("an address");
+    chain.fund(to.as_str(), coins);
+    (chain, proxy, Arc::new(custody))
+}
+
+fn not_available(error: &Result<Status, fbx_custody_api::CustodyError>, call: &str) -> bool {
+    matches!(
+        error,
+        Err(fbx_custody_api::CustodyError::Rpc { method, code: -1, message })
+            if *method == call && message.starts_with("Block not available")
+    )
+}
+
+fn pruned_refusal(error: &fbx_custody_api::CustodyError) -> bool {
+    matches!(error, fbx_custody_api::CustodyError::Chain(why) if why.contains("pruned"))
 }
 
 fn payee(chain: &Chain) -> Address {
@@ -903,7 +932,7 @@ fn block_height_of(wallet: &corepc_node::Client, txid: &str) -> u64 {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pruned_block_is_an_error_never_a_verdict() {
-    let (chain, custody) = funded(&[COIN, COIN]).await;
+    let (chain, proxy, custody) = through_proxy(&[COIN, COIN]).await;
     let a = send(&chain, &custody, 200_000, &[]).await;
     custody.broadcast(&a).await.expect("sent");
     chain.settle();
@@ -921,26 +950,46 @@ async fn a_pruned_block_is_an_error_never_a_verdict() {
     let mut needed = vec![block_height_of(&fbx, &a.txid), chain.height_of(&k_block)];
     needed.extend(b.inputs.iter().map(|c| block_height_of(&fbx, &c.txid)));
     chain.mine(BURY);
+    let finals = proxy.count("getrawtransaction", Step::Arrived);
+    let blocks = proxy.count("getblock", Step::Arrived);
+    proxy.hold("getrawtransaction");
+    proxy.hold("getblock");
+    let final_one = {
+        let custody = Arc::clone(&custody);
+        let a = a.clone();
+        tokio::spawn(async move { custody.status(&a).await })
+    };
+    let dead_one = {
+        let custody = Arc::clone(&custody);
+        let b = b.clone();
+        tokio::spawn(async move { custody.status(&b).await })
+    };
+    proxy
+        .reached("getrawtransaction", Step::Arrived, finals + 1)
+        .await;
+    proxy.reached("getblock", Step::Arrived, blocks + 1).await;
     let first_kept = chain.prune_below(chain.tip() - 300);
     assert!(
         needed.iter().all(|h| *h < first_kept),
         "{needed:?} are pruned below {first_kept}"
     );
-    let final_one = custody.status(&a).await;
+    proxy.release("getrawtransaction");
+    proxy.release("getblock");
+    let final_one = final_one.await.expect("the task runs");
     assert!(
-        final_one.is_err(),
+        not_available(&final_one, "getrawtransaction"),
         "a final attempt's pruned block: {final_one:?}"
     );
-    let dead_one = custody.status(&b).await;
+    let dead_one = dead_one.await.expect("the task runs");
     assert!(
-        dead_one.is_err(),
+        not_available(&dead_one, "getblock"),
         "a spent coin's pruned maker: {dead_one:?}"
     );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unspent_coin_needs_no_block() {
-    let (chain, custody) = funded(&[COIN]).await;
+    let (chain, proxy, custody) = through_proxy(&[COIN]).await;
     let a = send(&chain, &custody, 200_000, &[]).await;
     let fbx = chain.fbx();
     let made: Vec<u64> = a
@@ -949,15 +998,243 @@ async fn an_unspent_coin_needs_no_block() {
         .map(|c| block_height_of(&fbx, &c.txid))
         .collect();
     chain.mine(BURY);
+    let reads = proxy.count("gettxout", Step::Arrived);
+    proxy.hold("gettxout");
+    let reading = {
+        let custody = Arc::clone(&custody);
+        let a = a.clone();
+        tokio::spawn(async move { custody.status(&a).await })
+    };
+    proxy.reached("gettxout", Step::Arrived, reads + 1).await;
     let first_kept = chain.prune_below(chain.tip() - 300);
     assert!(
         made.iter().all(|h| *h < first_kept),
         "{made:?} below {first_kept}"
     );
+    proxy.release("gettxout");
     assert_eq!(
-        custody.status(&a).await.expect("a status"),
+        reading.await.expect("the task runs").expect("a status"),
         Status::NotSent,
         "the coins are unspent, whatever blocks are pruned"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backend_refuses_once_its_wallets_blocks_are_pruned() {
+    let (chain, custody) = funded(&[COIN]).await;
+    let a = send(&chain, &custody, 200_000, &[]).await;
+    assert_eq!(custody.status(&a).await.expect("a status"), Status::NotSent);
+    chain.mine(BURY);
+    chain.prune_below(chain.tip() - 300);
+    let refused = custody
+        .status(&a)
+        .await
+        .expect_err("blocks since the wallet's birth are pruned under a running backend");
+    assert!(pruned_refusal(&refused), "{refused:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_birth_check_keeps_a_day_of_margin() {
+    let chain = Chain::start();
+    let base = chain.tip_time() + 10;
+    chain.set_time(base);
+    chain.mine(BURY);
+    let first_kept = chain.prune_below(chain.tip() - 300);
+    let newest = chain.time_at(first_kept - 1);
+    let margin = BIRTH_WINDOW + DAY;
+    chain.set_time(newest + margin - 60);
+    let refused = BitcoinNode::connect(chain.rpc("inside"))
+        .await
+        .expect_err("born less than two hours and a day after the newest pruned block");
+    assert!(pruned_refusal(&refused), "{refused:?}");
+    chain.set_time(newest + margin + 60);
+    BitcoinNode::connect(chain.rpc("outside"))
+        .await
+        .expect("born more than two hours and a day after the newest pruned block");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pruned_block_out_of_time_order_is_inside_the_margin() {
+    let chain = Chain::start();
+    let base = chain.tip_time() + 10;
+    chain.set_time(base);
+    chain.mine(5);
+    chain.set_time(base + DAY - 3_600);
+    let out_of_order = chain.mine(1).remove(0);
+    chain.set_time(base + 20);
+    chain.mine(BURY);
+    let first_kept = chain.prune_below(chain.tip() - 300);
+    let newest = chain.time_at(first_kept - 1);
+    let height = chain.height_of(&out_of_order);
+    let late = chain.time_at(height);
+    assert!(
+        height < first_kept - 1 && late > newest,
+        "pruned block {height} at {late} is later than the newest pruned one at {newest}"
+    );
+    chain.set_time(late + BIRTH_WINDOW);
+    let refused = BitcoinNode::connect(chain.rpc("after_it"))
+        .await
+        .expect_err("Core's rescan of this wallet would start at a pruned block");
+    assert!(pruned_refusal(&refused), "{refused:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_mined_during_status_is_not_reported_not_sent() {
+    let (chain, proxy, custody) = through_proxy(&[COIN]).await;
+    let a = send(&chain, &custody, 200_000, &[]).await;
+    custody.broadcast(&a).await.expect("sent");
+    chain.settle();
+    let reads = proxy.count("getrawmempool", Step::Arrived);
+    proxy.hold("getrawmempool");
+    let reading = {
+        let custody = Arc::clone(&custody);
+        let a = a.clone();
+        tokio::spawn(async move { custody.status(&a).await })
+    };
+    proxy
+        .reached("getrawmempool", Step::Arrived, reads + 1)
+        .await;
+    chain.mine(1);
+    proxy.release("getrawmempool");
+    let status = reading.await.expect("the task runs").expect("a status");
+    assert_eq!(
+        status,
+        Status::InFlight {
+            txid: a.txid.clone(),
+            confirmations: 1
+        },
+        "mined between the wallet read and the mempool read"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reorg_during_a_scan_gives_no_false_dead() {
+    let (chain, proxy, custody) = through_proxy(&[COIN]).await;
+    let a = send(&chain, &custody, 200_000, &[]).await;
+    let k = chain.conflict(&chain.fbx(), &a.inputs);
+    let k_block = chain.mine_with(&[k]);
+    chain.mine(5);
+    assert!(is_dead(&custody.status(&a).await.expect("a status")));
+    let reads = proxy.count("getblock", Step::Arrived);
+    proxy.hold("getblock");
+    let reading = {
+        let custody = Arc::clone(&custody);
+        let a = a.clone();
+        tokio::spawn(async move { custody.status(&a).await })
+    };
+    proxy.reached("getblock", Step::Arrived, reads + 1).await;
+    chain.replace(&k_block);
+    chain.mine_empty(7);
+    proxy.release("getblock");
+    assert_eq!(
+        reading.await.expect("the task runs").expect("a status"),
+        Status::NotSent,
+        "the conflict is back in the mempool"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chain_that_keeps_moving_is_an_error_not_a_verdict() {
+    let (chain, proxy, custody) = through_proxy(&[COIN]).await;
+    let a = send(&chain, &custody, 200_000, &[]).await;
+    let reads = proxy.count("getrawmempool", Step::Arrived);
+    proxy.hold("getrawmempool");
+    let reading = {
+        let custody = Arc::clone(&custody);
+        let a = a.clone();
+        tokio::spawn(async move { custody.status(&a).await })
+    };
+    for read in 1..=VIEW_TRIES {
+        proxy
+            .reached("getrawmempool", Step::Arrived, reads + read)
+            .await;
+        chain.mine(1);
+        proxy.let_through("getrawmempool");
+    }
+    let moved = reading.await.expect("the task runs");
+    proxy.release("getrawmempool");
+    assert!(
+        matches!(&moved, Err(fbx_custody_api::CustodyError::Decode { method: "status", detail }) if detail.contains("moved")),
+        "{moved:?}"
+    );
+}
+
+async fn spent_after_two_chunks(chain: &Chain, custody: &BitcoinNode) -> (Signed, String, u64) {
+    let a = send(chain, custody, 200_000, &[]).await;
+    let [coin] = a.inputs.as_slice() else {
+        panic!("one coin: {:?}", a.inputs);
+    };
+    let made = block_height_of(&chain.fbx(), &coin.txid);
+    for _ in 0..2 {
+        chain.mine(1_000);
+    }
+    let k = chain.conflict(&chain.fbx(), &a.inputs);
+    chain.mine_with(std::slice::from_ref(&k));
+    chain.mine(5);
+    let ktxid: Value = chain
+        .node
+        .client
+        .call("decoderawtransaction", &[json!(k)])
+        .expect("decoded");
+    let last = chain.tip() - 5;
+    let chunks = (last - made) / SCAN_CHUNK + 1;
+    assert_eq!(chunks, 3, "from {made} to {last}");
+    (
+        a,
+        ktxid["txid"].as_str().expect("a txid").to_owned(),
+        chunks,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scan_in_chunks_finds_a_spender_in_the_last_chunk() {
+    let (chain, proxy, custody) = through_proxy(&[COIN]).await;
+    let (a, k, chunks) = spent_after_two_chunks(&chain, &custody).await;
+    let scans = proxy.count("scanblocks", Step::Answered);
+    assert_eq!(
+        spenders(&custody.status(&a).await.expect("a status")),
+        vec![k]
+    );
+    assert_eq!(
+        u64::try_from(proxy.count("scanblocks", Step::Answered) - scans).expect("in range"),
+        chunks,
+        "one scanblocks call per chunk"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_scan_chunk_is_an_error() {
+    let (chain, proxy, custody) = through_proxy(&[COIN]).await;
+    let (a, _, chunks) = spent_after_two_chunks(&chain, &custody).await;
+    let scans = proxy.count("scanblocks", Step::Arrived);
+    proxy.hold("scanblocks");
+    let reading = {
+        let custody = Arc::clone(&custody);
+        let a = a.clone();
+        tokio::spawn(async move { custody.status(&a).await })
+    };
+    let chunks = usize::try_from(chunks).expect("in range");
+    for chunk in 1..chunks {
+        proxy
+            .reached("scanblocks", Step::Arrived, scans + chunk)
+            .await;
+        proxy.let_through("scanblocks");
+    }
+    proxy
+        .reached("scanblocks", Step::Arrived, scans + chunks)
+        .await;
+    proxy.drop_unanswered("scanblocks");
+    proxy.release("scanblocks");
+    let dropped = reading.await.expect("the task runs");
+    assert!(
+        matches!(
+            &dropped,
+            Err(fbx_custody_api::CustodyError::Transport {
+                method: "scanblocks",
+                ..
+            })
+        ),
+        "the last chunk is dropped: {dropped:?}"
     );
 }
 
