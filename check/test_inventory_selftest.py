@@ -45,6 +45,8 @@ REQUIRED_BROKEN = {
     "a required binary that did not run": (["--require", "tests/engine.rs", "tests/gone.rs"], "tests/gone.rs did not run"),
     "--require with no binary": (["--require"], "usage"),
     "an unknown argument": (["--needs", "tests/engine.rs"], "usage"),
+    "a required binary that ran 0 tests": (["--require", "tests/engine.rs", "fbx_exchange: src/main.rs"], "fbx_exchange: src/main.rs ran 0 tests"),
+    "a prefix of a binary's name": (["--require", "tests/eng"], "tests/eng did not run"),
 }
 
 

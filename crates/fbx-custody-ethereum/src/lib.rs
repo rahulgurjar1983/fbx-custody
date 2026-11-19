@@ -511,10 +511,10 @@ mod tests {
     }
 
     fn shows_the_host_only(error: &Error, display: &str) {
-        holds_no_secret(&format!("{error:?}"));
         let Error::Transport(transport) = error else {
             panic!("not a transport error: {error:?}");
         };
+        holds_no_secret(&format!("{error:?}"));
         assert_eq!(transport.to_string(), display);
         holds_no_secret(&format!("{transport:?}"));
         let mut source = std::error::Error::source(transport);

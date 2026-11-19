@@ -1199,7 +1199,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_quarantine_names_each_node_by_position_and_host_only() {
+    async fn a_quarantine_names_each_node_by_host_and_wallet_only() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
         let port = listener.local_addr().expect("the port").port();
         std::thread::spawn(move || {
@@ -1233,7 +1233,7 @@ mod tests {
         assert_eq!(
             error.to_string(),
             format!(
-                "the wallet is quarantined: the wallet's lock is still not confirmed on link 1 at {host}: {failed}; link 2 at {host}: {failed}"
+                "the wallet is quarantined: the wallet's lock is still not confirmed on {host}: {failed}; {host}: {failed}"
             )
         );
         let shown = format!("{error:?}");
