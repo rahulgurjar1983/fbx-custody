@@ -48,9 +48,12 @@ reconciliation of what the wallet holds against what moved. It never runs in pro
 ## URLs never print (spec 4)
 
 A `Debug`, `Display` or error text in any crate shows a provider or node URL's scheme, host and
-port only, never its user, password, path or query (a provider URL carries its key there).
+port only, never its user, password, path, query or fragment (a provider URL carries its key
+there). Two links on one host are told apart by their position, and a node's wallet call names
+its wallet.
 
 - Verify: `eval "$(check/anvil.sh)"`, `check/token_artifact.sh` and `eval "$(check/bitcoind.sh)"`,
   then `cargo test -p fbx-custody-ethereum -p fbx-custody-node -p fbx-custody-drill --locked >
-  test.log 2>&1 && python3 check/test_inventory.py test.log`: `PASS`, with the
-  `provider_urls_never_print` and `url_secrets_never_print` test binaries in the inventory.
+  test.log 2>&1 && python3 check/test_inventory.py test.log --require
+  tests/provider_urls_never_print.rs tests/url_secrets_never_print.rs`: `PASS` (it fails if either
+  binary did not run), and `python3 check/test_inventory_selftest.py`: `PASS`.
