@@ -36,17 +36,29 @@ pub struct Settings {
     pub state: PathBuf,
 }
 
+fn host_only(url: &mut reqwest::Url) {
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_path("/");
+    url.set_query(None);
+    url.set_fragment(None);
+}
+
 fn redacted(url: &str) -> String {
     match reqwest::Url::parse(url) {
         Ok(mut u) => {
-            if !u.username().is_empty() || u.password().is_some() {
-                let _ = u.set_username("");
-                let _ = u.set_password(None);
-            }
+            host_only(&mut u);
             u.to_string()
         }
         Err(_) => "an unparsable URL".to_owned(),
     }
+}
+
+fn redacted_error(mut error: reqwest::Error) -> reqwest::Error {
+    if let Some(url) = error.url_mut() {
+        host_only(url);
+    }
+    error
 }
 
 impl fmt::Debug for Settings {
@@ -396,10 +408,10 @@ impl Raw {
             .json(&json!({"jsonrpc": "1.0", "id": "drill", "method": method, "params": params}))
             .send()
             .await
-            .map_err(backend)?
+            .map_err(|e| backend(redacted_error(e)))?
             .json()
             .await
-            .map_err(backend)?;
+            .map_err(|e| backend(redacted_error(e)))?;
         if !answer["error"].is_null() {
             return Err(DrillError::Backend(format!(
                 "{method}: {}",

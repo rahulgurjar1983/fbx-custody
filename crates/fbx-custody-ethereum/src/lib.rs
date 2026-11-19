@@ -1,5 +1,6 @@
 #![doc = "An anvil harness and a small Ethereum JSON-RPC client."]
 
+use std::fmt;
 use std::io::BufRead;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -84,10 +85,43 @@ impl Drop for Anvil {
 }
 
 /// An HTTP JSON-RPC client.
-#[derive(Debug)]
 pub struct Rpc {
     url: String,
     client: reqwest::Client,
+}
+
+impl fmt::Debug for Rpc {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Rpc")
+            .field("url", &redacted(&self.url))
+            .field("client", &self.client)
+            .finish()
+    }
+}
+
+fn host_only(url: &mut reqwest::Url) {
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_path("/");
+    url.set_query(None);
+    url.set_fragment(None);
+}
+
+fn redacted(url: &str) -> String {
+    reqwest::Url::parse(url).map_or_else(
+        |_error| "an unparsable URL".to_owned(),
+        |mut url| {
+            host_only(&mut url);
+            url.to_string()
+        },
+    )
+}
+
+fn redacted_error(mut error: reqwest::Error) -> reqwest::Error {
+    if let Some(url) = error.url_mut() {
+        host_only(url);
+    }
+    error
 }
 
 #[derive(Serialize)]
@@ -202,12 +236,12 @@ impl Rpc {
             })
             .send()
             .await
-            .map_err(Error::Transport)?
+            .map_err(|error| Error::Transport(redacted_error(error)))?
             .error_for_status()
-            .map_err(Error::Transport)?
+            .map_err(|error| Error::Transport(redacted_error(error)))?
             .json()
             .await
-            .map_err(Error::Transport)?;
+            .map_err(|error| Error::Transport(redacted_error(error)))?;
         if response.jsonrpc != "2.0" || response.id != 1 {
             return Err(Error::InvalidResponse);
         }

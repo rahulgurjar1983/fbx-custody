@@ -100,11 +100,36 @@ pub struct Rpc {
 impl fmt::Debug for Rpc {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Rpc")
-            .field("url", &self.url)
+            .field("url", &redacted(&self.url))
             .field("user", &self.user)
             .field("wallet", &self.wallet)
             .finish_non_exhaustive()
     }
+}
+
+fn host_only(url: &mut reqwest::Url) {
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_path("/");
+    url.set_query(None);
+    url.set_fragment(None);
+}
+
+fn redacted(url: &str) -> String {
+    reqwest::Url::parse(url).map_or_else(
+        |_error| "an unparsable URL".to_owned(),
+        |mut url| {
+            host_only(&mut url);
+            url.to_string()
+        },
+    )
+}
+
+fn redacted_error(mut error: reqwest::Error) -> reqwest::Error {
+    if let Some(url) = error.url_mut() {
+        host_only(url);
+    }
+    error
 }
 
 /// The Bitcoin node backend for one rail.
@@ -181,7 +206,7 @@ impl Mark {
         for link in self.quarantined.clone() {
             match lock_and_confirm(&link).await {
                 Ok(()) => self.clear(&link),
-                Err(e) => failed.push(format!("{}: {e}", link.rpc.url)),
+                Err(e) => failed.push(format!("{}: {e}", redacted(&link.rpc.url))),
             }
         }
         if failed.is_empty() {
@@ -768,7 +793,7 @@ impl Link {
         };
         let transport = |e: reqwest::Error| CustodyError::Transport {
             method,
-            detail: e.to_string(),
+            detail: redacted_error(e).to_string(),
         };
         let body = self
             .http
