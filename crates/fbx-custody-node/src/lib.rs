@@ -115,7 +115,11 @@ fn host_only(url: &mut reqwest::Url) {
     url.set_fragment(None);
 }
 
-fn redacted(url: &str) -> String {
+/// Shows a URL's scheme, host and port only, never its user, password, path, query or
+/// fragment; `an unparsable URL` when it does not parse.
+#[doc(hidden)]
+#[must_use]
+pub fn redacted(url: &str) -> String {
     reqwest::Url::parse(url).map_or_else(
         |_error| "an unparsable URL".to_owned(),
         |mut url| {
@@ -125,7 +129,10 @@ fn redacted(url: &str) -> String {
     )
 }
 
-fn redacted_error(mut error: reqwest::Error) -> reqwest::Error {
+/// Makes the URL a `reqwest::Error` keeps host-only, as [`redacted`] shows it.
+#[doc(hidden)]
+#[must_use]
+pub fn redacted_error(mut error: reqwest::Error) -> reqwest::Error {
     if let Some(url) = error.url_mut() {
         host_only(url);
     }
@@ -203,10 +210,13 @@ impl Mark {
     /// Locks and confirms the wallet on every quarantined node, and clears each that confirms.
     async fn confirm_all(&mut self) -> Result<(), CustodyError> {
         let mut failed = Vec::new();
-        for link in self.quarantined.clone() {
+        for (position, link) in (1_usize..).zip(self.quarantined.clone()) {
             match lock_and_confirm(&link).await {
                 Ok(()) => self.clear(&link),
-                Err(e) => failed.push(format!("{}: {e}", redacted(&link.rpc.url))),
+                Err(e) => failed.push(format!(
+                    "link {position} at {}: {e}",
+                    redacted(&link.rpc.url)
+                )),
             }
         }
         if failed.is_empty() {
@@ -793,7 +803,11 @@ impl Link {
         };
         let transport = |e: reqwest::Error| CustodyError::Transport {
             method,
-            detail: redacted_error(e).to_string(),
+            detail: if wallet {
+                format!("{} (wallet {})", redacted_error(e), self.rpc.wallet)
+            } else {
+                redacted_error(e).to_string()
+            },
         };
         let body = self
             .http

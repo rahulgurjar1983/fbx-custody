@@ -17,7 +17,7 @@ use fbx_custody_api::{
     AccountId, Address, AttemptKind, Broadcast, Cursor, Custody, CustodyWrite, Outpoint, Signed,
     Status,
 };
-use fbx_custody_node::{BitcoinNode, Rpc};
+use fbx_custody_node::{BitcoinNode, Rpc, redacted, redacted_error};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -34,31 +34,6 @@ pub struct Settings {
     pub wallet: String,
     /// The drill's state file.
     pub state: PathBuf,
-}
-
-fn host_only(url: &mut reqwest::Url) {
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
-    url.set_path("/");
-    url.set_query(None);
-    url.set_fragment(None);
-}
-
-fn redacted(url: &str) -> String {
-    match reqwest::Url::parse(url) {
-        Ok(mut u) => {
-            host_only(&mut u);
-            u.to_string()
-        }
-        Err(_) => "an unparsable URL".to_owned(),
-    }
-}
-
-fn redacted_error(mut error: reqwest::Error) -> reqwest::Error {
-    if let Some(url) = error.url_mut() {
-        host_only(url);
-    }
-    error
 }
 
 impl fmt::Debug for Settings {
