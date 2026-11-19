@@ -1,6 +1,6 @@
 # Spec 4: provider URLs never print
 
-Status: draft 1 (tier A: security). From fbx-custody issue #16, found in the design review of
+Status: draft 2 (tier A: security), after review round 1 (8 findings, all fixed as answered). From fbx-custody issue #16, found in the design review of
 2026-11-18 (Actions, candidate 10). It changes what the repo prints, not what it does.
 
 ## Why
@@ -44,18 +44,44 @@ A `Debug`, `Display` or error text in this repo may show a URL's scheme, host an
 shows its user, password, path, query or fragment. A URL that does not parse shows as
 `an unparsable URL`, as the drill already does.
 
+## Telling two links apart
+
+Host-only text cannot tell two links on one host apart, such as two keys at one provider or two
+nodes behind one reverse proxy. So the text names the link by its position, never by anything
+taken from its URL:
+
+- `PairedReader`'s `Debug` lists its providers in order, first then second. That is the
+  `provider` number (1, 2) that every `PairError` carries.
+- The node's quarantine text names each node it could not lock as `link <n> at <host-only URL>`,
+  with `n` counting from 1 in the order the links were quarantined.
+- The node's `Transport` detail of a wallet call ends with `(wallet <name>)`. The wallet name is
+  not secret, and it is what the host-only URL drops from `/wallet/<name>`.
+
+A short hash of the whole URL would also tell two links apart. It is not used: a hash of
+key-bearing text in a log is one more thing to reason about, and the position already says
+which configured link it is.
+
 ## Design
 
-- One private function per crate turns a URL into its host-only form: parse it with
-  `reqwest::Url` (the `url` crate, already in the tree), clear the user, password, query and
-  fragment, and set the path to `/`. The drill's `redacted` becomes this function.
+- One function turns a URL into its host-only form: parse it with `reqwest::Url` (the `url`
+  crate, already in the tree), clear the user, password, query and fragment, and set the path to
+  `/`. `fbx-custody-node` exports it as `redacted`, with `redacted_error` for a `reqwest::Error`
+  (both `#[doc(hidden)]`), and the drill uses these in place of its own copy.
+- `fbx-custody-ethereum` keeps a private copy of the two functions. It depends on no other crate
+  of this repo (it is the Ethereum rail, beside the Bitcoin node rail), and one more dependency
+  for ten lines would join two rails that share nothing else. The table test runs on both
+  copies with the same inputs and outputs, so they cannot drift apart unseen.
 - `fbx-custody-ethereum::Rpc` gets a hand-written `Debug` that shows the host-only URL. The
   `Debug` of `PairedReader` and `Anvil` stays derived and so follows.
 - `fbx-custody-node::Rpc`'s `Debug` shows the host-only URL in its `url` field.
 - Every `reqwest::Error` that is kept or turned into text first has its URL made host-only in
   place, with `reqwest::Error::url_mut` (ethereum's three `Transport` sites, the node's
   `Link::call`, the drill's `Raw::call`).
-- The node's quarantine text names each node by its host-only URL.
+- The node's quarantine text names each node by its position and host-only URL, and a wallet
+  call's `Transport` detail names the wallet.
+- `check/test_inventory.py` takes `--require <binary>...` and fails when a named test binary did
+  not run, so a renamed or deleted test file fails the check, not a reader's eye. CI and the
+  README row require `tests/provider_urls_never_print.rs` and `tests/url_secrets_never_print.rs`.
 
 `Rpc::url()` in `fbx-custody-ethereum` still returns the whole URL: a caller who asks for it
 gets it, and the tests use it to reach anvil.
@@ -102,33 +128,61 @@ What it shows:
 So `url_mut` keeps the host for diagnosis and drops the rest, where `without_url` would drop
 the host too.
 
+A second spike (round 1) answered once from a local listener. A `500` answer gives
+`HTTP status server error (500 Internal Server Error) for url (http://127.0.0.1:41095/SECRETPATH)`
+from `error_for_status`, and `200` with the body `xyz` gives
+`error decoding response body for url (http://127.0.0.1:35233/SECRETPATH)` from `.json()`. Both
+hold the URL, so both sites need the redaction and a test. A listener that accepts and drops
+each connection gives `error sending request for url (...)` with the source
+`hyper::Error(IncompleteMessage)`. The host-only form of the edge cases, from the same spike:
+
+| Input | Host-only form |
+|---|---|
+| `http://[::1]:8332/a?b#c` | `http://[::1]:8332/` |
+| `unix:/run/SECRETKEY` | `unix:/` |
+| `localhost:18443/SECRETKEY` (parses as scheme `localhost`) | `localhost:%2F` |
+| `not a url` | `an unparsable URL` |
+| `https://h/#SECRETFRAG` | `https://h/` |
+
 ## Done when
 
-Every test uses made-up secrets (`SECRETUSER`, `SECRETPASS`, `SECRETKEY`, `SECRET2`) and asserts
-that the text holds none of them, nor the path `v2`, and does hold the host. A transport test
-uses `127.0.0.1` on a port bound and then closed, so it needs no network.
+Every fixture holds made-up secrets that cannot occur by chance (`SECRETUSER`, `SECRETPASS`,
+`SECRETPATH`, `SECRETKEY`, `SECRET2`, `SECRETFRAG`). Each test asserts the exact host-only text
+where the text is ours (a `url` field, an error's `Display`), and that no secret occurs anywhere
+in the `Debug` text. A transport test reaches a listener on `127.0.0.1` that the test keeps bound
+for its whole run, so no other process can take the port; it checks the error is the transport
+kind before it checks the text. Nothing needs the network.
 
 | Test | What it proves | The wrong build that fails it |
 |---|---|---|
-| `fbx-custody-ethereum` unit `rpc_debug_shows_the_host_and_no_provider_secret` | `{:?}` and `{:#?}` of `Rpc` | `Rpc` with derived `Debug` (today) |
-| `fbx-custody-ethereum` `paired_reader_debug_shows_the_hosts_and_no_provider_secret` | `{:?}` and `{:#?}` of `PairedReader`, both hosts shown | `Rpc` with derived `Debug` (today) |
-| `fbx-custody-ethereum` unit `a_transport_error_shows_the_host_and_no_provider_secret` | `{:?}` of `Error::Transport`; `{}` and `{:?}` of the inner `reqwest::Error` and of every error in its `source()` chain | `Transport` built from the bare `reqwest::Error` (today) |
-| `fbx-custody-node` `node_rpc_debug_shows_the_host_and_no_url_secret` | `{:?}` and `{:#?}` of the node's `Rpc` | `Debug` printing `url` whole (today) |
-| `fbx-custody-node` `an_unreachable_node_shows_the_host_and_no_url_secret` | `{}` and `{:?}` of the `CustodyError::Transport` that `BitcoinNode::connect` returns | `Link::call` keeping the bare error text (today) |
-| `fbx-custody-node` unit `a_quarantine_names_the_node_by_host_only` | `{}` and `{:?}` of the `CustodyError::Quarantined` that `confirm_all` returns | `confirm_all` naming the node by its whole URL (today) |
-| `fbx-custody-drill` `settings_debug_shows_the_host_and_no_path_or_query` | `{:?}` and `{:#?}` of `Settings` | `redacted` keeping the path and query (today) |
-| `fbx-custody-drill` `an_off_localhost_refusal_shows_the_host_and_no_path_or_query` | `{}` and `{:?}` of the refusal for a host off localhost | `redacted` keeping the path and query (today) |
-| `fbx-custody-drill` `an_unreachable_node_stops_the_drill_with_the_host_only` | `{}` and `{:?}` of the `DrillError` from `Drill::open` against a closed port | the node's `Link::call` keeping the bare error text (today) |
-| `fbx-custody-drill` unit `a_raw_call_transport_error_shows_the_host_and_no_path_or_query` | `{}` and `{:?}` of the `DrillError` from `Raw::call` against a closed port | `Raw::call` keeping the bare error text (today) |
+| `fbx-custody-ethereum` unit `rpc_debug_shows_the_host_and_no_provider_secret` | `{:?}` and `{:#?}` of `Rpc` hold `url: "https://node.example/"` | `Rpc` with derived `Debug`; no `set_fragment` |
+| `fbx-custody-ethereum` `paired_reader_debug_shows_the_hosts_and_no_provider_secret` | `{:?}` and `{:#?}` of `PairedReader`, both hosts, first then second | `Rpc` with derived `Debug` |
+| `fbx-custody-ethereum` unit `a_transport_error_shows_the_host_and_no_provider_secret` | `{:?}` of `Error::Transport`; `{}` (exact) and `{:?}` of the inner `reqwest::Error`, and its `source()` chain, after `.send()` fails | `.send()`'s `Transport` built from the bare error |
+| `fbx-custody-ethereum` unit `a_server_error_status_shows_the_host_and_no_provider_secret` | the same, for a `500` answer | `error_for_status`'s `Transport` built from the bare error |
+| `fbx-custody-ethereum` unit `an_undecodable_answer_shows_the_host_and_no_provider_secret` | the same, for `200` with the body `xyz` | `.json()`'s `Transport` built from the bare error |
+| `fbx-custody-ethereum` unit `redacted_shows_the_host_only_for_every_kind_of_url` | the table above, exactly | no `set_fragment`; any part not cleared |
+| `fbx-custody-node` `node_rpc_debug_shows_the_host_and_no_url_secret` | `{:?}` and `{:#?}` of the node's `Rpc` hold `url: "http://node.example:8332/"` | `Debug` printing `url` whole |
+| `fbx-custody-node` `an_unreachable_node_shows_the_host_and_no_url_secret` | `CustodyError::Transport` from `BitcoinNode::connect`; its `{}` exactly | `Link::call` keeping the bare error text |
+| `fbx-custody-node` `redacted_shows_the_host_only_for_every_kind_of_url` | the table above, exactly, on the exported `redacted` | `redacted` not exported; no `set_fragment` |
+| `fbx-custody-node` unit `a_quarantine_names_each_node_by_position_and_host_only` | two links on one host (`/SECRETPATH/a`, `/SECRETPATH/b`): `{}` exactly names `link 1` and `link 2`, each with `(wallet w)` | the whole URL in the text; no position; no wallet name |
+| `fbx-custody-drill` `settings_debug_shows_the_host_and_no_path_or_query` | `{:?}` and `{:#?}` of `Settings` hold `rpc_url: "http://127.0.0.1:18443/"` | `redacted` keeping the path and query |
+| `fbx-custody-drill` `an_off_localhost_refusal_shows_the_host_and_no_path_or_query` | the refusal's `{}` exactly, and its `{:?}` | `redacted` keeping the path and query |
+| `fbx-custody-drill` `an_unreachable_node_stops_the_drill_with_the_host_only` | `DrillError::Backend` from `Drill::open`; its `{}` exactly | the node's `Link::call` keeping the bare error text |
+| `fbx-custody-drill` unit `a_raw_call_transport_error_shows_the_host_and_no_path_or_query` | `DrillError::Backend` from `Raw::call` when `.send()` fails; `{}` exactly | `Raw::call`'s `.send()` keeping the bare error |
+| `fbx-custody-drill` unit `a_raw_call_server_error_shows_the_host_and_no_path_or_query` | the same, for a `500` answer with no body | `Raw::call`'s `.json()` keeping the bare error |
+| `fbx-custody-drill` unit `a_raw_call_undecodable_answer_shows_the_host_and_no_path_or_query` | the same, for `200` with the body `xyz` | `Raw::call`'s `.json()` keeping the bare error |
+| `check/test_inventory_selftest.py` | `--require` takes a log where every named binary ran, and refuses one where a named binary did not run | `test_inventory.py` without `--require`, or one that ignores it |
 
-Each test fails on `main` before the code change, and each goes red again when its piece of the
-change is reverted.
+Each test of round 0 fails on `main`. A round 1 test whose code landed in round 0 (a new
+fixture, a new site's test) passes when it is added, and is proved by reverting its site: each
+goes red when its piece of the change is reverted.
 
 ## Verify
 
 | Claim | Command | Pass |
 |---|---|---|
-| No URL secret prints | `eval "$(check/anvil.sh)"`, `check/token_artifact.sh`, `eval "$(check/bitcoind.sh)"`, then `cargo test -p fbx-custody-ethereum -p fbx-custody-node -p fbx-custody-drill --locked > test.log 2>&1 && python3 check/test_inventory.py test.log` | `PASS`, exit 0 |
+| No URL secret prints | `eval "$(check/anvil.sh)"`, `check/token_artifact.sh`, `eval "$(check/bitcoind.sh)"`, then `cargo test -p fbx-custody-ethereum -p fbx-custody-node -p fbx-custody-drill --locked > test.log 2>&1 && python3 check/test_inventory.py test.log --require tests/provider_urls_never_print.rs tests/url_secrets_never_print.rs` | `PASS`, exit 0 |
+| `--require` fails hard | `python3 check/test_inventory_selftest.py` | `PASS`, exit 0 |
 
 ## Out of scope
 
@@ -137,5 +191,9 @@ change is reverted.
 - `fbx-custody-ethereum::Error` gets no `Display` or `std::error::Error`; it has neither today.
 - Where the provider URLs come from and how they are stored (`~/.config/fbx/eth-providers.env`
   and the service's settings) is spec 3b's.
+- A key in the host itself (a provider that puts it in a subdomain): the host always prints.
+  No provider this repo uses does that.
+- Other README rows that name test binaries by eye (the node backend's row) keep their wording;
+  they can move to `--require` later.
 - Text a dependency prints on its own, such as a `tracing` span inside reqwest; nothing in this
   repo turns that on.
