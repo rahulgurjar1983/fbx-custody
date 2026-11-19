@@ -1134,7 +1134,7 @@ impl Custody for BitcoinNode {
 mod tests {
     use std::sync::{Arc, PoisonError};
 
-    use super::{registry, wallet_exclusion};
+    use super::{Link, Mark, Rpc, registry, wallet_exclusion};
 
     fn registered(name: &str) -> bool {
         registry()
@@ -1157,5 +1157,33 @@ mod tests {
         drop((one, two, other));
         let _someone_else = wallet_exclusion("someone-else");
         assert!(!registered("forget-me") && !registered("Forget-me"));
+    }
+
+    #[tokio::test]
+    async fn a_quarantine_names_the_node_by_host_only() {
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+            listener.local_addr().expect("the port").port()
+        };
+        let link = Link {
+            http: reqwest::Client::new(),
+            rpc: Rpc {
+                url: format!(
+                    "http://SECRETUSER:SECRETPASS@127.0.0.1:{port}/v2/SECRETKEY?token=SECRET2"
+                ),
+                user: "rpc".to_owned(),
+                password: "SECRETPASS".to_owned(),
+                wallet: "w".to_owned(),
+            },
+        };
+        let mut mark = Mark::default();
+        mark.quarantine(&link);
+        let error = mark.confirm_all().await.expect_err("nothing listens");
+        for text in [error.to_string(), format!("{error:?}")] {
+            for secret in ["SECRETUSER", "SECRETPASS", "SECRETKEY", "SECRET2", "v2"] {
+                assert!(!text.contains(secret), "{secret} printed: {text}");
+            }
+            assert!(text.contains("127.0.0.1"), "the host not printed: {text}");
+        }
     }
 }

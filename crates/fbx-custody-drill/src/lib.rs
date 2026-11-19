@@ -1090,3 +1090,36 @@ async fn fingerprint(raw: &Raw) -> Result<String, DrillError> {
         sha256::Hash::hash(descs.join("\n").as_bytes()).as_byte_array()
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Raw;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn a_raw_call_transport_error_shows_the_host_and_no_path_or_query() {
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+            listener.local_addr().expect("the port").port()
+        };
+        let raw = Raw {
+            http: reqwest::Client::new(),
+            url: format!(
+                "http://SECRETUSER:SECRETPASS@127.0.0.1:{port}/v2/SECRETKEY?token=SECRET2"
+            ),
+            user: "rpc".to_owned(),
+            password: "SECRETPASS".to_owned(),
+            wallet: "w".to_owned(),
+        };
+        let error = raw
+            .call(true, "getwalletinfo", json!([]))
+            .await
+            .expect_err("nothing listens");
+        for text in [error.to_string(), format!("{error:?}")] {
+            for secret in ["SECRETUSER", "SECRETPASS", "SECRETKEY", "SECRET2", "v2"] {
+                assert!(!text.contains(secret), "{secret} printed: {text}");
+            }
+            assert!(text.contains("127.0.0.1"), "the host not printed: {text}");
+        }
+    }
+}

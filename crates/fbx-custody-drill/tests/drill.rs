@@ -618,3 +618,64 @@ fn debug_output_carries_no_signed_transaction_or_rpc_credentials() {
     let shown = format!("{s:?}");
     assert!(!shown.contains("secretpw"), "{shown}");
 }
+
+const URL_SECRETS: [&str; 5] = ["SECRETUSER", "SECRETPASS", "SECRETKEY", "SECRET2", "v2"];
+
+fn shows_the_host_only(text: &str, host: &str) {
+    for secret in URL_SECRETS {
+        assert!(!text.contains(secret), "{secret} printed: {text}");
+    }
+    assert!(text.contains(host), "{host} not printed: {text}");
+}
+
+fn settings_at(rpc_url: String, dir: &tempfile::TempDir) -> fbx_custody_drill::Settings {
+    let cookie = dir.path().join("cookie");
+    std::fs::write(&cookie, "__cookie__:SECRETPASS").expect("the cookie");
+    fbx_custody_drill::Settings {
+        rpc_url,
+        cookie,
+        wallet: "w".to_owned(),
+        state: dir.path().join("state.json"),
+    }
+}
+
+#[test]
+fn settings_debug_shows_the_host_and_no_path_or_query() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let s = settings_at(
+        "http://SECRETUSER:SECRETPASS@127.0.0.1:18443/v2/SECRETKEY?token=SECRET2".to_owned(),
+        &dir,
+    );
+    shows_the_host_only(&format!("{s:?}"), "127.0.0.1:18443");
+    shows_the_host_only(&format!("{s:#?}"), "127.0.0.1:18443");
+}
+
+#[tokio::test]
+async fn an_off_localhost_refusal_shows_the_host_and_no_path_or_query() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let s = settings_at(
+        "http://SECRETUSER:SECRETPASS@10.1.2.3:18443/v2/SECRETKEY?token=SECRET2".to_owned(),
+        &dir,
+    );
+    let e = Drill::open(&s).await.expect_err("refused");
+    assert!(e.to_string().contains("localhost"), "{e}");
+    shows_the_host_only(&e.to_string(), "10.1.2.3:18443");
+    shows_the_host_only(&format!("{e:?}"), "10.1.2.3:18443");
+}
+
+#[tokio::test]
+async fn an_unreachable_node_stops_the_drill_with_the_host_only() {
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        listener.local_addr().expect("the port").port()
+    };
+    let dir = tempfile::tempdir().expect("a directory");
+    let s = settings_at(
+        format!("http://SECRETUSER:SECRETPASS@127.0.0.1:{port}/v2/SECRETKEY?token=SECRET2"),
+        &dir,
+    );
+    let e = Drill::open(&s).await.expect_err("nothing listens");
+    assert_eq!(e.exit_code(), 1, "{e}");
+    shows_the_host_only(&e.to_string(), "127.0.0.1");
+    shows_the_host_only(&format!("{e:?}"), "127.0.0.1");
+}

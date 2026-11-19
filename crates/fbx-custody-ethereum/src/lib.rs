@@ -409,3 +409,62 @@ pub fn validate_withdrawal_address(
 
 mod providers;
 pub use providers::{BlockRef, Finality, PairError, PairedReader};
+
+#[cfg(test)]
+mod tests {
+    use super::{Error, Rpc};
+    use std::time::Duration;
+
+    const SECRETS: [&str; 5] = ["SECRETUSER", "SECRETPASS", "SECRETKEY", "SECRET2", "v2"];
+
+    fn shows_the_host_only(text: &str, host: &str) {
+        for secret in SECRETS {
+            assert!(!text.contains(secret), "{secret} printed: {text}");
+        }
+        assert!(text.contains(host), "{host} not printed: {text}");
+    }
+
+    fn closed_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        listener.local_addr().expect("the port").port()
+    }
+
+    #[test]
+    fn rpc_debug_shows_the_host_and_no_provider_secret() {
+        let rpc = Rpc::new(
+            "https://SECRETUSER:SECRETPASS@node.example/v2/SECRETKEY?token=SECRET2".to_owned(),
+            Duration::from_secs(2),
+        );
+        shows_the_host_only(&format!("{rpc:?}"), "node.example");
+        shows_the_host_only(&format!("{rpc:#?}"), "node.example");
+    }
+
+    #[tokio::test]
+    async fn a_transport_error_shows_the_host_and_no_provider_secret() {
+        let rpc = Rpc::new(
+            format!(
+                "http://SECRETUSER:SECRETPASS@127.0.0.1:{}/v2/SECRETKEY?token=SECRET2",
+                closed_port()
+            ),
+            Duration::from_secs(2),
+        );
+        let error = rpc.chain_id().await.expect_err("nothing listens");
+        shows_the_host_only(&format!("{error:?}"), "127.0.0.1");
+        let Error::Transport(transport) = &error else {
+            panic!("not a transport error: {error:?}");
+        };
+        shows_the_host_only(&format!("{transport}"), "127.0.0.1");
+        shows_the_host_only(&format!("{transport:?}"), "127.0.0.1");
+        let mut chain = String::new();
+        let mut source = std::error::Error::source(transport);
+        while let Some(cause) = source {
+            let text = format!("{cause} | {cause:?}");
+            for secret in SECRETS {
+                assert!(!text.contains(secret), "{secret} printed: {text}");
+            }
+            chain.push_str(&text);
+            source = cause.source();
+        }
+        shows_the_host_only(&chain, "127.0.0.1");
+    }
+}
