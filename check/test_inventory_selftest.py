@@ -41,11 +41,17 @@ BROKEN = {
     "a log whose last binary stops early": (OK.rsplit("test result", 1)[0], "no test result"),
 }
 
+REQUIRED_BROKEN = {
+    "a required binary that did not run": (["--require", "tests/engine.rs", "tests/gone.rs"], "tests/gone.rs did not run"),
+    "--require with no binary": (["--require"], "usage"),
+    "an unknown argument": (["--needs", "tests/engine.rs"], "usage"),
+}
 
-def run(text):
+
+def run(text, *args):
     with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False) as f:
         f.write(text)
-    return subprocess.run([sys.executable, "-I", str(CHECK), f.name], capture_output=True, text=True)
+    return subprocess.run([sys.executable, "-I", str(CHECK), f.name, *args], capture_output=True, text=True)
 
 
 def main():
@@ -65,6 +71,15 @@ def main():
             fails.append(f"{name} is taken")
         elif fragment not in r.stdout + r.stderr:
             fails.append(f"{name} is refused, but not for {fragment!r}: {r.stdout}{r.stderr}")
+    r = run(OK, "--require", "tests/engine.rs", "fbx_core: src/lib.rs")
+    if r.returncode != 0 or "PASS: 4 test binaries, 45 tests" not in r.stdout:
+        fails.append(f"a clean log with every required binary is refused: {r.stdout}{r.stderr}")
+    for name, (args, fragment) in REQUIRED_BROKEN.items():
+        r = run(OK, *args)
+        if r.returncode == 0:
+            fails.append(f"{name} is taken")
+        elif fragment not in r.stdout + r.stderr:
+            fails.append(f"{name} is refused, but not for {fragment!r}: {r.stdout}{r.stderr}")
     r = subprocess.run([sys.executable, "-I", str(CHECK), str(HERE / "no-such.log")], capture_output=True, text=True)
     if r.returncode == 0:
         fails.append("a missing log is taken")
@@ -72,7 +87,7 @@ def main():
         print(f"FAIL: {f}")
     if fails:
         return 1
-    print(f"PASS: the test inventory takes a clean log and refuses {len(BROKEN) + 1} broken ones")
+    print(f"PASS: the test inventory takes a clean log and refuses {len(BROKEN) + len(REQUIRED_BROKEN) + 1} broken ones")
     return 0
 
 

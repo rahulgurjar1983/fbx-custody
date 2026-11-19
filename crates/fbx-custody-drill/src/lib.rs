@@ -1105,33 +1105,104 @@ async fn fingerprint(raw: &Raw) -> Result<String, DrillError> {
 
 #[cfg(test)]
 mod tests {
-    use super::Raw;
+    use super::{DrillError, Raw};
     use serde_json::json;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
 
-    #[tokio::test]
-    async fn a_raw_call_transport_error_shows_the_host_and_no_path_or_query() {
-        let port = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
-            listener.local_addr().expect("the port").port()
-        };
+    fn dropping_port() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let port = listener.local_addr().expect("the port").port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                drop(stream);
+            }
+        });
+        port
+    }
+
+    fn answering_port(answer: &'static str) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let port = listener.local_addr().expect("the port").port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("a request");
+            let mut head = Vec::new();
+            let mut byte = [0; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).expect("the request head");
+                head.push(byte[0]);
+            }
+            let length = String::from_utf8_lossy(&head)
+                .to_ascii_lowercase()
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:").map(str::to_owned))
+                .map_or(0, |value| value.trim().parse().expect("a length"));
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).expect("the request body");
+            stream.write_all(answer.as_bytes()).expect("the answer");
+        });
+        port
+    }
+
+    async fn raw_error_at(port: u16) -> DrillError {
         let raw = Raw {
             http: reqwest::Client::new(),
             url: format!(
-                "http://SECRETUSER:SECRETPASS@127.0.0.1:{port}/v2/SECRETKEY?token=SECRET2"
+                "http://SECRETUSER:SECRETPASS@127.0.0.1:{port}/SECRETPATH/SECRETKEY?token=SECRET2#SECRETFRAG"
             ),
             user: "rpc".to_owned(),
             password: "SECRETPASS".to_owned(),
             wallet: "w".to_owned(),
         };
-        let error = raw
-            .call(true, "getwalletinfo", json!([]))
+        raw.call(true, "getwalletinfo", json!([]))
             .await
-            .expect_err("nothing listens");
-        for text in [error.to_string(), format!("{error:?}")] {
-            for secret in ["SECRETUSER", "SECRETPASS", "SECRETKEY", "SECRET2", "v2"] {
-                assert!(!text.contains(secret), "{secret} printed: {text}");
-            }
-            assert!(text.contains("127.0.0.1"), "the host not printed: {text}");
+            .expect_err("no JSON-RPC answer")
+    }
+
+    fn shows_the_host_only(error: &DrillError, display: &str) {
+        assert!(
+            matches!(error, DrillError::Backend(_)),
+            "not the node: {error:?}"
+        );
+        assert_eq!(error.to_string(), display);
+        let shown = format!("{error:?}");
+        for secret in [
+            "SECRETUSER",
+            "SECRETPASS",
+            "SECRETPATH",
+            "SECRETKEY",
+            "SECRET2",
+            "SECRETFRAG",
+        ] {
+            assert!(!shown.contains(secret), "{secret} printed: {shown}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_raw_call_transport_error_shows_the_host_and_no_path_or_query() {
+        let port = dropping_port();
+        shows_the_host_only(
+            &raw_error_at(port).await,
+            &format!("the node: error sending request for url (http://127.0.0.1:{port}/)"),
+        );
+    }
+
+    #[tokio::test]
+    async fn a_raw_call_server_error_shows_the_host_and_no_path_or_query() {
+        let port =
+            answering_port("HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n");
+        shows_the_host_only(
+            &raw_error_at(port).await,
+            &format!("the node: error decoding response body for url (http://127.0.0.1:{port}/)"),
+        );
+    }
+
+    #[tokio::test]
+    async fn a_raw_call_undecodable_answer_shows_the_host_and_no_path_or_query() {
+        let port = answering_port("HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\nxyz");
+        shows_the_host_only(
+            &raw_error_at(port).await,
+            &format!("the node: error decoding response body for url (http://127.0.0.1:{port}/)"),
+        );
     }
 }

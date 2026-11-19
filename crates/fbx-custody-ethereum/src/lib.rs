@@ -446,59 +446,142 @@ pub use providers::{BlockRef, Finality, PairError, PairedReader};
 
 #[cfg(test)]
 mod tests {
-    use super::{Error, Rpc};
+    use super::{Error, Rpc, redacted};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
     use std::time::Duration;
 
-    const SECRETS: [&str; 5] = ["SECRETUSER", "SECRETPASS", "SECRETKEY", "SECRET2", "v2"];
+    const SECRETS: [&str; 6] = [
+        "SECRETUSER",
+        "SECRETPASS",
+        "SECRETPATH",
+        "SECRETKEY",
+        "SECRET2",
+        "SECRETFRAG",
+    ];
 
-    fn shows_the_host_only(text: &str, host: &str) {
+    const PATH: &str = "/SECRETPATH/SECRETKEY?token=SECRET2#SECRETFRAG";
+
+    fn holds_no_secret(text: &str) {
         for secret in SECRETS {
             assert!(!text.contains(secret), "{secret} printed: {text}");
         }
-        assert!(text.contains(host), "{host} not printed: {text}");
     }
 
-    fn closed_port() -> u16 {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
-        listener.local_addr().expect("the port").port()
+    fn dropping_port() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let port = listener.local_addr().expect("the port").port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                drop(stream);
+            }
+        });
+        port
+    }
+
+    fn answering_port(answer: &'static str) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let port = listener.local_addr().expect("the port").port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("a request");
+            let mut head = Vec::new();
+            let mut byte = [0; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).expect("the request head");
+                head.push(byte[0]);
+            }
+            let length = String::from_utf8_lossy(&head)
+                .to_ascii_lowercase()
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:").map(str::to_owned))
+                .map_or(0, |value| value.trim().parse().expect("a length"));
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).expect("the request body");
+            stream.write_all(answer.as_bytes()).expect("the answer");
+        });
+        port
+    }
+
+    async fn transport_error_at(port: u16) -> Error {
+        let rpc = Rpc::new(
+            format!("http://SECRETUSER:SECRETPASS@127.0.0.1:{port}{PATH}"),
+            Duration::from_secs(2),
+        );
+        rpc.chain_id().await.expect_err("no JSON-RPC answer")
+    }
+
+    fn shows_the_host_only(error: &Error, display: &str) {
+        holds_no_secret(&format!("{error:?}"));
+        let Error::Transport(transport) = error else {
+            panic!("not a transport error: {error:?}");
+        };
+        assert_eq!(transport.to_string(), display);
+        holds_no_secret(&format!("{transport:?}"));
+        let mut source = std::error::Error::source(transport);
+        while let Some(cause) = source {
+            holds_no_secret(&format!("{cause} | {cause:?}"));
+            source = cause.source();
+        }
     }
 
     #[test]
     fn rpc_debug_shows_the_host_and_no_provider_secret() {
         let rpc = Rpc::new(
-            "https://SECRETUSER:SECRETPASS@node.example/v2/SECRETKEY?token=SECRET2".to_owned(),
+            format!("https://SECRETUSER:SECRETPASS@node.example{PATH}"),
             Duration::from_secs(2),
         );
-        shows_the_host_only(&format!("{rpc:?}"), "node.example");
-        shows_the_host_only(&format!("{rpc:#?}"), "node.example");
+        for text in [format!("{rpc:?}"), format!("{rpc:#?}")] {
+            holds_no_secret(&text);
+            assert!(text.contains(r#"url: "https://node.example/""#), "{text}");
+        }
+    }
+
+    #[test]
+    fn redacted_shows_the_host_only_for_every_kind_of_url() {
+        for (url, shown) in [
+            (
+                "http://SECRETUSER:SECRETPASS@[::1]:8332/SECRETPATH?token=SECRET2#SECRETFRAG",
+                "http://[::1]:8332/",
+            ),
+            ("unix:/run/SECRETKEY", "unix:/"),
+            ("localhost:18443/SECRETKEY", "localhost:%2F"),
+            ("not a url", "an unparsable URL"),
+            ("https://h.example/#SECRETFRAG", "https://h.example/"),
+        ] {
+            assert_eq!(redacted(url), shown, "{url}");
+        }
     }
 
     #[tokio::test]
     async fn a_transport_error_shows_the_host_and_no_provider_secret() {
-        let rpc = Rpc::new(
-            format!(
-                "http://SECRETUSER:SECRETPASS@127.0.0.1:{}/v2/SECRETKEY?token=SECRET2",
-                closed_port()
-            ),
-            Duration::from_secs(2),
+        let port = dropping_port();
+        let error = transport_error_at(port).await;
+        shows_the_host_only(
+            &error,
+            &format!("error sending request for url (http://127.0.0.1:{port}/)"),
         );
-        let error = rpc.chain_id().await.expect_err("nothing listens");
-        shows_the_host_only(&format!("{error:?}"), "127.0.0.1");
-        let Error::Transport(transport) = &error else {
-            panic!("not a transport error: {error:?}");
-        };
-        shows_the_host_only(&format!("{transport}"), "127.0.0.1");
-        shows_the_host_only(&format!("{transport:?}"), "127.0.0.1");
-        let mut chain = String::new();
-        let mut source = std::error::Error::source(transport);
-        while let Some(cause) = source {
-            let text = format!("{cause} | {cause:?}");
-            for secret in SECRETS {
-                assert!(!text.contains(secret), "{secret} printed: {text}");
-            }
-            chain.push_str(&text);
-            source = cause.source();
-        }
-        shows_the_host_only(&chain, "127.0.0.1");
+    }
+
+    #[tokio::test]
+    async fn a_server_error_status_shows_the_host_and_no_provider_secret() {
+        let port =
+            answering_port("HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n");
+        let error = transport_error_at(port).await;
+        shows_the_host_only(
+            &error,
+            &format!(
+                "HTTP status server error (500 Internal Server Error) for url (http://127.0.0.1:{port}/)"
+            ),
+        );
+    }
+
+    #[tokio::test]
+    async fn an_undecodable_answer_shows_the_host_and_no_provider_secret() {
+        let port = answering_port("HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\nxyz");
+        let error = transport_error_at(port).await;
+        shows_the_host_only(
+            &error,
+            &format!("error decoding response body for url (http://127.0.0.1:{port}/)"),
+        );
     }
 }

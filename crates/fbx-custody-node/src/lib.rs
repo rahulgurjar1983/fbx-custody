@@ -1159,7 +1159,7 @@ impl Custody for BitcoinNode {
 mod tests {
     use std::sync::{Arc, PoisonError};
 
-    use super::{Link, Mark, Rpc, registry, wallet_exclusion};
+    use super::{CustodyError, Link, Mark, Rpc, registry, wallet_exclusion};
 
     fn registered(name: &str) -> bool {
         registry()
@@ -1185,16 +1185,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_quarantine_names_the_node_by_host_only() {
-        let port = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
-            listener.local_addr().expect("the port").port()
-        };
-        let link = Link {
+    async fn a_quarantine_names_each_node_by_position_and_host_only() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let port = listener.local_addr().expect("the port").port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                drop(stream);
+            }
+        });
+        let link = |path: &str| Link {
             http: reqwest::Client::new(),
             rpc: Rpc {
                 url: format!(
-                    "http://SECRETUSER:SECRETPASS@127.0.0.1:{port}/v2/SECRETKEY?token=SECRET2"
+                    "http://SECRETUSER:SECRETPASS@127.0.0.1:{port}/SECRETPATH/{path}?token=SECRET2#SECRETFRAG"
                 ),
                 user: "rpc".to_owned(),
                 password: "SECRETPASS".to_owned(),
@@ -1202,13 +1205,33 @@ mod tests {
             },
         };
         let mut mark = Mark::default();
-        mark.quarantine(&link);
-        let error = mark.confirm_all().await.expect_err("nothing listens");
-        for text in [error.to_string(), format!("{error:?}")] {
-            for secret in ["SECRETUSER", "SECRETPASS", "SECRETKEY", "SECRET2", "v2"] {
-                assert!(!text.contains(secret), "{secret} printed: {text}");
-            }
-            assert!(text.contains("127.0.0.1"), "the host not printed: {text}");
+        mark.quarantine(&link("a"));
+        mark.quarantine(&link("b"));
+        let error = mark.confirm_all().await.expect_err("nothing answers");
+        assert!(
+            matches!(&error, CustodyError::Quarantined(_)),
+            "not a quarantine: {error:?}"
+        );
+        let host = format!("http://127.0.0.1:{port}/");
+        let failed = format!(
+            "walletlock did not complete: error sending request for url ({host}) (wallet w)"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "the wallet is quarantined: the wallet's lock is still not confirmed on link 1 at {host}: {failed}; link 2 at {host}: {failed}"
+            )
+        );
+        let shown = format!("{error:?}");
+        for secret in [
+            "SECRETUSER",
+            "SECRETPASS",
+            "SECRETPATH",
+            "SECRETKEY",
+            "SECRET2",
+            "SECRETFRAG",
+        ] {
+            assert!(!shown.contains(secret), "{secret} printed: {shown}");
         }
     }
 }
