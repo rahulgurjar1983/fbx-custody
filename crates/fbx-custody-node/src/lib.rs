@@ -129,10 +129,7 @@ pub fn redacted(url: &str) -> String {
     )
 }
 
-/// Makes the URL a `reqwest::Error` keeps host-only, as [`redacted`] shows it.
-#[doc(hidden)]
-#[must_use]
-pub fn redacted_error(mut error: reqwest::Error) -> reqwest::Error {
+fn redacted_error(mut error: reqwest::Error) -> reqwest::Error {
     if let Some(url) = error.url_mut() {
         host_only(url);
     }
@@ -210,13 +207,10 @@ impl Mark {
     /// Locks and confirms the wallet on every quarantined node, and clears each that confirms.
     async fn confirm_all(&mut self) -> Result<(), CustodyError> {
         let mut failed = Vec::new();
-        for (position, link) in (1_usize..).zip(self.quarantined.clone()) {
+        for link in self.quarantined.clone() {
             match lock_and_confirm(&link).await {
                 Ok(()) => self.clear(&link),
-                Err(e) => failed.push(format!(
-                    "link {position} at {}: {e}",
-                    redacted(&link.rpc.url)
-                )),
+                Err(e) => failed.push(format!("{}: {e}", redacted(&link.rpc.url))),
             }
         }
         if failed.is_empty() {

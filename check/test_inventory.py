@@ -64,8 +64,14 @@ def main():
         print(f"FAIL: the cargo test log cannot be read: {e}")
         return 2
     rows, problems = inventory(text)
-    ran = {name for name, _ in rows}
-    problems.extend(f"{name} did not run" for name in required if name not in ran)
+    ran = {}
+    for name, passed in rows:
+        ran[name] = max(ran.get(name, 0), passed)
+    for name in required:
+        if name not in ran:
+            problems.append(f"{name} did not run")
+        elif ran[name] == 0:
+            problems.append(f"{name} ran 0 tests")
     print("| Test binary | Passed |")
     print("| --- | --- |")
     for name, passed in rows:

@@ -17,7 +17,7 @@ use fbx_custody_api::{
     AccountId, Address, AttemptKind, Broadcast, Cursor, Custody, CustodyWrite, Outpoint, Signed,
     Status,
 };
-use fbx_custody_node::{BitcoinNode, Rpc, redacted, redacted_error};
+use fbx_custody_node::{BitcoinNode, Rpc, redacted};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -34,6 +34,16 @@ pub struct Settings {
     pub wallet: String,
     /// The drill's state file.
     pub state: PathBuf,
+}
+
+fn redacted_error(error: reqwest::Error) -> reqwest::Error {
+    match error
+        .url()
+        .and_then(|url| reqwest::Url::parse(&redacted(url.as_str())).ok())
+    {
+        Some(url) => error.with_url(url),
+        None => error.without_url(),
+    }
 }
 
 impl fmt::Debug for Settings {
