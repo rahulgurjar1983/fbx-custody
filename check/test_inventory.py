@@ -52,16 +52,26 @@ def inventory(text):
 
 
 def main():
-    if len(sys.argv) != 2:
-        print("FAIL: usage: test_inventory.py <cargo test log>")
+    args = sys.argv[1:]
+    required = args[2:] if len(args) > 2 and args[1] == "--require" else []
+    if len(args) != 1 and not required:
+        print("FAIL: usage: test_inventory.py <cargo test log> [--require <test binary>...]")
         return 2
-    path = Path(sys.argv[1])
+    path = Path(args[0])
     try:
         text = path.read_text()
     except OSError as e:
         print(f"FAIL: the cargo test log cannot be read: {e}")
         return 2
     rows, problems = inventory(text)
+    ran = {}
+    for name, passed in rows:
+        ran[name] = max(ran.get(name, 0), passed)
+    for name in required:
+        if name not in ran:
+            problems.append(f"{name} did not run")
+        elif ran[name] == 0:
+            problems.append(f"{name} ran 0 tests")
     print("| Test binary | Passed |")
     print("| --- | --- |")
     for name, passed in rows:

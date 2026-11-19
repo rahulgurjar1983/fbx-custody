@@ -100,11 +100,40 @@ pub struct Rpc {
 impl fmt::Debug for Rpc {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Rpc")
-            .field("url", &self.url)
+            .field("url", &redacted(&self.url))
             .field("user", &self.user)
             .field("wallet", &self.wallet)
             .finish_non_exhaustive()
     }
+}
+
+fn host_only(url: &mut reqwest::Url) {
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_path("/");
+    url.set_query(None);
+    url.set_fragment(None);
+}
+
+/// Shows a URL's scheme, host and port only, never its user, password, path, query or
+/// fragment; `an unparsable URL` when it does not parse.
+#[doc(hidden)]
+#[must_use]
+pub fn redacted(url: &str) -> String {
+    reqwest::Url::parse(url).map_or_else(
+        |_error| "an unparsable URL".to_owned(),
+        |mut url| {
+            host_only(&mut url);
+            url.to_string()
+        },
+    )
+}
+
+fn redacted_error(mut error: reqwest::Error) -> reqwest::Error {
+    if let Some(url) = error.url_mut() {
+        host_only(url);
+    }
+    error
 }
 
 /// The Bitcoin node backend for one rail.
@@ -181,7 +210,7 @@ impl Mark {
         for link in self.quarantined.clone() {
             match lock_and_confirm(&link).await {
                 Ok(()) => self.clear(&link),
-                Err(e) => failed.push(format!("{}: {e}", link.rpc.url)),
+                Err(e) => failed.push(format!("{}: {e}", redacted(&link.rpc.url))),
             }
         }
         if failed.is_empty() {
@@ -768,7 +797,11 @@ impl Link {
         };
         let transport = |e: reqwest::Error| CustodyError::Transport {
             method,
-            detail: e.to_string(),
+            detail: if wallet {
+                format!("{} (wallet {})", redacted_error(e), self.rpc.wallet)
+            } else {
+                redacted_error(e).to_string()
+            },
         };
         let body = self
             .http
@@ -1134,7 +1167,7 @@ impl Custody for BitcoinNode {
 mod tests {
     use std::sync::{Arc, PoisonError};
 
-    use super::{registry, wallet_exclusion};
+    use super::{CustodyError, Link, Mark, Rpc, registry, wallet_exclusion};
 
     fn registered(name: &str) -> bool {
         registry()
@@ -1157,5 +1190,56 @@ mod tests {
         drop((one, two, other));
         let _someone_else = wallet_exclusion("someone-else");
         assert!(!registered("forget-me") && !registered("Forget-me"));
+    }
+
+    #[tokio::test]
+    async fn a_quarantine_names_each_node_by_host_and_wallet_only() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let port = listener.local_addr().expect("the port").port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                drop(stream);
+            }
+        });
+        let link = |path: &str| Link {
+            http: reqwest::Client::new(),
+            rpc: Rpc {
+                url: format!(
+                    "http://SECRETUSER:SECRETPASS@127.0.0.1:{port}/SECRETPATH/{path}?token=SECRET2#SECRETFRAG"
+                ),
+                user: "rpc".to_owned(),
+                password: "SECRETPASS".to_owned(),
+                wallet: "w".to_owned(),
+            },
+        };
+        let mut mark = Mark::default();
+        mark.quarantine(&link("a"));
+        mark.quarantine(&link("b"));
+        let error = mark.confirm_all().await.expect_err("nothing answers");
+        assert!(
+            matches!(&error, CustodyError::Quarantined(_)),
+            "not a quarantine: {error:?}"
+        );
+        let host = format!("http://127.0.0.1:{port}/");
+        let failed = format!(
+            "walletlock did not complete: error sending request for url ({host}) (wallet w)"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "the wallet is quarantined: the wallet's lock is still not confirmed on {host}: {failed}; {host}: {failed}"
+            )
+        );
+        let shown = format!("{error:?}");
+        for secret in [
+            "SECRETUSER",
+            "SECRETPASS",
+            "SECRETPATH",
+            "SECRETKEY",
+            "SECRET2",
+            "SECRETFRAG",
+        ] {
+            assert!(!shown.contains(secret), "{secret} printed: {shown}");
+        }
     }
 }

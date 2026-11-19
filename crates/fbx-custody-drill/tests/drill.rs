@@ -618,3 +618,90 @@ fn debug_output_carries_no_signed_transaction_or_rpc_credentials() {
     let shown = format!("{s:?}");
     assert!(!shown.contains("secretpw"), "{shown}");
 }
+
+const URL_SECRETS: [&str; 6] = [
+    "SECRETUSER",
+    "SECRETPASS",
+    "SECRETPATH",
+    "SECRETKEY",
+    "SECRET2",
+    "SECRETFRAG",
+];
+
+const URL_PATH: &str = "/SECRETPATH/SECRETKEY?token=SECRET2#SECRETFRAG";
+
+fn holds_no_secret(text: &str) {
+    for secret in URL_SECRETS {
+        assert!(!text.contains(secret), "{secret} printed: {text}");
+    }
+}
+
+fn settings_at(rpc_url: String, dir: &tempfile::TempDir) -> fbx_custody_drill::Settings {
+    let cookie = dir.path().join("cookie");
+    std::fs::write(&cookie, "__cookie__:SECRETPASS").expect("the cookie");
+    fbx_custody_drill::Settings {
+        rpc_url,
+        cookie,
+        wallet: "w".to_owned(),
+        state: dir.path().join("state.json"),
+    }
+}
+
+#[test]
+fn settings_debug_shows_the_host_and_no_path_or_query() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let s = settings_at(
+        format!("http://SECRETUSER:SECRETPASS@127.0.0.1:18443{URL_PATH}"),
+        &dir,
+    );
+    for text in [format!("{s:?}"), format!("{s:#?}")] {
+        holds_no_secret(&text);
+        assert!(
+            text.contains(r#"rpc_url: "http://127.0.0.1:18443/""#),
+            "{text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_off_localhost_refusal_shows_the_host_and_no_path_or_query() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let s = settings_at(
+        format!("http://SECRETUSER:SECRETPASS@10.1.2.3:18443{URL_PATH}"),
+        &dir,
+    );
+    let e = Drill::open(&s).await.expect_err("refused");
+    assert_eq!(
+        e.to_string(),
+        "setting: FBX_BITCOIN_RPC_URL http://10.1.2.3:18443/: the node's RPC must be on localhost"
+    );
+    holds_no_secret(&format!("{e:?}"));
+}
+
+#[tokio::test]
+async fn an_unreachable_node_stops_the_drill_with_the_host_only() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let port = listener.local_addr().expect("the port").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            drop(stream);
+        }
+    });
+    let dir = tempfile::tempdir().expect("a directory");
+    let s = settings_at(
+        format!("http://SECRETUSER:SECRETPASS@127.0.0.1:{port}{URL_PATH}"),
+        &dir,
+    );
+    let e = Drill::open(&s).await.expect_err("nothing answers");
+    assert!(
+        matches!(&e, fbx_custody_drill::DrillError::Backend(_)),
+        "not the node: {e:?}"
+    );
+    assert_eq!(
+        e.to_string(),
+        format!(
+            "the node: getblockchaininfo did not complete: error sending request for url (http://127.0.0.1:{port}/)"
+        )
+    );
+    holds_no_secret(&format!("{e:?}"));
+}

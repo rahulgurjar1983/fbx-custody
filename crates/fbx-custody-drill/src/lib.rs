@@ -17,7 +17,7 @@ use fbx_custody_api::{
     AccountId, Address, AttemptKind, Broadcast, Cursor, Custody, CustodyWrite, Outpoint, Signed,
     Status,
 };
-use fbx_custody_node::{BitcoinNode, Rpc};
+use fbx_custody_node::{BitcoinNode, Rpc, redacted};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -36,16 +36,13 @@ pub struct Settings {
     pub state: PathBuf,
 }
 
-fn redacted(url: &str) -> String {
-    match reqwest::Url::parse(url) {
-        Ok(mut u) => {
-            if !u.username().is_empty() || u.password().is_some() {
-                let _ = u.set_username("");
-                let _ = u.set_password(None);
-            }
-            u.to_string()
-        }
-        Err(_) => "an unparsable URL".to_owned(),
+fn redacted_error(error: reqwest::Error) -> reqwest::Error {
+    match error
+        .url()
+        .and_then(|url| reqwest::Url::parse(&redacted(url.as_str())).ok())
+    {
+        Some(url) => error.with_url(url),
+        None => error.without_url(),
     }
 }
 
@@ -396,10 +393,10 @@ impl Raw {
             .json(&json!({"jsonrpc": "1.0", "id": "drill", "method": method, "params": params}))
             .send()
             .await
-            .map_err(backend)?
+            .map_err(|e| backend(redacted_error(e)))?
             .json()
             .await
-            .map_err(backend)?;
+            .map_err(|e| backend(redacted_error(e)))?;
         if !answer["error"].is_null() {
             return Err(DrillError::Backend(format!(
                 "{method}: {}",
@@ -1089,4 +1086,108 @@ async fn fingerprint(raw: &Raw) -> Result<String, DrillError> {
     Ok(hex(
         sha256::Hash::hash(descs.join("\n").as_bytes()).as_byte_array()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DrillError, Raw};
+    use serde_json::json;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn dropping_port() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let port = listener.local_addr().expect("the port").port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                drop(stream);
+            }
+        });
+        port
+    }
+
+    fn answering_port(answer: &'static str) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let port = listener.local_addr().expect("the port").port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("a request");
+            let mut head = Vec::new();
+            let mut byte = [0; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).expect("the request head");
+                head.push(byte[0]);
+            }
+            let length = String::from_utf8_lossy(&head)
+                .to_ascii_lowercase()
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:").map(str::to_owned))
+                .map_or(0, |value| value.trim().parse().expect("a length"));
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).expect("the request body");
+            stream.write_all(answer.as_bytes()).expect("the answer");
+        });
+        port
+    }
+
+    async fn raw_error_at(port: u16) -> DrillError {
+        let raw = Raw {
+            http: reqwest::Client::new(),
+            url: format!(
+                "http://SECRETUSER:SECRETPASS@127.0.0.1:{port}/SECRETPATH/SECRETKEY?token=SECRET2#SECRETFRAG"
+            ),
+            user: "rpc".to_owned(),
+            password: "SECRETPASS".to_owned(),
+            wallet: "w".to_owned(),
+        };
+        raw.call(true, "getwalletinfo", json!([]))
+            .await
+            .expect_err("no JSON-RPC answer")
+    }
+
+    fn shows_the_host_only(error: &DrillError, display: &str) {
+        assert!(
+            matches!(error, DrillError::Backend(_)),
+            "not the node: {error:?}"
+        );
+        assert_eq!(error.to_string(), display);
+        let shown = format!("{error:?}");
+        for secret in [
+            "SECRETUSER",
+            "SECRETPASS",
+            "SECRETPATH",
+            "SECRETKEY",
+            "SECRET2",
+            "SECRETFRAG",
+        ] {
+            assert!(!shown.contains(secret), "{secret} printed: {shown}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_raw_call_transport_error_shows_the_host_and_no_path_or_query() {
+        let port = dropping_port();
+        shows_the_host_only(
+            &raw_error_at(port).await,
+            &format!("the node: error sending request for url (http://127.0.0.1:{port}/)"),
+        );
+    }
+
+    #[tokio::test]
+    async fn a_raw_call_server_error_shows_the_host_and_no_path_or_query() {
+        let port =
+            answering_port("HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n");
+        shows_the_host_only(
+            &raw_error_at(port).await,
+            &format!("the node: error decoding response body for url (http://127.0.0.1:{port}/)"),
+        );
+    }
+
+    #[tokio::test]
+    async fn a_raw_call_undecodable_answer_shows_the_host_and_no_path_or_query() {
+        let port = answering_port("HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\nxyz");
+        shows_the_host_only(
+            &raw_error_at(port).await,
+            &format!("the node: error decoding response body for url (http://127.0.0.1:{port}/)"),
+        );
+    }
 }
