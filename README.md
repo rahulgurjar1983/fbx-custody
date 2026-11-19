@@ -44,3 +44,13 @@ reconciliation of what the wallet holds against what moved. It never runs in pro
 - Verify: `eval "$(check/bitcoind.sh)"`, then `cargo test --workspace --locked > test.log 2>&1 &&
   python3 check/test_inventory.py test.log`: `PASS`, with every test binary's count (CI writes the same
   table to its job summary).
+
+## URLs never print (spec 4)
+
+A `Debug`, `Display` or error text in any crate shows a provider or node URL's scheme, host and
+port only, never its user, password, path or query (a provider URL carries its key there).
+
+- Verify: `eval "$(check/anvil.sh)"`, `check/token_artifact.sh` and `eval "$(check/bitcoind.sh)"`,
+  then `cargo test -p fbx-custody-ethereum -p fbx-custody-node -p fbx-custody-drill --locked >
+  test.log 2>&1 && python3 check/test_inventory.py test.log`: `PASS`, with the
+  `provider_urls_never_print` and `url_secrets_never_print` test binaries in the inventory.
