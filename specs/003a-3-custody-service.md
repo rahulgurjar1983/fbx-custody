@@ -71,7 +71,10 @@ is missing, unencrypted or not a descriptor wallet (1m section 4, "Bitcoin walle
 backend's `house()` address is not the rail's one journaled house address (`rail_state`, **new**),
 in which case it prints that address for the operator's `house_address` call. While the exchange
 cannot be reached it waits and does nothing else: the journal check comes before the first `lease`
-call. A **page** is one line on standard error, `page rail=… cause=… detail=…`, never carrying
+call. So does each rail's node: until `connect` answers for every rail it runs, it pages each try
+and does not ask for the lease, so a service that cannot reach its node never keeps a healthy
+standby out (slice 2 review round 1). A node lost once the lease is held is section 7's row "The
+node is down or over its bound": the pass ends and the lease is kept. A **page** is one line on standard error, `page rail=… cause=… detail=…`, never carrying
 signed bytes; carrying it to a person is slice 9's. The node may be pruned, and the backend needs
 no transaction index. The page and pause about a month of blocks before `pruneheight` reaches the
 wallet's birth height (the operating rule for the pilot's node) is not built here: slice 7 adds it
@@ -104,7 +107,13 @@ move it; production passes the system's monotonic clock.
   passes do. It notes the monotonic time `t0` before it sends. An answer that arrives at or after
   `t0 + lease_ms` is dropped. An answer in time sets the deadline to `t0 + lease_ms` and the token
   to the answer's. `lease_ms` is read from the answer, never assumed. The exchange's expiry is then
-  never before the deadline.
+  never before the deadline. An answer that arrives after the lease was dropped while it was on
+  its way (a 409 `lease` in a pass) is discarded and holds nothing: the lease counts its drops,
+  the renewal reads that count when it sends, and an answer under another count is not kept
+  (slice 2 review round 1). Searched on 2026-11-24, "lease renewal stale response epoch
+  generation counter discard late reply distributed lock client": the published pattern is the
+  fencing token, which the writer already checks (1o); no library keeps a client's own view of a
+  lease, so the count is a field of `Lease`.
 - **Holding** means the clock is before the deadline. A token that differs from the one held (the
   lease was lost and taken again) abandons the pass in progress; the next starts from `watch`.
 - **Not holding** (409 `held`, no answer, a deadline passed, or a 409 `lease` on any write, which
@@ -902,10 +911,11 @@ file, not committed):
   1,000 deepest. The cursor moves only after one gate check finds every disposition of the batch
   inside the verified run; with an empty batch it still needs a 200 of the noted generation. The
   Bitcoin backend's cursor is `height:hash`, the journal's `{hash, height}`.
-- **The binary**: after the journal check it starts the lease task, then each tick connects the
-  node if it is not connected (cookie read again each time) and runs one pass per rail. A node
-  that cannot be reached is a pass that fails at its first step: it pages, and the lease task
-  goes on. Rows of section 3 about the node (its chain, its filter index, the wallet's birth,
+- **The binary**: after the journal check it connects each rail's node, again each tick until
+  it answers (cookie read again each time), paging each failure and asking for no lease; then it
+  starts the lease task and runs one pass per rail each tick (review round 1: a binary that took
+  the lease before its node kept a healthy standby out). A node lost later is a pass that fails at
+  its node step: it pages, and the lease task goes on (section 7). Rows of section 3 about the node (its chain, its filter index, the wallet's birth,
   the house address, the pilot flag's passphrase) are not built here: they need `rail_state`
   (slice 6) or come with slice 5's backend.
 - **Not built here**: own change (slice 3, row 11), flags (slice 6), withdrawals in `pending`.
@@ -952,9 +962,19 @@ writes.
   passes the lease's length without renewing while an address request waits; the second takes
   over; the first's pass sends no byte to the exchange (a counting proxy in front of it), and the
   second's pass journals the address.
-- row 28 (the renewal), `a_failing_pass_skips_no_watch_and_no_renewal`: the binary with a node
-  that does not answer pages every pass and still says `lease held` for longer than the lease,
-  while a second holder is `held` throughout. The watches are slice 7's.
+- row 28 (the renewal), `a_failing_pass_skips_no_watch_and_no_renewal`: the binary runs against
+  the real node through the node RPC proxy, and a real pass journals an account's address; then
+  the proxy drops every `getblockchaininfo` (the backend's `tip`), so each later pass fails at its
+  node step and pages. Counted by the proxy's dropped calls, not by a timer: once more passes have
+  failed than fit in the lease's length, the binary has said only `lease held` and a second
+  holder is `held`. The watches are slice 7's.
+- row 4 (no lease without the node), `a_service_without_its_node_leaves_the_lease_free`: the
+  binary's node proxy drops `getblockchaininfo` from the start; after two dropped connects a
+  second holder takes the free lease; once the proxy forwards again, the binary's first word is
+  `lease standby`.
+- row 3 (a renewal after a drop), `a_renewal_answered_after_a_drop_holds_nothing`: a held lease's
+  renewal answer is held in the exchange proxy; the lease is dropped as a 409 `lease` drops it;
+  the released answer holds nothing, and the next renewal is taken.
 - `pending_deposits_are_shown` (no row; the `pending` of slice 2): a deposit at 2 confirmations
   is in the account's `pending` with 2 confirmations.
 
@@ -980,8 +1000,8 @@ waits for (section 8) and counts as not done until then.
 |---|---|---|---|
 | 1 | A missing setting, a key others can read, a plain URL, another journal's launch hash and a rail the journal does not have each stop the start, exit 2, naming the cause; the journal's own launch hash and rail reach the lease loop | `a_bad_setting_exits_2_naming_it`, `another_journals_launch_hash_is_refused`, `a_rails_journal_answer_parses_and_another_rail_is_refused`, `a_matching_launch_hash_reaches_the_lease_loop` | 1 |
 | 2 | An exchange whose certificate another CA issued is not spoken to | `an_exchange_from_another_ca_is_refused` | 1 |
-| 3 | A lease answer held past `t0 + lease_ms` is dropped, and the service writes nothing | `a_late_lease_answer_is_dropped` | 1 |
-| 4 | Two services, one exchange: the second is `held`; when the first is frozen past its lease the second takes over; the first, woken, makes no fenced call after its deadline (observed at the exchange: none arrives). The writer refusing a stale token is the exchange's own test (1o Done-when 17) | `second_service_is_fenced`, `a_woken_service_makes_no_fenced_call` | 1 (the lease), 2 (no fenced call) |
+| 3 | A lease answer held past `t0 + lease_ms` is dropped, and the service writes nothing; an answer that arrives after the lease was dropped holds nothing | `a_late_lease_answer_is_dropped`, `a_renewal_answered_after_a_drop_holds_nothing` | 1, 2 (after a drop) |
+| 4 | Two services, one exchange: the second is `held`; when the first is frozen past its lease the second takes over; the first, woken, makes no fenced call after its deadline (observed at the exchange: none arrives). A service that cannot reach its node does not take the lease. The writer refusing a stale token is the exchange's own test (1o Done-when 17) | `second_service_is_fenced`, `a_woken_service_makes_no_fenced_call`, `a_service_without_its_node_leaves_the_lease_free` | 1 (the lease), 2 (no fenced call; no lease without the node) |
 | 5 | With no verified position (503 `backup`) no cursor moves and nothing is broadcast, while credits and removals go on | `no_verified_position_stops_broadcasts_and_cursors` | 2 (the cursor), 3 (the broadcast) |
 | 6 | After a recovery, a record that survived passes the gate again once its write is repeated; an orphaned one never passes on its old position | `a_surviving_record_passes_after_the_repeat`, `an_orphaned_record_never_passes_on_its_old_position` | 2, blocked |
 | 7 | A recovery between the check and the act leaves the record the act relied on on the active chain | `a_recovery_between_check_and_act_keeps_the_record` | 3, blocked |
