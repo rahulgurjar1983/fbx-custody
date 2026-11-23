@@ -45,6 +45,20 @@ reconciliation of what the wallet holds against what moved. It never runs in pro
   python3 check/test_inventory.py test.log`: `PASS`, with every test binary's count (CI writes the same
   table to its job summary).
 
+## The custody service (spec 3a-3, slice 1)
+
+`fbx-custody-service` reads its settings from the environment and exits 2 naming a missing or
+refused one, or a journal other than `FBX_CUSTODY_JOURNAL`. It speaks to the exchange's custody
+listener over mutual TLS, trusting only `FBX_CUSTODY_CA`, and holds the custody lease on an
+injected monotonic clock: an answer that arrives at or after `t0 + lease_ms` is dropped, and a
+second service stands by until the first's lease runs out. Until the exchange can launch a test
+journal with a rail, the binary stops at its rails check (spec 3a-3, "Slice 1 plan").
+
+- Verify: `eval "$(check/exchange.sh)"` (it builds fbx-exchange at its pinned commit and starts
+  its PostgreSQL and MinIO), then `cargo test -p fbx-custody-service --locked > test.log 2>&1 &&
+  python3 check/test_inventory.py test.log --require tests/service.rs`: `PASS`; then
+  `check/exchange.sh stop`.
+
 ## URLs never print (spec 4)
 
 A `Debug`, `Display` or error text in any crate shows a provider or node URL's scheme, host and

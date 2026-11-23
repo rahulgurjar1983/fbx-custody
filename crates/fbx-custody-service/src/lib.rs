@@ -5,10 +5,14 @@
 //! the lease's token and deadline and the active generation in memory only.
 
 use std::fmt;
-use std::path::PathBuf;
-use std::time::Duration;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use serde::Deserialize;
 
 /// The exit code of a start the settings or the journal refuse (spec 3a-3 section 3).
 pub const EXIT_REFUSED: u8 = 2;
@@ -16,16 +20,35 @@ pub const EXIT_REFUSED: u8 = 2;
 /// The tick: one lease renewal, then one pass per rail (spec 3a-3 section 10, decided 1).
 pub const TICK: Duration = Duration::from_secs(5);
 
-/// The bound of an internal call sent while no lease is held and no answer has given `lease_ms`.
+/// The bound of an internal call sent while no lease is held and no answer has given `lease_ms`:
+/// the custody lease of spec 1o section 4.
 pub const FIRST_CALL_BOUND: Duration = Duration::from_secs(30);
+
+/// The rails this build has a backend for.
+pub const RAILS_WITH_A_BACKEND: [&str; 3] =
+    ["BTC/bitcoin", "BTC/bitcoin-regtest", "BTC/bitcoin-testnet4"];
+
+/// The least watch window on a mainnet journal: a day of Bitcoin blocks.
+pub const MAINNET_WATCH_BLOCKS: u64 = 144;
+
+const LARGEST_FILE: u64 = 1024 * 1024;
 
 /// A start refused: the setting or cause it names, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused {
-    /// The setting named.
+    /// The setting named, such as `FBX_CUSTODY_KEY`.
     pub setting: String,
     /// What is wrong with it.
     pub detail: String,
+}
+
+impl Refused {
+    fn new(setting: &str, detail: impl Into<String>) -> Self {
+        Self {
+            setting: setting.to_owned(),
+            detail: detail.into(),
+        }
+    }
 }
 
 impl fmt::Display for Refused {
@@ -34,62 +57,364 @@ impl fmt::Display for Refused {
     }
 }
 
-/// The service's settings (spec 3a-3 section 3).
-#[derive(Debug)]
+impl std::error::Error for Refused {}
+
+/// The service's settings, read from the environment (spec 3a-3 section 3).
 pub struct Settings {
+    /// The launch hash of the one journal served, 64 lower-case hex digits.
+    pub journal: String,
+    /// The exchange's custody listener, `https` only.
+    pub internal_url: reqwest::Url,
+    /// The only roots trusted for that URL.
+    pub ca: Vec<CertificateDer<'static>>,
+    /// The client certificate `custody_ca` issued.
+    pub cert: CertificateDer<'static>,
+    /// Its key.
+    pub key: PrivateKeyDer<'static>,
     /// The rail ids run.
     pub rails: Vec<String>,
+    /// The node's RPC URL, on this host only.
+    pub bitcoin_rpc_url: reqwest::Url,
     /// The node's cookie file.
     pub bitcoin_rpc_cookie: PathBuf,
+    /// The node's wallet.
+    pub bitcoin_wallet: String,
+    /// The wallet's passphrase file, owner-only.
+    pub bitcoin_passphrase_file: Option<PathBuf>,
+    /// The most one attempt may pay the network, in satoshis.
+    pub bitcoin_fee_cap: u64,
+    /// The Esplora base URLs (mainnet).
+    pub explorers: Vec<reqwest::Url>,
+    /// The price sources (mainnet).
+    pub prices: Vec<reqwest::Url>,
+    /// The watch window in blocks past finality.
+    pub watch_blocks: u64,
+}
+
+impl fmt::Debug for Settings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Settings")
+            .field("journal", &self.journal)
+            .field("internal_url", &host_only(&self.internal_url))
+            .field("rails", &self.rails)
+            .field("bitcoin_rpc_url", &host_only(&self.bitcoin_rpc_url))
+            .field("bitcoin_wallet", &self.bitcoin_wallet)
+            .field("bitcoin_fee_cap", &self.bitcoin_fee_cap)
+            .field("watch_blocks", &self.watch_blocks)
+            .finish_non_exhaustive()
+    }
+}
+
+fn host_only(url: &reqwest::Url) -> String {
+    format!(
+        "{}://{}:{}",
+        url.scheme(),
+        url.host_str().unwrap_or_default(),
+        url.port_or_known_default().unwrap_or_default()
+    )
+}
+
+fn setting(name: &str) -> Result<Option<String>, Refused> {
+    match std::env::var(name) {
+        Ok(value) if value.trim().is_empty() => Err(Refused::new(name, "is set but empty")),
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(Refused::new(name, "is not Unicode")),
+    }
+}
+
+fn required(name: &str) -> Result<String, Refused> {
+    setting(name)?.ok_or_else(|| Refused::new(name, "must be set"))
+}
+
+fn read_file(name: &str, path: &Path, owner_only: bool) -> Result<Vec<u8>, Refused> {
+    let metadata = std::fs::metadata(path)
+        .map_err(|e| Refused::new(name, format!("{}: {e}", path.display())))?;
+    if !metadata.is_file() || metadata.len() > LARGEST_FILE {
+        return Err(Refused::new(
+            name,
+            format!("{} is not a file of at most 1 MiB", path.display()),
+        ));
+    }
+    if owner_only && metadata.permissions().mode() & 0o077 != 0 {
+        return Err(Refused::new(
+            name,
+            format!(
+                "{} is readable by others: it must be owner-only",
+                path.display()
+            ),
+        ));
+    }
+    std::fs::read(path).map_err(|e| Refused::new(name, format!("{}: {e}", path.display())))
+}
+
+fn certificates(name: &str, bytes: &[u8]) -> Result<Vec<CertificateDer<'static>>, Refused> {
+    let certs = CertificateDer::pem_slice_iter(bytes)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| Refused::new(name, format!("not a PEM certificate file: {e}")))?;
+    if certs.is_empty() {
+        return Err(Refused::new(name, "holds no certificate"));
+    }
+    Ok(certs)
+}
+
+fn url(name: &str, value: &str) -> Result<reqwest::Url, Refused> {
+    reqwest::Url::parse(value).map_err(|_e| Refused::new(name, "is not a URL"))
+}
+
+fn urls(name: &str, value: Option<String>) -> Result<Vec<reqwest::Url>, Refused> {
+    value.map_or_else(
+        || Ok(Vec::new()),
+        |value| value.split(',').map(|one| url(name, one.trim())).collect(),
+    )
+}
+
+fn whole(name: &str, value: &str) -> Result<u64, Refused> {
+    match value.parse::<u64>() {
+        Ok(n) if n > 0 => Ok(n),
+        _ => Err(Refused::new(name, "is not a whole number above 0")),
+    }
+}
+
+fn on_this_host(url: &reqwest::Url) -> bool {
+    matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+}
+
+fn two_hosts(name: &str, list: &[reqwest::Url]) -> Result<(), Refused> {
+    if list.len() < 2 {
+        return Err(Refused::new(name, "needs two sources on a mainnet journal"));
+    }
+    let mut hosts: Vec<&str> = list.iter().filter_map(reqwest::Url::host_str).collect();
+    hosts.sort_unstable();
+    hosts.dedup();
+    if hosts.len() < list.len() {
+        return Err(Refused::new(name, "names two sources on one host"));
+    }
+    Ok(())
 }
 
 impl Settings {
-    /// Reads and checks the settings.
+    /// Reads and checks every setting that needs no answer from the exchange.
     ///
     /// # Errors
-    /// Not built yet.
+    /// A missing or empty setting, or one section 3 refuses, named.
     pub fn from_env() -> Result<Self, Refused> {
-        unimplemented!("spec 3a-3 slice 1")
+        let journal = required("FBX_CUSTODY_JOURNAL")?;
+        if journal.len() != 64
+            || !journal
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(Refused::new(
+                "FBX_CUSTODY_JOURNAL",
+                "is not 64 lower-case hex digits",
+            ));
+        }
+        let internal_url = url(
+            "FBX_CUSTODY_INTERNAL_URL",
+            &required("FBX_CUSTODY_INTERNAL_URL")?,
+        )?;
+        if internal_url.scheme() != "https" || internal_url.host_str().is_none() {
+            return Err(Refused::new(
+                "FBX_CUSTODY_INTERNAL_URL",
+                "must be an https URL: there is no plain mode",
+            ));
+        }
+        let ca_path = PathBuf::from(required("FBX_CUSTODY_CA")?);
+        let ca = certificates(
+            "FBX_CUSTODY_CA",
+            &read_file("FBX_CUSTODY_CA", &ca_path, false)?,
+        )?;
+        let cert_path = PathBuf::from(required("FBX_CUSTODY_CERT")?);
+        let key_path = PathBuf::from(required("FBX_CUSTODY_KEY")?);
+        let mut certs = certificates(
+            "FBX_CUSTODY_CERT",
+            &read_file("FBX_CUSTODY_CERT", &cert_path, false)?,
+        )?;
+        if certs.len() != 1 {
+            return Err(Refused::new(
+                "FBX_CUSTODY_CERT",
+                "holds more than one certificate: the exchange refuses a client that sends an intermediate",
+            ));
+        }
+        let cert = certs.remove(0);
+        let key = PrivateKeyDer::from_pem_slice(&read_file("FBX_CUSTODY_KEY", &key_path, true)?)
+            .map_err(|e| Refused::new("FBX_CUSTODY_KEY", format!("not a PEM private key: {e}")))?;
+        let rails: Vec<String> = required("FBX_CUSTODY_RAILS")?
+            .split(',')
+            .map(|rail| rail.trim().to_owned())
+            .collect();
+        if let Some(rail) = rails
+            .iter()
+            .find(|rail| !RAILS_WITH_A_BACKEND.contains(&rail.as_str()))
+        {
+            return Err(Refused::new(
+                "FBX_CUSTODY_RAILS",
+                format!("{rail:?} has no backend in this build"),
+            ));
+        }
+        let bitcoin_rpc_url = url("FBX_BITCOIN_RPC_URL", &required("FBX_BITCOIN_RPC_URL")?)?;
+        if !on_this_host(&bitcoin_rpc_url) {
+            return Err(Refused::new(
+                "FBX_BITCOIN_RPC_URL",
+                "must be on 127.0.0.1, [::1] or localhost",
+            ));
+        }
+        let bitcoin_rpc_cookie = PathBuf::from(required("FBX_BITCOIN_RPC_COOKIE")?);
+        let bitcoin_wallet = required("FBX_BITCOIN_WALLET")?;
+        let bitcoin_passphrase_file = setting("FBX_BITCOIN_PASSPHRASE_FILE")?.map(PathBuf::from);
+        if let Some(path) = &bitcoin_passphrase_file {
+            read_file("FBX_BITCOIN_PASSPHRASE_FILE", path, true)?;
+        }
+        let bitcoin_fee_cap = whole("FBX_BITCOIN_FEE_CAP", &required("FBX_BITCOIN_FEE_CAP")?)?;
+        let explorers = urls("FBX_CUSTODY_EXPLORERS", setting("FBX_CUSTODY_EXPLORERS")?)?;
+        let prices = urls("FBX_CUSTODY_PRICES", setting("FBX_CUSTODY_PRICES")?)?;
+        let watch_blocks = match setting("FBX_CUSTODY_WATCH_BLOCKS")? {
+            Some(value) => whole("FBX_CUSTODY_WATCH_BLOCKS", &value)?,
+            None => MAINNET_WATCH_BLOCKS,
+        };
+        Ok(Self {
+            journal,
+            internal_url,
+            ca,
+            cert,
+            key,
+            rails,
+            bitcoin_rpc_url,
+            bitcoin_rpc_cookie,
+            bitcoin_wallet,
+            bitcoin_passphrase_file,
+            bitcoin_fee_cap,
+            explorers,
+            prices,
+            watch_blocks,
+        })
     }
 
-    /// Checks the settings against the journal.
+    /// Checks the settings against the journal the exchange serves: its launch hash, its rails,
+    /// and the settings a mainnet journal needs.
     ///
     /// # Errors
-    /// Not built yet.
-    pub fn check_journal(&self, _journal: &Journal) -> Result<(), Refused> {
-        unimplemented!("spec 3a-3 slice 1")
+    /// Another journal's launch hash, a rail the journal does not have, or a mainnet journal
+    /// without the settings it needs, named.
+    pub fn check_journal(&self, journal: &Journal) -> Result<(), Refused> {
+        if journal.launch != self.journal {
+            return Err(Refused::new(
+                "FBX_CUSTODY_JOURNAL",
+                format!(
+                    "the exchange serves the journal launched as {}, not {}",
+                    journal.launch, self.journal
+                ),
+            ));
+        }
+        if let Some(rail) = self
+            .rails
+            .iter()
+            .find(|rail| !journal.rails.iter().any(|r| r.rail == **rail))
+        {
+            return Err(Refused::new(
+                "FBX_CUSTODY_RAILS",
+                format!("{rail:?} is not one of the journal's rails"),
+            ));
+        }
+        if journal.mainnet {
+            if self.bitcoin_passphrase_file.is_none() {
+                return Err(Refused::new(
+                    "FBX_BITCOIN_PASSPHRASE_FILE",
+                    "must be set on a mainnet journal",
+                ));
+            }
+            two_hosts("FBX_CUSTODY_EXPLORERS", &self.explorers)?;
+            two_hosts("FBX_CUSTODY_PRICES", &self.prices)?;
+            if self.watch_blocks < MAINNET_WATCH_BLOCKS {
+                return Err(Refused::new(
+                    "FBX_CUSTODY_WATCH_BLOCKS",
+                    format!("must be at least {MAINNET_WATCH_BLOCKS} on a mainnet journal"),
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
 /// A failed internal call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallError {
-    /// No answer.
+    /// No answer: no connection, a TLS handshake refused, or the connection lost.
     Unreachable(String),
     /// No answer within the call's bound.
     Abandoned,
-    /// An answer other than 200.
+    /// An answer other than 200, with its status and `code`.
     Answer {
         /// The HTTP status.
         status: u16,
-        /// The body's `code`.
+        /// The body's `code`, if it has one.
         code: Option<String>,
     },
     /// A 200 answer that does not decode.
     Decode(String),
 }
 
-/// The journal the exchange serves.
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl fmt::Display for CallError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unreachable(why) => write!(f, "the exchange cannot be reached: {why}"),
+            Self::Abandoned => write!(f, "the call was abandoned at its bound"),
+            Self::Answer { status, code } => {
+                write!(
+                    f,
+                    "the exchange answered {status} {}",
+                    code.as_deref().unwrap_or("-")
+                )
+            }
+            Self::Decode(why) => write!(f, "the answer does not decode: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for CallError {}
+
+impl CallError {
+    fn is(&self, want_status: u16, want_code: &str) -> bool {
+        matches!(self, Self::Answer { status, code: Some(code) } if *status == want_status && code == want_code)
+    }
+}
+
+fn chain(error: &reqwest::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
+/// One rail of the journal, as `journal` answers it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct JournalRail {
+    /// The rail id.
+    pub rail: String,
+    /// The rail's minimum, in its asset's units.
+    pub minimum: String,
+    /// The token contract, on a token rail.
+    pub token: Option<String>,
+}
+
+/// The journal the exchange serves (spec 1o section 3, `journal`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Journal {
     /// The hash of its record at `seq` 1.
     pub launch: String,
     /// Whether it is a mainnet journal.
     pub mainnet: bool,
+    /// Its rails.
+    pub rails: Vec<JournalRail>,
 }
 
 /// A `lease` answer in time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub struct LeaseAnswer {
     /// The lease's token.
     pub token: i64,
@@ -101,6 +426,17 @@ pub struct LeaseAnswer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Generation(pub u128);
 
+impl Generation {
+    fn parse(text: &str) -> Result<Self, CallError> {
+        if text.len() != 32 {
+            return Err(CallError::Decode(format!("{text:?} is not a generation")));
+        }
+        u128::from_str_radix(text, 16)
+            .map(Self)
+            .map_err(|_e| CallError::Decode(format!("{text:?} is not a generation")))
+    }
+}
+
 /// A journal position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Position {
@@ -110,7 +446,7 @@ pub struct Position {
     pub seq: u64,
 }
 
-/// The verified run.
+/// The verified run (spec 1o section 1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedRun {
     /// The active generation.
@@ -119,106 +455,238 @@ pub struct VerifiedRun {
     pub seq: u64,
 }
 
-/// The lease holder's id.
+#[derive(Deserialize)]
+struct VerifiedRunBody {
+    generation: String,
+    seq: u64,
+}
+
+/// The lease holder's id: 128 random bits drawn at each start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Holder(pub u128);
 
 impl Holder {
-    /// Draws a new holder id.
+    /// Draws a new holder id from the operating system's random source.
+    ///
+    /// # Panics
+    /// If the operating system gives no random bytes.
     #[must_use]
     pub fn random() -> Self {
-        unimplemented!("spec 3a-3 slice 1")
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).expect("the operating system's random source");
+        Self(u128::from_be_bytes(bytes))
     }
 }
 
-/// The mutual-TLS client of the exchange's custody listener.
+impl fmt::Display for Holder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:032x}", self.0)
+    }
+}
+
+/// The mutual-TLS client of the exchange's custody listener (spec 1o section 3). It trusts only
+/// the settings' roots for that URL and sends the one client certificate.
 #[derive(Debug, Clone)]
-pub struct Exchange;
+pub struct Exchange {
+    http: reqwest::Client,
+    base: reqwest::Url,
+}
 
 impl Exchange {
-    /// Builds the client for `base`.
+    /// Builds the client from the settings.
     ///
     /// # Errors
-    /// Not built yet.
+    /// A root, certificate or key rustls refuses, named.
+    pub fn new(settings: &Settings) -> Result<Self, Refused> {
+        Self::connect(
+            &settings.internal_url,
+            &settings.ca,
+            settings.cert.clone(),
+            settings.key.clone_key(),
+        )
+    }
+
+    /// Builds the client for `base`, trusting only `roots`, with `cert` and `key` as its identity.
+    ///
+    /// # Errors
+    /// A root, certificate or key rustls refuses, named.
     pub fn connect(
-        _base: &reqwest::Url,
-        _roots: &[CertificateDer<'static>],
-        _cert: CertificateDer<'static>,
-        _key: PrivateKeyDer<'static>,
+        base: &reqwest::Url,
+        roots: &[CertificateDer<'static>],
+        cert: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
     ) -> Result<Self, Refused> {
-        unimplemented!("spec 3a-3 slice 1")
+        let mut store = rustls::RootCertStore::empty();
+        for root in roots {
+            store
+                .add(root.clone())
+                .map_err(|e| Refused::new("FBX_CUSTODY_CA", e.to_string()))?;
+        }
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Refused::new("FBX_CUSTODY_CA", e.to_string()))?
+        .with_root_certificates(store)
+        .with_client_auth_cert(vec![cert], key)
+        .map_err(|e| Refused::new("FBX_CUSTODY_KEY", e.to_string()))?;
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .tls_backend_preconfigured(tls)
+            .build()
+            .map_err(|e| Refused::new("FBX_CUSTODY_CA", chain(&e)))?;
+        Ok(Self {
+            http,
+            base: base.clone(),
+        })
+    }
+
+    async fn call(
+        &self,
+        request: reqwest::RequestBuilder,
+        bound: Duration,
+    ) -> Result<serde_json::Value, CallError> {
+        let answer = async {
+            let response = request
+                .send()
+                .await
+                .map_err(|e| CallError::Unreachable(chain(&e.without_url())))?;
+            let status = response.status().as_u16();
+            let text = response
+                .text()
+                .await
+                .map_err(|e| CallError::Unreachable(chain(&e.without_url())))?;
+            Ok::<_, CallError>((status, text))
+        };
+        let (status, text) = tokio::time::timeout(bound, answer)
+            .await
+            .map_err(|_e| CallError::Abandoned)??;
+        let body: Option<serde_json::Value> = serde_json::from_str(&text).ok();
+        if status != 200 {
+            return Err(CallError::Answer {
+                status,
+                code: body
+                    .as_ref()
+                    .and_then(|b| b["code"].as_str())
+                    .map(str::to_owned),
+            });
+        }
+        body.ok_or_else(|| CallError::Decode("not JSON".to_owned()))
+    }
+
+    fn at(&self, path: &str) -> reqwest::Url {
+        let mut url = self.base.clone();
+        url.set_path(path);
+        url
     }
 
     /// `GET journal`.
     ///
     /// # Errors
-    /// Not built yet.
-    pub async fn journal(&self, _bound: Duration) -> Result<Journal, CallError> {
-        unimplemented!("spec 3a-3 slice 1")
+    /// No answer within `bound`, an answer other than 200, or one that does not decode.
+    pub async fn journal(&self, bound: Duration) -> Result<Journal, CallError> {
+        let body = self
+            .call(self.http.get(self.at("/internal/v1/journal")), bound)
+            .await?;
+        serde_json::from_value(body).map_err(|e| CallError::Decode(e.to_string()))
     }
 
     /// `POST lease {holder}`.
     ///
     /// # Errors
-    /// Not built yet.
-    pub async fn lease(&self, _holder: Holder, _bound: Duration) -> Result<LeaseAnswer, CallError> {
-        unimplemented!("spec 3a-3 slice 1")
+    /// No answer within `bound`, an answer other than 200 (409 `held` among them), or one that
+    /// does not decode.
+    pub async fn lease(&self, holder: Holder, bound: Duration) -> Result<LeaseAnswer, CallError> {
+        let body = self
+            .call(
+                self.http
+                    .post(self.at("/internal/v1/lease"))
+                    .json(&serde_json::json!({ "holder": holder.to_string() })),
+                bound,
+            )
+            .await?;
+        serde_json::from_value(body).map_err(|e| CallError::Decode(e.to_string()))
     }
 
     /// `GET verified_run`.
     ///
     /// # Errors
-    /// Not built yet.
-    pub async fn verified_run(&self, _bound: Duration) -> Result<VerifiedRun, CallError> {
-        unimplemented!("spec 3a-3 slice 1")
+    /// No answer within `bound`, an answer other than 200 (503 `backup` among them), or one that
+    /// does not decode.
+    pub async fn verified_run(&self, bound: Duration) -> Result<VerifiedRun, CallError> {
+        let body = self
+            .call(self.http.get(self.at("/internal/v1/verified_run")), bound)
+            .await?;
+        let body: VerifiedRunBody =
+            serde_json::from_value(body).map_err(|e| CallError::Decode(e.to_string()))?;
+        Ok(VerifiedRun {
+            generation: Generation::parse(&body.generation)?,
+            seq: body.seq,
+        })
     }
 }
 
-/// A monotonic clock, injected so that a test can move it.
+/// A monotonic clock, injected so that a test can move it (spec 3a-3 section 4).
 pub trait Clock: Send + Sync {
     /// The time since the clock's own origin.
     fn now(&self) -> Duration;
 }
 
 /// The system's monotonic clock.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SystemClock;
+#[derive(Debug, Clone, Copy)]
+pub struct SystemClock {
+    origin: Instant,
+}
 
 impl SystemClock {
     /// A clock whose origin is now.
     #[must_use]
     pub fn new() -> Self {
-        unimplemented!("spec 3a-3 slice 1")
+        Self {
+            origin: Instant::now(),
+        }
+    }
+}
+
+impl Default for SystemClock {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
 impl Clock for SystemClock {
     fn now(&self) -> Duration {
-        unimplemented!("spec 3a-3 slice 1")
+        self.origin.elapsed()
     }
 }
 
 /// A clock a test moves by hand.
 #[cfg(feature = "test-util")]
 #[derive(Debug, Clone, Default)]
-pub struct TestClock;
+pub struct TestClock {
+    now: Arc<std::sync::Mutex<Duration>>,
+}
 
 #[cfg(feature = "test-util")]
 impl TestClock {
     /// Moves the clock forward by `by`.
-    pub fn advance(&self, _by: Duration) {
-        unimplemented!("spec 3a-3 slice 1")
+    ///
+    /// # Panics
+    /// If another thread panicked while it held the clock.
+    pub fn advance(&self, by: Duration) {
+        let mut now = self.now.lock().expect("the test clock");
+        *now = now.saturating_add(by);
     }
 }
 
 #[cfg(feature = "test-util")]
 impl Clock for TestClock {
     fn now(&self) -> Duration {
-        unimplemented!("spec 3a-3 slice 1")
+        *self.now.lock().expect("the test clock")
     }
 }
 
-/// The lease as held.
+/// The lease as held: its token and its deadline on the service's clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Held {
     /// The token of the lease.
@@ -230,43 +698,101 @@ pub struct Held {
 /// What one renewal did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Renewal {
-    /// The answer came in time.
+    /// The answer came in time: the lease is held to `t0 + lease_ms`. `new` is true when its
+    /// token differs from the one held before, which abandons the pass in progress.
     Taken {
         /// The token now held.
         token: i64,
         /// Whether it differs from the one held before.
         new: bool,
     },
-    /// 409 `held`.
+    /// 409 `held`: another holder has it. The service stands by.
     Standby,
-    /// The answer came at or after `t0 + lease_ms`.
+    /// The answer came at or after `t0 + lease_ms`: it is dropped.
     Late,
-    /// No usable answer.
+    /// No usable answer. The deadline held before still stands.
     Failed(CallError),
 }
 
-/// The caller side of the custody lease.
+/// The caller side of the custody lease (spec 1o section 4; spec 3a-3 section 4).
 #[derive(Debug)]
-pub struct Lease<C>(C);
+pub struct Lease<C> {
+    holder: Holder,
+    clock: C,
+    held: Option<Held>,
+    length: Option<Duration>,
+}
 
 impl<C: Clock> Lease<C> {
-    /// A lease not yet held.
-    pub fn new(_holder: Holder, _clock: C) -> Self {
-        unimplemented!("spec 3a-3 slice 1")
+    /// A lease not yet held, for `holder`, on `clock`.
+    pub const fn new(holder: Holder, clock: C) -> Self {
+        Self {
+            holder,
+            clock,
+            held: None,
+            length: None,
+        }
     }
 
-    /// The lease while the clock is before its deadline.
+    /// The holder id it sends.
+    pub const fn holder(&self) -> Holder {
+        self.holder
+    }
+
+    /// The lease while the clock is before its deadline; `None` otherwise.
     pub fn holding(&self) -> Option<Held> {
-        unimplemented!("spec 3a-3 slice 1")
+        let now = self.clock.now();
+        self.held.filter(|held| now < held.deadline)
     }
 
-    /// Sends `POST lease {holder}`.
-    pub async fn renew(&mut self, _exchange: &Exchange) -> Renewal {
-        unimplemented!("spec 3a-3 slice 1")
+    /// The bound of an internal call sent now: the deadline held, or `lease_ms` (the custody
+    /// lease before any answer) when none is held.
+    pub fn bound(&self) -> Duration {
+        let now = self.clock.now();
+        match self.holding() {
+            Some(held) => held.deadline.saturating_sub(now),
+            None => self.length.unwrap_or(FIRST_CALL_BOUND),
+        }
+    }
+
+    /// Drops the lease at once, as a 409 `lease` on any write does.
+    pub const fn drop_lease(&mut self) {
+        self.held = None;
+    }
+
+    /// Sends `POST lease {holder}` and keeps the answer only if it arrived before
+    /// `t0 + lease_ms`, `t0` being the clock's time before the request was sent.
+    pub async fn renew(&mut self, exchange: &Exchange) -> Renewal {
+        let t0 = self.clock.now();
+        let bound = self.bound();
+        match exchange.lease(self.holder, bound).await {
+            Ok(answer) => {
+                let lease_ms = Duration::from_millis(answer.lease_ms);
+                let deadline = t0.saturating_add(lease_ms);
+                if self.clock.now() >= deadline {
+                    return Renewal::Late;
+                }
+                let new = self.held.is_none_or(|held| held.token != answer.token);
+                self.held = Some(Held {
+                    token: answer.token,
+                    deadline,
+                });
+                self.length = Some(lease_ms);
+                Renewal::Taken {
+                    token: answer.token,
+                    new,
+                }
+            }
+            Err(error) if error.is(409, "held") => {
+                self.held = None;
+                Renewal::Standby
+            }
+            Err(error) => Renewal::Failed(error),
+        }
     }
 }
 
-/// A position as learned, tagged with the generation noted when the call was sent.
+/// A position as learned, tagged with the generation noted when the call that gave it was sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Learned {
     /// The record's position.
@@ -275,52 +801,69 @@ pub struct Learned {
     pub tag: Option<Generation>,
 }
 
-/// What a gate check found.
+/// What a gate check found (spec 3a-3 section 5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
-    /// Inside the verified run.
+    /// The record is inside the verified run: the act may start at once.
     Inside,
-    /// Not inside yet.
+    /// It is not inside yet.
     Outside,
-    /// 503 `backup`.
+    /// 503 `backup`: nothing is inside, on every rail.
     NoVerifiedRun,
-    /// A generation other than the noted one.
+    /// The verified run is of a generation other than the noted one: it is noted now, every
+    /// position is forgotten, and the pass ends.
     NewGeneration,
 }
 
-/// The verified-run gate.
+/// The verified-run gate: the active generation noted, and the check before an act.
 #[derive(Debug, Default)]
-pub struct Gate;
+pub struct Gate {
+    noted: Option<Generation>,
+}
 
 impl Gate {
     /// A gate with no generation noted.
     #[must_use]
-    pub fn new() -> Self {
-        unimplemented!("spec 3a-3 slice 1")
+    pub const fn new() -> Self {
+        Self { noted: None }
     }
 
-    /// The generation noted.
+    /// The generation noted: read it before sending a call whose answer gives a position.
     #[must_use]
-    pub fn noted(&self) -> Option<Generation> {
-        unimplemented!("spec 3a-3 slice 1")
+    pub const fn noted(&self) -> Option<Generation> {
+        self.noted
     }
 
     /// A position learned from a call sent while `tag` was noted.
     #[must_use]
-    pub fn learned(_position: Position, _tag: Option<Generation>) -> Learned {
-        unimplemented!("spec 3a-3 slice 1")
+    pub const fn learned(position: Position, tag: Option<Generation>) -> Learned {
+        Learned { position, tag }
     }
 
-    /// Calls `GET verified_run` and decides whether `learned` is inside.
+    /// Calls `GET verified_run` and decides whether `learned` is inside. One check serves one
+    /// act, begun at once.
     ///
     /// # Errors
-    /// Not built yet.
+    /// The call failed in any way other than 503 `backup`.
     pub async fn check(
         &mut self,
-        _exchange: &Exchange,
-        _learned: &Learned,
-        _bound: Duration,
+        exchange: &Exchange,
+        learned: &Learned,
+        bound: Duration,
     ) -> Result<Verdict, CallError> {
-        unimplemented!("spec 3a-3 slice 1")
+        let run = match exchange.verified_run(bound).await {
+            Ok(run) => run,
+            Err(error) if error.is(503, "backup") => return Ok(Verdict::NoVerifiedRun),
+            Err(error) => return Err(error),
+        };
+        if self.noted != Some(run.generation) {
+            self.noted = Some(run.generation);
+            return Ok(Verdict::NewGeneration);
+        }
+        if learned.tag == Some(run.generation) && learned.position.seq <= run.seq {
+            Ok(Verdict::Inside)
+        } else {
+            Ok(Verdict::Outside)
+        }
     }
 }
