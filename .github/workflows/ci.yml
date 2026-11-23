@@ -64,7 +64,7 @@ jobs:
           RUSTDOCFLAGS: -D warnings
       - name: lints stop a plain local build
         run: python3 check/lints_deny.py
-      - name: the stop point exists only in a debug build with the feature test-util (spec 3a-3 slice 3)
+      - name: the stop point and the test clock exist only in a debug build with the feature test-util (spec 3a-3 slice 3)
         run: python3 check/test_hooks.py
       - name: Bitcoin Core 30.2, hash-checked
         run: |

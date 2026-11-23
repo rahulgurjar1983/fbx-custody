@@ -97,8 +97,8 @@ completes the withdrawal with no `sent`.
   tests/withdrawals.rs`: `PASS`; then
   `check/exchange.sh stop`.
 - Verify: `python3 check/test_hooks.py`: `PASS`. The stop point the tests end a pass with
-  (`Service::stop_after`) builds only in the dev profile with the feature `test-util`; a release
-  build with that feature has no such function.
+  (`Service::stop_after`) and the clock they move by hand (`TestClock`) build only in the dev
+  profile with the feature `test-util`; a release build with that feature has neither.
 
 ## URLs never print (spec 4)
 
