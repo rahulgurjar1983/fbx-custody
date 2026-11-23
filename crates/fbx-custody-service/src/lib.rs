@@ -640,11 +640,10 @@ pub trait Clock: Send + Sync {
 /// The system's monotonic clock, counting suspended time: Linux `CLOCK_BOOTTIME`.
 ///
 /// `Instant` is `CLOCK_MONOTONIC`, which stops while the host is suspended, so a lease deadline on
-/// it could outlive the exchange's expiry.
-#[derive(Debug, Clone, Copy)]
-pub struct SystemClock {
-    origin: Duration,
-}
+/// it could outlive the exchange's expiry. Its origin is the boot; the lease uses only
+/// differences of its readings.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemClock;
 
 fn since_boot() -> Duration {
     let now = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
@@ -655,24 +654,16 @@ fn since_boot() -> Duration {
 }
 
 impl SystemClock {
-    /// A clock whose origin is now.
+    /// The boot clock.
     #[must_use]
-    pub fn new() -> Self {
-        Self {
-            origin: since_boot(),
-        }
-    }
-}
-
-impl Default for SystemClock {
-    fn default() -> Self {
-        Self::new()
+    pub const fn new() -> Self {
+        Self
     }
 }
 
 impl Clock for SystemClock {
     fn now(&self) -> Duration {
-        since_boot().saturating_sub(self.origin)
+        since_boot()
     }
 }
 

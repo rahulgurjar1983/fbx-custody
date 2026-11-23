@@ -10,6 +10,8 @@ command -v cargo >/dev/null || { echo "cargo is required" >&2; exit 1; }
 if [ "${1:-}" = stop ]; then
   [ -x "$src/check/test_env.sh" ] || exit 0
   "$src/check/test_env.sh" stop
+  tag="$(printf '%s' "$(cd "$src" && pwd -P)" | sha256sum | cut -c1-16)"
+  [ ! -e "/dev/shm/fbx-minio-$tag" ] || { echo "the test MinIO's data /dev/shm/fbx-minio-$tag is still there" >&2; exit 1; }
   exit 0
 fi
 [ "$#" = 0 ] || { echo "usage: $0 [stop]" >&2; exit 1; }
