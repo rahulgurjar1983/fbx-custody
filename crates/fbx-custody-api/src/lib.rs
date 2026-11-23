@@ -449,6 +449,16 @@ pub trait CustodyWrite: Custody {
         live: &[Outpoint],
     ) -> impl Future<Output = Result<Terms, CustodyError>> + Send;
 
+    /// The terms of a cancel of every attempt in `live`, all of one withdrawal's, as attempt
+    /// `next`: the coins of theirs still unspent in the chain, all paid to the house, amount 0. A
+    /// cancel takes terms, so an attempt never prepared can be cancelled. An attempt whose every
+    /// coin is spent in the chain is an error: no cancel would conflict with it. Signs nothing.
+    fn plan_cancel(
+        &self,
+        live: &[Terms],
+        next: u32,
+    ) -> impl Future<Output = Result<Terms, CustodyError>> + Send;
+
     /// Signs exactly `terms`: its coins and no other, `to` paid exactly `amount`, any other output
     /// to the house, and a fee at most `fee_cap` and above each of `replaces` by the BIP 125
     /// minimum. Any term it cannot meet is an error before the wallet signs. Not broadcast.

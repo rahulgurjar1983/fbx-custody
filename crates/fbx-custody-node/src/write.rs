@@ -988,6 +988,126 @@ impl BitcoinNode {
     }
 }
 
+impl BitcoinNode {
+    /// Signs a cancel's terms: every reserved coin, all paid to the house less the cancel's fee,
+    /// which is the replaced fees' sum plus its size at [`FEE_RATE`] + 1, as `cancel` pays. The
+    /// coins, the one output and the fee (at most `fee_cap`, above each replaced fee by the BIP 125
+    /// minimum) are checked on the unsigned transaction, before the wallet signs.
+    async fn sign_cancel(
+        &self,
+        terms: &Terms,
+        replaces: &[Signed],
+        fee_cap: u64,
+    ) -> Result<Signed, CustodyError> {
+        let refused = |detail: String| CustodyError::Decode {
+            method: "sign",
+            detail,
+        };
+        let Reserved::Outpoints(coins) = &terms.reserved;
+        if coins.is_empty() {
+            return Err(refused("the cancel reserves no coin".to_owned()));
+        }
+        let house = self.house().await?;
+        if terms.to != house || terms.amount != 0 {
+            return Err(refused(
+                "a cancel pays all it spends to the house, and nothing to anyone else".to_owned(),
+            ));
+        }
+        let mut total = 0u64;
+        for coin in coins {
+            total = total
+                .checked_add(self.coin_value(coin).await?)
+                .ok_or_else(|| overflow("the coins' total"))?;
+        }
+        let (size, fee) = cancel_fee(coins.len(), replaces)?;
+        let paid = total
+            .checked_sub(fee)
+            .ok_or_else(|| overflow("the coins do not cover the cancel's fee"))?;
+        let ins: Vec<Value> = coins
+            .iter()
+            .map(|c| json!({"txid": c.txid, "vout": c.vout, "sequence": 0xffff_fffd_u32}))
+            .collect();
+        let psbt: String = self
+            .call(
+                "createpsbt",
+                json!([ins, [{house.as_str(): btc(paid)}]]),
+                false,
+            )
+            .await?;
+        let unsigned: DecodedPsbt = self.call("decodepsbt", json!([psbt]), false).await?;
+        let mut spent = inputs("decodepsbt", &unsigned.tx)?;
+        spent.sort();
+        if &spent != coins {
+            return Err(refused(
+                "the cancel does not spend exactly the reserved coins".to_owned(),
+            ));
+        }
+        match unsigned.tx.vout.as_slice() {
+            [only]
+                if only.script.address.as_deref() == Some(house.as_str())
+                    && to_sats("decodepsbt", only.value)? == paid => {}
+            _ => {
+                return Err(refused(
+                    "the cancel has an output other than its one to the house".to_owned(),
+                ));
+            }
+        }
+        if fee > fee_cap {
+            return Err(refused(format!("the fee {fee} is above the cap {fee_cap}")));
+        }
+        for a in replaces {
+            let least = a
+                .fee
+                .checked_add(size)
+                .ok_or_else(|| overflow("the least replacement fee"))?;
+            if fee < least {
+                return Err(refused(format!(
+                    "the fee {fee} does not pass {}'s {} by the BIP 125 minimum",
+                    a.txid, a.fee
+                )));
+            }
+        }
+        let hex = self.sign_psbt(psbt).await?;
+        let signed = self
+            .signed(
+                &terms.withdrawal,
+                terms.attempt,
+                AttemptKind::Cancel,
+                hex,
+                None,
+            )
+            .await?;
+        if signed.fee != fee {
+            return Err(refused(format!(
+                "the signed cancel pays a fee of {}, not {fee}",
+                signed.fee
+            )));
+        }
+        Ok(signed)
+    }
+}
+
+/// A cancel of `coins` coins replacing `replaces`: its size estimate in virtual bytes and its
+/// fee, the replaced fees' sum plus that size at [`FEE_RATE`] + 1.
+fn cancel_fee(coins: usize, replaces: &[Signed]) -> Result<(u64, u64), CustodyError> {
+    let mut sum = 0u64;
+    for a in replaces {
+        sum = sum
+            .checked_add(a.fee)
+            .ok_or_else(|| overflow("the replaced fees"))?;
+    }
+    let count = u64::try_from(coins).map_err(|_e| overflow("the coin count"))?;
+    let size = BYTES_PER_INPUT
+        .checked_mul(count)
+        .and_then(|inputs| inputs.checked_add(BYTES_OVERHEAD + BYTES_PER_OUTPUT))
+        .ok_or_else(|| overflow("the cancel's size"))?;
+    let fee = size
+        .checked_mul(FEE_RATE + 1)
+        .and_then(|rate| sum.checked_add(rate))
+        .ok_or_else(|| overflow("the cancel's fee"))?;
+    Ok((size, fee))
+}
+
 fn overflow(what: &str) -> CustodyError {
     CustodyError::Decode {
         method: "decoderawtransaction",
@@ -1218,6 +1338,50 @@ impl CustodyWrite for BitcoinNode {
         }
     }
 
+    async fn plan_cancel(&self, live: &[Terms], next: u32) -> Result<Terms, CustodyError> {
+        let refused = |detail: String| CustodyError::Decode {
+            method: "plan_cancel",
+            detail,
+        };
+        let first = live
+            .first()
+            .ok_or_else(|| refused("no live attempt to cancel".to_owned()))?;
+        let mut coins = BTreeSet::new();
+        for terms in live {
+            if terms.withdrawal != first.withdrawal {
+                return Err(refused(format!(
+                    "attempt {} is of withdrawal {}, not {}",
+                    terms.attempt, terms.withdrawal, first.withdrawal
+                )));
+            }
+            let Reserved::Outpoints(theirs) = &terms.reserved;
+            let mut conflicts = false;
+            for coin in theirs {
+                let out: Value = self
+                    .call("gettxout", json!([coin.txid, coin.vout, false]), false)
+                    .await?;
+                if !out.is_null() {
+                    coins.insert(coin.clone());
+                    conflicts = true;
+                }
+            }
+            if !conflicts {
+                return Err(refused(format!(
+                    "every coin of attempt {} is spent in the chain: no cancel conflicts with it",
+                    terms.attempt
+                )));
+            }
+        }
+        Ok(Terms {
+            withdrawal: first.withdrawal.clone(),
+            attempt: next,
+            kind: AttemptKind::Cancel,
+            to: self.house().await?,
+            amount: 0,
+            reserved: Reserved::outpoints(coins.into_iter().collect()),
+        })
+    }
+
     async fn sign(
         &self,
         terms: &Terms,
@@ -1229,9 +1393,7 @@ impl CustodyWrite for BitcoinNode {
             detail: detail.to_owned(),
         };
         if terms.kind == AttemptKind::Cancel {
-            return Err(refused(
-                "a cancel is signed by `cancel` until `plan_cancel` gives its terms",
-            ));
+            return self.sign_cancel(terms, replaces, fee_cap).await;
         }
         let Reserved::Outpoints(coins) = &terms.reserved;
         if coins.is_empty() {

@@ -7,8 +7,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use fbx_custody_api::{
-    Address, BlockRef, Broadcast, Cursor, CustodyError, CustodyWrite, Identity, Outpoint, Pending,
-    Signed, Status,
+    Address, AttemptKind, BlockRef, Broadcast, Cursor, CustodyError, CustodyWrite, Identity,
+    Outpoint, Pending, Reserved, Signed, Status, Terms,
 };
 
 use crate::{
@@ -21,6 +21,20 @@ pub const FINAL: u64 = 6;
 
 /// The most entries of each list one `pending` report carries.
 pub const MOST_PENDING: usize = 1_000;
+
+/// Blocks with a refusal of an attempt not on the network after which the service gives the
+/// withdrawal up with a cancel (spec 3a-3 section 6d, owner point 10).
+pub const GIVE_UP_BLOCKS: u32 = 6;
+
+/// What the service remembers of a journaled attempt's broadcasts, in memory only: a start
+/// begins again at nothing (6d, "Giving up after refusals").
+#[derive(Debug, Clone, Default)]
+struct Retry {
+    at: Option<String>,
+    counted: Option<String>,
+    refused: u32,
+    last_refused: bool,
+}
 
 /// A page: one line on standard error for a person (spec 3a-3 section 3).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +154,7 @@ pub struct Service<C, B> {
     watch_blocks: u64,
     fee_cap: Option<u64>,
     learned: HashMap<(u64, u32), Learned>,
+    retries: HashMap<(u64, u32), Retry>,
     stop: Option<Point>,
 }
 
@@ -159,6 +174,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
             watch_blocks,
             fee_cap: None,
             learned: HashMap::new(),
+            retries: HashMap::new(),
             stop: None,
         }
     }
@@ -206,6 +222,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
                 watch_blocks: self.watch_blocks,
                 fee_cap: self.fee_cap,
                 learned: &mut self.learned,
+                retries: &mut self.retries,
                 stop: self.stop,
                 token: 0,
                 own: HashSet::new(),
@@ -230,6 +247,7 @@ struct Run<'a, C, B> {
     watch_blocks: u64,
     fee_cap: Option<u64>,
     learned: &'a mut HashMap<(u64, u32), Learned>,
+    retries: &'a mut HashMap<(u64, u32), Retry>,
     stop: Option<Point>,
     token: i64,
     own: HashSet<String>,
@@ -561,8 +579,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             if let Some((_, attempt, signed, status)) = mine
                 .iter()
                 .find(|(_, a, _, s)| {
-                    matches!(s, Status::Final { .. })
-                        && a.kind != fbx_custody_api::AttemptKind::Cancel
+                    matches!(s, Status::Final { .. }) && a.kind != AttemptKind::Cancel
                 })
                 .copied()
             {
@@ -574,6 +591,14 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                 Some((_, attempt, signed, status)) => {
                     self.settle(withdrawal.id, attempt, signed, status.clone())
                         .await?;
+                    if attempt.kind != AttemptKind::Cancel
+                        && self
+                            .retries
+                            .get(&(withdrawal.id, attempt.attempt))
+                            .is_some_and(|r| r.last_refused && r.refused >= GIVE_UP_BLOCKS)
+                    {
+                        self.give_up(withdrawal, &mine, &mut live).await?;
+                    }
                 }
                 None if withdrawal.may_prepare => self.send(withdrawal, &mut live).await?,
                 None => {}
@@ -642,43 +667,139 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             ));
         }
         self.stop(Point::Signed)?;
+        self.journal(withdrawal.id, &signed, live).await
+    }
+
+    /// Giving up (6d): `plan_cancel` over the withdrawal's live attempts, then the points of 6d
+    /// with kind `cancel`, which 1c takes from `sending` after a refusal.
+    async fn give_up(
+        &mut self,
+        withdrawal: &Withdrawal,
+        mine: &[&(u64, &Attempt, Signed, Status)],
+        live: &mut Vec<Outpoint>,
+    ) -> Result<(), End> {
+        let Some(cap) = self.fee_cap else {
+            return Err(self.refuse(
+                "fee_cap",
+                format!(
+                    "withdrawal {}: no fee cap is set, so no cancel is signed",
+                    withdrawal.id
+                ),
+            ));
+        };
+        let rail = self.rail;
+        let backend = &rail.backend;
+        let house = match backend.house().await {
+            Ok(house) => house,
+            Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
+        };
+        let open: Vec<&(u64, &Attempt, Signed, Status)> = mine
+            .iter()
+            .copied()
+            .filter(|(_, _, _, s)| !matches!(s, Status::Final { .. } | Status::Dead { .. }))
+            .collect();
+        let terms: Vec<Terms> = open
+            .iter()
+            .map(|(_, attempt, signed, _)| {
+                let cancel = attempt.kind == AttemptKind::Cancel;
+                Terms {
+                    withdrawal: withdrawal.id.to_string(),
+                    attempt: attempt.attempt,
+                    kind: attempt.kind,
+                    to: if cancel {
+                        house.clone()
+                    } else {
+                        withdrawal.to.clone()
+                    },
+                    amount: if cancel { 0 } else { withdrawal.amount },
+                    reserved: Reserved::outpoints(signed.inputs.clone()),
+                }
+            })
+            .collect();
+        let Some(next) = mine
+            .iter()
+            .map(|(_, a, _, _)| a.attempt)
+            .max()
+            .and_then(|n| n.checked_add(1))
+        else {
+            return Err(self.refuse(
+                "exchange",
+                format!("withdrawal {}: no attempt to give up", withdrawal.id),
+            ));
+        };
+        self.page(
+            "give_up",
+            format!(
+                "withdrawal {}: refused at {GIVE_UP_BLOCKS} blocks; cancel attempt {next}",
+                withdrawal.id
+            ),
+        );
+        let planned = match backend.plan_cancel(&terms, next).await {
+            Ok(planned) => planned,
+            Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
+        };
+        self.stop(Point::Planned)?;
+        self.fenced()?;
+        let replaces: Vec<Signed> = open.iter().map(|(_, _, s, _)| s.clone()).collect();
+        let signed = match backend.sign(&planned, &replaces, cap).await {
+            Ok(signed) => signed,
+            Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
+        };
+        if signed.fee > cap {
+            return Err(self.refuse(
+                "fee_cap",
+                format!(
+                    "withdrawal {}: a cancel fee of {} is above the cap {cap}; nothing is journaled",
+                    withdrawal.id, signed.fee
+                ),
+            ));
+        }
+        self.stop(Point::Signed)?;
+        self.journal(withdrawal.id, &signed, live).await
+    }
+
+    /// Point 5, `prepared`, then the after-prepared table for the journal's attempt at once. Its
+    /// coins join `live` before any other withdrawal is planned.
+    async fn journal(
+        &mut self,
+        id: u64,
+        signed: &Signed,
+        live: &mut Vec<Outpoint>,
+    ) -> Result<(), End> {
         let tag = self.gate.noted();
         let fenced = self.fenced()?;
         let written = match self
             .exchange
-            .prepared(fenced, withdrawal.id, &signed, self.lease.bound())
+            .prepared(fenced, id, signed, self.lease.bound())
             .await
         {
             Ok(written) => written,
             Err(e) => return Err(self.exchange_failed(Step::Withdrawals, &e)),
         };
-        self.learned.insert(
-            (withdrawal.id, signed.attempt),
-            Gate::learned(written.position, tag),
-        );
+        self.learned
+            .insert((id, signed.attempt), Gate::learned(written.position, tag));
         self.stop(Point::Prepared)?;
         let attempt = match self.exchange.watch(&self.rail.id, self.lease.bound()).await {
-            Ok(watch) => watch.attempt(withdrawal.id, signed.attempt).cloned(),
+            Ok(watch) => watch.attempt(id, signed.attempt).cloned(),
             Err(e) => return Err(self.exchange_failed(Step::Withdrawals, &e)),
         };
         let Some(attempt) = attempt else {
             return Err(self.refuse(
                 "exchange",
                 format!(
-                    "withdrawal {}: watch does not show the prepared attempt {}",
-                    withdrawal.id, signed.attempt
+                    "withdrawal {id}: watch does not show the prepared attempt {}",
+                    signed.attempt
                 ),
             ));
         };
-        let journaled = self.restore(withdrawal.id, &attempt)?;
+        let journaled = self.restore(id, &attempt)?;
         live.extend(journaled.inputs.iter().cloned());
         self.own.insert(journaled.txid.clone());
         let status = match self.rail.backend.status(&journaled).await {
             Ok(status) => status,
             Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
         };
-        self.settle(withdrawal.id, &attempt, &journaled, status)
-            .await
+        self.settle(id, &attempt, &journaled, status).await
     }
 
     /// The after-prepared table of 6d for the withdrawal's newest attempt, by its newest result
@@ -691,6 +812,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         status: Status,
     ) -> Result<(), End> {
         match status {
+            Status::Final { .. } if attempt.kind == AttemptKind::Cancel => Ok(()),
             Status::Final { .. } => self.complete(id, attempt, signed, &status).await,
             Status::Dead { spenders } => {
                 self.page(
@@ -704,13 +826,14 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                 Ok(())
             }
             Status::InFlight { .. } => {
+                self.retries.remove(&(id, attempt.attempt));
                 if attempt.newest() != Some(Recorded::Broadcast) {
                     self.broadcast(id, attempt, signed).await?;
                 }
                 self.sent(id, attempt, signed).await
             }
             Status::NotSent => {
-                if self.broadcast(id, attempt, signed).await? != Some(Broadcast::Broadcast) {
+                if self.retry(id, attempt, signed).await? != Some(Broadcast::Broadcast) {
                     return Ok(());
                 }
                 match self.rail.backend.status(signed).await {
@@ -720,6 +843,40 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                 }
             }
         }
+    }
+
+    /// The after-prepared table's `NotSent` column: with no result or `unknown` newest the bytes
+    /// go again each pass, with `broadcast` or `refused` newest once at each new block. Each block
+    /// with a refusal counts towards giving up; the count is memory only.
+    async fn retry(
+        &mut self,
+        id: u64,
+        attempt: &Attempt,
+        signed: &Signed,
+    ) -> Result<Option<Broadcast>, End> {
+        let key = (id, attempt.attempt);
+        let tip = match self.rail.backend.tip().await {
+            Ok(tip) => tip.block.hash,
+            Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
+        };
+        let per_block = matches!(
+            attempt.newest(),
+            Some(Recorded::Broadcast | Recorded::Refused)
+        );
+        if per_block && self.retries.get(&key).and_then(|r| r.at.as_ref()) == Some(&tip) {
+            return Ok(None);
+        }
+        let Some(answer) = self.broadcast(id, attempt, signed).await? else {
+            return Ok(None);
+        };
+        let retry = self.retries.entry(key).or_default();
+        retry.last_refused = matches!(answer, Broadcast::Refused { .. });
+        if retry.last_refused && retry.counted.as_ref() != Some(&tip) {
+            retry.counted = Some(tip.clone());
+            retry.refused = retry.refused.saturating_add(1);
+        }
+        retry.at = Some(tip);
+        Ok(Some(answer))
     }
 
     /// Points 6 to 8: the journal's bytes, once their `prepared` record is inside the verified
