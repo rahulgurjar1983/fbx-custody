@@ -619,6 +619,82 @@ pilot's start, which is further blocked by the last column.
 | 6 | the mainnet journal: `authorize`, the `house_address` gate, `origin` on `credit`, `rail_state`, fresh flags, section 6h, the safety cancel, the mainnet spender rule, one `send`, proofs for attempts never prepared | 1o: `authorize`, `rail_state`, `credit` and `prepared` (changed), `watch` (changed); 1m's Rust (flags, authorization) | as 3; pilot rules on regtest | 10 (the flags), 13 and 26 (mainnet), 31 to 39, 44 | needs 2, 3, 7, 8, 9, 13, 16, 18 (row 38) | needs 10, 11, 12 |
 | 7 | the watches, the start rule, the first round, the funding stop | 1o: `rail_pause`, `funding_stop`, `reference_price` (**new**); 1m's Rust | a second regtest node behind Esplora's three routes; recorded price bodies; the injected clock | 28 (the watches), 40 to 43 | needs 4, 5, 6, 16 | |
 
+### Slice 1 plan, measured 2026-11-23
+
+**The pinned exchange.** `check/exchange.sh` clones fbx-exchange at
+`8a996579a59fe98aeeddbece658af4284b7ea8d7` (main on 2026-11-23) into its own cache folder,
+`~/.cache/fbx/fbx-exchange-<commit>`, with its own `CARGO_TARGET_DIR` there, builds the
+`fbx-exchange` binary, starts that clone's `check/test_env.sh` (PostgreSQL in docker, MinIO) and
+exports `FBX_EXCHANGE_EXE` with the test environment. `check/exchange.sh stop` stops it. It
+refuses a clone at another commit or with changes. `FBX_EXCHANGE_REPO` names another clone source;
+the default is the GitHub repository, which is private, so CI needs a read token (below).
+
+**What that commit answers**, spiked by hand on 2026-11-23 against the built binary (`install`,
+then serve with `FBX_BACKUP_POSITION=primary`, a custody listener, and `curl` with the client
+certificate):
+
+| Call | Answer |
+|---|---|
+| `GET journal` | 200 `{"launch":"<64 hex>","mainnet":false,"rails":[]}` |
+| `GET verified_run`, 3 s after the start | 200 `{bucket, generation, seq, hash, verified_at}` |
+| `POST lease`, holder 1, then holder 2, then holder 1 | 200 `{"lease_ms":30000,"token":1}`; 409 `{"code":"held"}`; 200, token 1 again |
+| `POST lease`, holder 2, 31 s after holder 1's last | 200, token 2; then holder 1: 409 `held` |
+| any call with a client that trusts another CA | no answer: curl exit 60 (the server certificate is refused) |
+
+The exchange also serves with `FBX_FEED_URL` pointing at a closed port: it prints
+`feed_read_failed` and keeps serving, so the tests run no feed server.
+
+**A launched journal has no rails.** The binary always launches a record format 1 journal with no
+custody terms: `main.rs:1259` calls `Writer::start_stamped`, which passes `custody: None`
+(`crates/fbx-server/src/writer.rs:358`), so `writer.rs:428` takes `Chain::launch`, not
+`launch_format_2`; `git grep -n start_format_2 8a996579 -- 'crates/*/src'` finds only its
+definition. So `GET journal` answers `"rails":[]`, and the service refuses every rail of
+`FBX_CUSTODY_RAILS` ("a rail the journal does not have"). Against this commit the binary never
+gets past its start. That blocks nothing in rows 1 to 3: row 1's binary cases all stop before or
+at the launch-hash check, which comes before the rails check. Rows 3 and 4 run the service
+library's lease against the real exchange, which is all slice 1 holds. Slice 2's binary tests need
+an exchange that launches a test journal with a rail (fbx-exchange: **new**, a setting or an
+`install` option that writes format 2 custody terms).
+
+**What slice 1 builds**, in `crates/fbx-custody-service`:
+
+- **Settings** (section 3): every rule the table states that needs no node and no answer, and,
+  after `GET journal`, the launch hash, the rails, and on a mainnet journal the passphrase file, two
+  explorers and two prices on distinct hosts, and at least 144 watch blocks. A rail with no backend
+  in this build is any but `BTC/bitcoin`, `BTC/bitcoin-regtest` and `BTC/bitcoin-testnet4`.
+  `FBX_CUSTODY_WATCH_BLOCKS` defaults to 144. A file "readable by others" is one whose mode has any
+  group or other bit, as the exchange's own rule for its key files. The node's checks (its chain,
+  `-blockfilterindex`, the wallet's birth, the house address) and the pilot flag's passphrase rule
+  come with slice 2, the first slice that connects the node.
+- **The client**: `reqwest` 0.13 with a `rustls` 0.23 `ClientConfig` built by the service
+  (`tls_backend_preconfigured`): its only roots are `FBX_CUSTODY_CA`'s, its identity the one
+  certificate and key. Its provider is `aws-lc-rs`, as the exchange's: Cargo unifies reqwest's
+  features across the workspace, and with `rustls-no-provider` (to use `ring`) every other crate's
+  plain `reqwest::Client` panics for want of a provider (the drill's unit tests did, 2026-11-23).
+  `aws-lc-rs` brings `untrusted` 0.7 beside `rustls-webpki`'s 0.9, which `deny.toml` skips with
+  that reason.
+- **The lease** on an injected monotonic clock, as section 4 says; the binary renews every tick and
+  prints `lease held`, `lease standby` or `lease lost` when the state changes.
+- **The gate** of section 5. No row of section 9 in slice 1 covers it, so this slice adds one
+  test: `the_gate_passes_only_a_record_inside_the_verified_run` (the real exchange's
+  `verified_run`: a position at its `seq` and tag passes; one past it, or tagged with another
+  generation, does not; the first check notes the generation and ends the pass).
+
+**The tests.** Row 1 runs the binary; rows 2 to 4 and the gate run the library against the real
+exchange binary, its PostgreSQL and MinIO. Certificates come from `rcgen`; databases from
+`tokio-postgres`; row 3's held answer from a TCP proxy in front of the custody listener, which holds
+the bytes the exchange sends back until the test releases them. Searched on 2026-11-23: "toxiproxy
+hold response until released TCP proxy test Rust crate pause connection". Toxiproxy's `timeout`
+toxic with timeout 0 holds data until the toxic is removed, but it is a second daemon (Go) to pin,
+download and drive over HTTP; its Rust clients (`toxiproxy_rust` 0.1.6, 2021) and the Rust port
+`noxious` add nothing a hold needs. A hold of one direction is about 40 lines of tokio in the test
+crate, so the test owns it. Row 4's freeze is the first
+service not renewing for longer than the lease, which the exchange measures on its own clock.
+
+**CI.** The `check` job would need: a read token for the private fbx-exchange repository in
+`FBX_EXCHANGE_REPO`, docker and the pinned MinIO on the `fbx-custody` runner, and a step that runs
+`eval "$(check/exchange.sh)"` before the tests and `check/exchange.sh stop` with `if: always()`.
+
 ## 9. Done when
 
 Every test runs the real service library, or the binary where the outcome is a start or an exit,
