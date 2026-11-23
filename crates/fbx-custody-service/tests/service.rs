@@ -4,16 +4,18 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Stdio;
 use std::time::Duration;
 
-use common::{Authority, Pki, Proxy, Redirector, Server, owner_file, poll};
+use common::{Authority, Pki, Proxy, REGTEST, Redirector, Server, owner_file, poll};
 use fbx_custody_service::{
-    Gate, Generation, Holder, Lease, Position, Renewal, SystemClock, TestClock, Verdict,
+    AssetLimits, Gate, Generation, Holder, Journal, JournalRail, Lease, MarketLimits, Position,
+    Renewal, SystemClock, TICK, TestClock, Verdict,
 };
-use tokio::io::AsyncReadExt;
-use tokio::process::Command;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 
 const LEASE: Duration = Duration::from_secs(30);
 
@@ -84,6 +86,113 @@ impl Service {
         stderr.read_to_string(&mut text).await.expect("stderr");
         (exit, text)
     }
+
+    fn spawn(settings: &[(String, String)]) -> Running {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_fbx-custody-service"))
+            .env_clear()
+            .envs(settings.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("the service starts");
+        let lines = tokio::io::BufReader::new(child.stdout.take().expect("stdout")).lines();
+        let stderr = child.stderr.take().expect("stderr");
+        Running {
+            child,
+            lines,
+            stderr,
+        }
+    }
+}
+
+/// A running service binary whose stdout lines a test reads as they come.
+struct Running {
+    child: Child,
+    lines: tokio::io::Lines<tokio::io::BufReader<ChildStdout>>,
+    stderr: ChildStderr,
+}
+
+impl Running {
+    /// Reads stdout lines until one is `want`, within `limit`, and gives every line read.
+    async fn until(&mut self, want: &str, limit: Duration) -> Vec<String> {
+        let mut said = Vec::new();
+        let found = tokio::time::timeout(limit, async {
+            while let Some(line) = self.lines.next_line().await.expect("stdout") {
+                let done = line == want;
+                said.push(line);
+                if done {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        if !found {
+            let _ = self.child.start_kill();
+            let mut text = String::new();
+            let _ = self.stderr.read_to_string(&mut text).await;
+            panic!(
+                "the service closed its stdout or passed {limit:?} without saying {want:?}; it said {said:?}; stderr: {text}"
+            );
+        }
+        said
+    }
+
+    /// Every stdout line the service says during `window`.
+    async fn during(&mut self, window: Duration) -> Vec<String> {
+        let mut said = Vec::new();
+        let _ = tokio::time::timeout(window, async {
+            while let Some(line) = self.lines.next_line().await.expect("stdout") {
+                said.push(line);
+            }
+        })
+        .await;
+        said
+    }
+}
+
+async fn journal_of(pki: &Pki, server: &Server) -> Journal {
+    let client = pki.client_of(server.custody_port);
+    poll("the journal", Duration::from_secs(30), || async {
+        client.journal(LEASE).await.ok()
+    })
+    .await
+}
+
+fn certification_limits() -> BTreeMap<String, AssetLimits> {
+    let limit = |ceiling: &str, day: Option<&str>| AssetLimits {
+        ceiling: ceiling.to_owned(),
+        day: day.map(str::to_owned),
+        exchange_day: None,
+        net: None,
+    };
+    BTreeMap::from([
+        ("BTC".to_owned(), limit("2100000000000000", Some("5000000"))),
+        (
+            "ETH".to_owned(),
+            limit("1000000000000000000000000000", None),
+        ),
+        ("TRX".to_owned(), limit("1000000000000000000", None)),
+        (
+            "USDT".to_owned(),
+            limit("1000000000000000000", Some("5000000000")),
+        ),
+    ])
+}
+
+fn certification_markets() -> BTreeMap<String, MarketLimits> {
+    BTreeMap::from([(
+        "BTC-USDT".to_owned(),
+        MarketLimits {
+            max_lots: 10_000,
+            max_open: 200,
+            max_price: 10_000_000_000,
+            max_value: "1000000000000".to_owned(),
+            min_price: 1,
+        },
+    )])
 }
 
 #[tokio::test]
@@ -403,5 +512,96 @@ async fn a_failed_renewal_drops_the_lease() {
         lease.holding(),
         None,
         "a renewal with no answer leaves nothing held, long before the deadline"
+    );
+}
+
+#[tokio::test]
+async fn a_rails_journal_answer_parses_and_another_rail_is_refused() {
+    let pki = Pki::new();
+    let plain = Server::start(&pki).await;
+    let journal = journal_of(&pki, &plain).await;
+    assert_eq!(
+        (journal.rails.len(), journal.limits, journal.markets),
+        (0, None, None),
+        "a journal launched with no terms has no rails, limits or markets"
+    );
+    drop(plain);
+    let server = Server::start_with_rails(&pki, &[REGTEST]).await;
+    let journal = journal_of(&pki, &server).await;
+    assert!(
+        !journal.mainnet,
+        "a journal FBX_LAUNCH_TERMS launches is a test journal"
+    );
+    assert_eq!(
+        journal.rails,
+        [JournalRail {
+            rail: "BTC/bitcoin-regtest".to_owned(),
+            minimum: "10000".to_owned(),
+            token: None,
+        }]
+    );
+    assert_eq!(
+        (journal.limits, journal.markets),
+        (Some(certification_limits()), Some(certification_markets())),
+        "terms with no limits launch with certification's, and the answer gives them"
+    );
+    for rails in [
+        "BTC/bitcoin-testnet4",
+        "BTC/bitcoin-regtest,BTC/bitcoin-testnet4",
+    ] {
+        let mut service = Service::new(&pki, server.custody_port);
+        service.set("FBX_CUSTODY_JOURNAL", &journal.launch);
+        service.set("FBX_CUSTODY_RAILS", rails);
+        let (exit, stderr) = Service::run_for(&service.settings, Duration::from_secs(30)).await;
+        assert_eq!(
+            (exit, stderr.trim_end()),
+            (
+                Some(2),
+                "fbx-custody-service: FBX_CUSTODY_RAILS: \"BTC/bitcoin-testnet4\" is not one of the journal's rails"
+            ),
+            "FBX_CUSTODY_RAILS={rails} against a regtest-rail journal"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_matching_launch_hash_reaches_the_lease_loop() {
+    let pki = Pki::new();
+    let server = Server::start_with_rails(&pki, &[REGTEST]).await;
+    let launch = journal_of(&pki, &server).await.launch;
+    let mut service = Service::new(&pki, server.custody_port);
+    service.set("FBX_CUSTODY_JOURNAL", &launch);
+    let mut running = Service::spawn(&service.settings);
+    let said = running.until("lease held", Duration::from_mins(1)).await;
+    assert_eq!(
+        said,
+        ["lease held"],
+        "the journal's own launch hash and one of its rails reach the lease loop, which takes the free lease"
+    );
+}
+
+#[tokio::test]
+async fn a_lost_exchange_makes_the_binary_say_lease_lost() {
+    let pki = Pki::new();
+    let mut server = Server::start_with_rails(&pki, &[REGTEST]).await;
+    let launch = journal_of(&pki, &server).await.launch;
+    let mut service = Service::new(&pki, server.custody_port);
+    service.set("FBX_CUSTODY_JOURNAL", &launch);
+    let mut running = Service::spawn(&service.settings);
+    assert_eq!(
+        running.until("lease held", Duration::from_mins(1)).await,
+        ["lease held"]
+    );
+    server.child.kill().await.expect("the exchange stops");
+    let said = running.until("lease lost", TICK.saturating_mul(3)).await;
+    assert_eq!(
+        said,
+        ["lease lost"],
+        "the first renewal that reaches no exchange drops the lease"
+    );
+    let after = running.during(TICK.saturating_mul(3)).await;
+    assert!(
+        !after.iter().any(|line| line == "lease held"),
+        "with no exchange the binary never says it holds the lease again: {after:?}"
     );
 }

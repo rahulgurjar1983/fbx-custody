@@ -250,9 +250,48 @@ async fn install(exe: &str, tag: &str, dir: &Path, bucket: &str) -> String {
     format!("{scheme}://{role}:{password}@{host}")
 }
 
+/// Two fresh Ed25519 operator keys, rising, as 64 hex digits each: the operators a test
+/// journal's launch terms name (spec 1z section 2).
+pub fn operator_keys() -> [String; 2] {
+    use aws_lc_rs::signature::KeyPair as _;
+    let mut keys = [(), ()].map(|()| {
+        let pair = aws_lc_rs::signature::Ed25519KeyPair::generate().expect("an Ed25519 key");
+        hex(pair.public_key().as_ref())
+    });
+    keys.sort();
+    keys
+}
+
+/// The launch terms of a test journal with `rails`, each at its spec 1c minimum, and no limits:
+/// the exchange takes certification's (spec 1z sections 2 and 5).
+pub fn launch_terms(rails: &[(&str, &str)]) -> String {
+    serde_json::json!({
+        "operators": operator_keys(),
+        "rails": rails
+            .iter()
+            .map(|(rail, minimum)| serde_json::json!({"minimum": minimum, "rail": rail, "token": null}))
+            .collect::<Vec<_>>(),
+    })
+    .to_string()
+}
+
+/// The regtest rail at its spec 1c minimum.
+pub const REGTEST: (&str, &str) = ("BTC/bitcoin-regtest", "10000");
+
 impl Server {
     pub async fn start(pki: &Pki) -> Self {
         Self::start_with(pki, &[]).await
+    }
+
+    /// Starts the exchange as [`Server::start`] does, on a test journal it launches with `rails`
+    /// through `FBX_LAUNCH_TERMS` (spec 1z).
+    pub async fn start_with_rails(pki: &Pki, rails: &[(&str, &str)]) -> Self {
+        let terms = tempfile::tempdir().expect("a directory");
+        let path = owner_file(terms.path(), "terms.json", &launch_terms(rails));
+        let server =
+            Self::start_with(pki, &[("FBX_LAUNCH_TERMS", &path.display().to_string())]).await;
+        drop(terms);
+        server
     }
 
     /// Starts the exchange as [`Server::start`] does, with `overrides` replacing its settings.

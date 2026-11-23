@@ -4,6 +4,7 @@
 //! The service writes no file. The exchange's journal is its only durable state; this crate holds
 //! the lease's token and deadline and the active generation in memory only.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -405,7 +406,39 @@ pub struct JournalRail {
     pub token: Option<String>,
 }
 
-/// The journal the exchange serves (spec 1o section 3, `journal`).
+/// One asset's limits in the journal's launch terms, as `journal` answers them (spec 1z
+/// section 5): decimal strings in the asset's units, `None` where the terms set no limit.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssetLimits {
+    /// The most one arriving transfer, request or adjustment may be, in base units.
+    pub ceiling: String,
+    /// The most one account may withdraw per UTC day.
+    pub day: Option<String>,
+    /// The most every account together may withdraw per UTC day.
+    pub exchange_day: Option<String>,
+    /// The cap on the asset's net deposits.
+    pub net: Option<String>,
+}
+
+/// One market's limits in the journal's launch terms, as `journal` answers them (spec 1z
+/// section 5).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarketLimits {
+    /// The largest order size, in lots.
+    pub max_lots: u64,
+    /// The most open orders an account may hold in the book.
+    pub max_open: u32,
+    /// The highest limit price, in ticks.
+    pub max_price: u64,
+    /// The largest order value, price times size, in micro-USDT, a decimal string.
+    pub max_value: String,
+    /// The lowest limit price, in ticks.
+    pub min_price: u64,
+}
+
+/// The journal the exchange serves (spec 1o section 3, `journal`; spec 1z section 5).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Journal {
     /// The hash of its record at `seq` 1.
@@ -414,6 +447,12 @@ pub struct Journal {
     pub mainnet: bool,
     /// Its rails.
     pub rails: Vec<JournalRail>,
+    /// The launch terms' asset limits, by asset; `None` on a journal launched with no terms.
+    #[serde(skip)]
+    pub limits: Option<BTreeMap<String, AssetLimits>>,
+    /// The launch terms' market limits, by market; `None` on a journal launched with no terms.
+    #[serde(skip)]
+    pub markets: Option<BTreeMap<String, MarketLimits>>,
 }
 
 /// A `lease` answer in time.
