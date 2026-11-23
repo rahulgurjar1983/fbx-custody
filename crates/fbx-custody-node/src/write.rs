@@ -1596,6 +1596,29 @@ impl CustodyWrite for BitcoinNode {
         self.make_address("house").await
     }
 
+    async fn pays(
+        &self,
+        spender: &Spender,
+        to: &Address,
+        amount: u64,
+    ) -> Result<bool, CustodyError> {
+        let theirs: NodeTx = self
+            .call(
+                "getrawtransaction",
+                json!([spender.txid, 1, spender.block.hash]),
+                false,
+            )
+            .await?;
+        for out in &theirs.decoded.vout {
+            if out.script.address.as_deref() == Some(to.as_str())
+                && to_sats("getrawtransaction", out.value)? == amount
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     async fn spenders(&self, reserved: &Reserved) -> Result<Vec<Spender>, CustodyError> {
         let Reserved::Outpoints(coins) = reserved;
         for _ in 0..VIEW_TRIES {

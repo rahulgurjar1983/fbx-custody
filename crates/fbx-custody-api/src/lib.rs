@@ -507,6 +507,16 @@ pub trait CustodyWrite: Custody {
     /// The house address of this rail: change and cancels go there.
     fn house(&self) -> impl Future<Output = Result<Address, CustodyError>> + Send;
 
+    /// Whether the final transaction `spender` pays `to` exactly `amount` in one of its outputs:
+    /// on a test journal a stranger's spend that does has paid the withdrawal (spec 3a-3 section
+    /// 6d, "Spenders first"). A spender not in the block it names is an error, never false.
+    fn pays(
+        &self,
+        spender: &Spender,
+        to: &Address,
+        amount: u64,
+    ) -> impl Future<Output = Result<bool, CustodyError>> + Send;
+
     /// Every final transaction that spends one of the reserved coins, or a coin they came from.
     /// A spend in the mempool or under finality is not one.
     fn spenders(
