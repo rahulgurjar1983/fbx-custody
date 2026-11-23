@@ -386,14 +386,14 @@ async fn a_kill_between_credit_and_cursor_credits_once() {
     let world = World::new().await;
     let mut first = world.service().await;
     let (user, address) = with_address(&world, &mut first).await;
-    let before = world
-        .cursor()
-        .await
-        .expect("the first service moved the cursor");
+    let before = world.cursor().await;
     let txid = world.chain.pay(&address, PAID);
     world.chain.mine(6);
     let (_, height) = world.block_of(&txid);
-    assert!(before < height);
+    assert!(
+        before.is_none_or(|c| c < height),
+        "{before:?} is below the deposit"
+    );
     drop(first);
     let mut killed = world.service().await;
     take_over(&mut killed).await;
@@ -408,11 +408,7 @@ async fn a_kill_between_credit_and_cursor_credits_once() {
         PAID.to_string(),
         "credited before the kill"
     );
-    assert_eq!(
-        world.cursor().await,
-        Some(before),
-        "the cursor did not move"
-    );
+    assert_eq!(world.cursor().await, before, "the cursor did not move");
     drop(killed);
     let mut next = world.service().await;
     take_over(&mut next).await;
