@@ -1,0 +1,349 @@
+//! The custody service's slice 1 (spec 3a-3 section 9, rows 1 to 4 (the lease) and the gate):
+//! the binary's start, the mutual-TLS client, the lease and the verified-run gate, against a real
+//! fbx-exchange server at the pinned commit (`check/exchange.sh`).
+
+mod common;
+
+use std::os::unix::fs::PermissionsExt;
+use std::process::Stdio;
+use std::time::Duration;
+
+use common::{Authority, Pki, Proxy, Server, owner_file, poll};
+use fbx_custody_service::{
+    Gate, Generation, Holder, Lease, Position, Renewal, SystemClock, TestClock, Verdict,
+};
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+
+const LEASE: Duration = Duration::from_secs(30);
+
+struct Service {
+    dir: tempfile::TempDir,
+    settings: Vec<(String, String)>,
+}
+
+impl Service {
+    fn new(pki: &Pki, port: u16) -> Self {
+        let dir = tempfile::tempdir().expect("a directory");
+        let ca = owner_file(dir.path(), "exchange-ca.pem", &pki.server_ca.pem);
+        let cert = owner_file(dir.path(), "custody.pem", &pki.client.pem);
+        let key = owner_file(dir.path(), "custody-key.pem", &pki.client.key_pem);
+        let cookie = owner_file(dir.path(), "cookie", "__cookie__:x");
+        let path = |p: &std::path::Path| p.display().to_string();
+        let settings = [
+            ("FBX_CUSTODY_JOURNAL", "ab".repeat(32)),
+            (
+                "FBX_CUSTODY_INTERNAL_URL",
+                format!("https://localhost:{port}"),
+            ),
+            ("FBX_CUSTODY_CA", path(&ca)),
+            ("FBX_CUSTODY_CERT", path(&cert)),
+            ("FBX_CUSTODY_KEY", path(&key)),
+            ("FBX_CUSTODY_RAILS", "BTC/bitcoin-regtest".to_owned()),
+            ("FBX_BITCOIN_RPC_URL", "http://127.0.0.1:18443".to_owned()),
+            ("FBX_BITCOIN_RPC_COOKIE", path(&cookie)),
+            ("FBX_BITCOIN_WALLET", "custody".to_owned()),
+            ("FBX_BITCOIN_FEE_CAP", "100000".to_owned()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+        Self { dir, settings }
+    }
+
+    fn set(&mut self, name: &str, value: &str) {
+        self.settings.retain(|(k, _)| k != name);
+        self.settings.push((name.to_owned(), value.to_owned()));
+    }
+
+    fn without(&self, name: &str) -> Vec<(String, String)> {
+        self.settings
+            .iter()
+            .filter(|(k, _)| k != name)
+            .cloned()
+            .collect()
+    }
+
+    async fn run_for(settings: &[(String, String)], limit: Duration) -> (Option<i32>, String) {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_fbx-custody-service"))
+            .env_clear()
+            .envs(settings.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("the service starts");
+        let mut stderr = child.stderr.take().expect("stderr");
+        let exit = if let Ok(status) = tokio::time::timeout(limit, child.wait()).await {
+            Some(status.expect("an exit status").code().unwrap_or(-1))
+        } else {
+            child.kill().await.expect("the service stops");
+            None
+        };
+        let mut text = String::new();
+        stderr.read_to_string(&mut text).await.expect("stderr");
+        (exit, text)
+    }
+}
+
+#[tokio::test]
+async fn a_bad_setting_exits_2_naming_it() {
+    let pki = Pki::new();
+    let service = Service::new(&pki, 1);
+    let (exit, stderr) = Service::run_for(&service.settings, Duration::from_secs(3)).await;
+    assert_eq!(exit, None, "good settings start and wait: {stderr}");
+    assert!(stderr.contains("waiting for the exchange"), "{stderr}");
+    for name in [
+        "FBX_CUSTODY_JOURNAL",
+        "FBX_CUSTODY_INTERNAL_URL",
+        "FBX_CUSTODY_CA",
+        "FBX_CUSTODY_CERT",
+        "FBX_CUSTODY_KEY",
+        "FBX_CUSTODY_RAILS",
+        "FBX_BITCOIN_RPC_URL",
+        "FBX_BITCOIN_RPC_COOKIE",
+        "FBX_BITCOIN_WALLET",
+        "FBX_BITCOIN_FEE_CAP",
+    ] {
+        let (exit, stderr) =
+            Service::run_for(&service.without(name), Duration::from_secs(10)).await;
+        assert_eq!(exit, Some(2), "without {name}: {stderr}");
+        assert!(
+            stderr.contains(&format!("{name}: must be set")),
+            "without {name}: {stderr}"
+        );
+    }
+    let key = service.dir.path().join("custody-key.pem");
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).expect("mode");
+    let (exit, stderr) = Service::run_for(&service.settings, Duration::from_secs(10)).await;
+    assert_eq!(exit, Some(2), "a key others can read: {stderr}");
+    assert!(
+        stderr.contains("FBX_CUSTODY_KEY") && stderr.contains("readable by others"),
+        "{stderr}"
+    );
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).expect("mode");
+    let two = format!("{}{}", pki.client.pem, pki.server.pem);
+    let two = owner_file(service.dir.path(), "two.pem", &two);
+    for (name, value, says) in [
+        (
+            "FBX_CUSTODY_INTERNAL_URL",
+            "http://localhost:1".to_owned(),
+            "https",
+        ),
+        ("FBX_CUSTODY_JOURNAL", "AB".repeat(32), "64 lower-case hex"),
+        (
+            "FBX_CUSTODY_CERT",
+            two.display().to_string(),
+            "more than one certificate",
+        ),
+        (
+            "FBX_CUSTODY_RAILS",
+            "ETH/ethereum-anvil".to_owned(),
+            "no backend",
+        ),
+        (
+            "FBX_BITCOIN_RPC_URL",
+            "http://10.0.0.1:18443".to_owned(),
+            "127.0.0.1",
+        ),
+        ("FBX_BITCOIN_FEE_CAP", "0".to_owned(), "above 0"),
+        ("FBX_BITCOIN_WALLET", " ".to_owned(), "set but empty"),
+    ] {
+        let mut bad = Service::new(&pki, 1);
+        bad.set(name, &value);
+        let (exit, stderr) = Service::run_for(&bad.settings, Duration::from_secs(10)).await;
+        assert_eq!(exit, Some(2), "{name}={value}: {stderr}");
+        assert!(
+            stderr.contains(name) && stderr.contains(says),
+            "{name}={value}: {stderr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn another_journals_launch_hash_is_refused() {
+    let pki = Pki::new();
+    let server = Server::start(&pki).await;
+    let client = pki.client_of(server.custody_port);
+    let launch = poll("the journal", Duration::from_secs(30), || async {
+        client.journal(LEASE).await.ok()
+    })
+    .await
+    .launch;
+    let other = if launch == "ab".repeat(32) {
+        "cd".repeat(32)
+    } else {
+        "ab".repeat(32)
+    };
+    let mut service = Service::new(&pki, server.custody_port);
+    service.set("FBX_CUSTODY_JOURNAL", &other);
+    let (exit, stderr) = Service::run_for(&service.settings, Duration::from_secs(30)).await;
+    assert_eq!(exit, Some(2), "{stderr}");
+    assert!(
+        stderr.contains("FBX_CUSTODY_JOURNAL") && stderr.contains(&launch),
+        "{stderr}"
+    );
+    service.set("FBX_CUSTODY_JOURNAL", &launch);
+    let (_, stderr) = Service::run_for(&service.settings, Duration::from_secs(10)).await;
+    assert!(
+        !stderr.contains("FBX_CUSTODY_JOURNAL"),
+        "the journal's own launch hash passes: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn an_exchange_from_another_ca_is_refused() {
+    let pki = Pki::new();
+    let server = Server::start(&pki).await;
+    let other = Authority::new();
+    let wrong = pki.client_trusting(server.custody_port, &other.pem);
+    let holder = Holder::random();
+    let refused = wrong
+        .lease(holder, LEASE)
+        .await
+        .expect_err("a client that trusts another CA is not answered");
+    assert!(
+        matches!(&refused, fbx_custody_service::CallError::Unreachable(why) if why.contains("certificate")),
+        "{refused:?}"
+    );
+    let right = pki.client_of(server.custody_port);
+    let taken = poll("a lease", Duration::from_secs(30), || async {
+        right.lease(Holder::random(), LEASE).await.ok()
+    })
+    .await;
+    assert!(
+        taken.token >= 1,
+        "the lease was still free: the first client was never spoken to"
+    );
+}
+
+#[tokio::test]
+async fn a_late_lease_answer_is_dropped() {
+    let pki = Pki::new();
+    let server = Server::start(&pki).await;
+    let proxy = Proxy::start(server.custody_port).await;
+    let client = pki.client_of(proxy.port);
+    poll("the journal", Duration::from_secs(30), || async {
+        client.journal(LEASE).await.ok()
+    })
+    .await;
+    let clock = TestClock::default();
+    let mut lease = Lease::new(Holder::random(), clock.clone());
+    proxy.hold();
+    let sent = client.clone();
+    let renewal = tokio::spawn(async move {
+        let renewal = lease.renew(&sent).await;
+        (lease, renewal)
+    });
+    poll("the held lease answer", Duration::from_secs(30), || async {
+        (proxy.held_bytes() > 0).then_some(())
+    })
+    .await;
+    clock.advance(LEASE);
+    proxy.release();
+    let (mut lease, renewal) = renewal.await.expect("the renewal");
+    assert_eq!(renewal, Renewal::Late);
+    assert_eq!(lease.holding(), None, "a late answer holds nothing");
+    let renewal = lease.renew(&client).await;
+    assert!(
+        matches!(renewal, Renewal::Taken { .. }),
+        "an answer in time is taken: {renewal:?}"
+    );
+    let held = lease.holding().expect("held after an answer in time");
+    assert_eq!(held.deadline, LEASE.saturating_add(LEASE));
+}
+
+#[tokio::test]
+async fn second_service_is_fenced() {
+    let pki = Pki::new();
+    let server = Server::start(&pki).await;
+    let client = pki.client_of(server.custody_port);
+    let mut first = Lease::new(Holder::random(), SystemClock::new());
+    let mut second = Lease::new(Holder::random(), SystemClock::new());
+    let Renewal::Taken { token: taken, .. } = first.renew(&client).await else {
+        panic!("the first service takes the free lease");
+    };
+    assert_eq!(second.renew(&client).await, Renewal::Standby);
+    assert_eq!(second.holding(), None);
+    let mut renewals = 0;
+    let takeover = loop {
+        if let Renewal::Taken { token, .. } = second.renew(&client).await {
+            break token;
+        }
+        renewals += 1;
+        assert!(renewals < 90, "the second never took over");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    assert_ne!(takeover, taken, "a takeover gives a new token");
+    assert_eq!(
+        first.holding(),
+        None,
+        "the first, woken, holds nothing past its deadline"
+    );
+    assert_eq!(first.renew(&client).await, Renewal::Standby);
+    assert_eq!(first.holding(), None);
+}
+
+#[tokio::test]
+async fn the_gate_passes_only_a_record_inside_the_verified_run() {
+    let pki = Pki::new();
+    let server = Server::start(&pki).await;
+    let client = pki.client_of(server.custody_port);
+    let mut gate = Gate::new();
+    let run = poll("a verified run", Duration::from_secs(30), || async {
+        client.verified_run(LEASE).await.ok()
+    })
+    .await;
+    let early = Gate::learned(
+        Position {
+            generation: run.generation,
+            seq: 1,
+        },
+        gate.noted(),
+    );
+    assert_eq!(
+        gate.check(&client, &early, LEASE).await.expect("a check"),
+        Verdict::NewGeneration,
+        "the first check notes the generation and ends the pass"
+    );
+    assert_eq!(gate.noted(), Some(run.generation));
+    assert_eq!(
+        gate.check(&client, &early, LEASE).await.expect("a check"),
+        Verdict::Outside,
+        "a position learned before the generation was noted never passes"
+    );
+    let at = Gate::learned(
+        Position {
+            generation: run.generation,
+            seq: run.seq,
+        },
+        gate.noted(),
+    );
+    assert_eq!(
+        gate.check(&client, &at, LEASE).await.expect("a check"),
+        Verdict::Inside
+    );
+    let past = Gate::learned(
+        Position {
+            generation: run.generation,
+            seq: u64::MAX,
+        },
+        gate.noted(),
+    );
+    assert_eq!(
+        gate.check(&client, &past, LEASE).await.expect("a check"),
+        Verdict::Outside
+    );
+    let other = Gate::learned(
+        Position {
+            generation: run.generation,
+            seq: 1,
+        },
+        Some(Generation(run.generation.0 ^ 1)),
+    );
+    assert_eq!(
+        gate.check(&client, &other, LEASE).await.expect("a check"),
+        Verdict::Outside,
+        "a position tagged with another generation never passes"
+    );
+}
