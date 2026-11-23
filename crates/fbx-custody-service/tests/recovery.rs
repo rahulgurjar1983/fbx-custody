@@ -517,6 +517,15 @@ async fn a_recovery_between_check_and_act_keeps_the_record() {
         !world.attempts(id).await.is_empty()
     })
     .await;
+    for _ in 0..3 {
+        let reports = first.tick().await;
+        assert!(
+            reports
+                .iter()
+                .all(|r| r.end != End::Stopped(Point::Verified)),
+            "no pass passes the gate before the run is verified: {reports:?}"
+        );
+    }
     let attempt = world.attempts(id).await[0].clone();
     let held = first.lease().holding().expect("the lease is held");
     let (status, answer) = world
