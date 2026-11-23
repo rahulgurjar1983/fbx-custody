@@ -254,6 +254,7 @@ coins and sign in one call, so the terms cannot be authorized before a signature
 | `CustodyWrite::plan(withdrawal, attempt, to, amount, live)` | `relock(live)`, chooses and locks final coins, signs nothing | `walletcreatefundedpsbt` as `prepare` does today, stopped before `walletprocesspsbt` |
 | `plan_bump(attempt, next)`, `plan_cancel(live_terms, next)` | the same coins, the next attempt number; a cancel takes terms, so an attempt never prepared can be cancelled; it pays the house and has amount 0 | as `bump` and `cancel` today, unsigned |
 | `sign(terms, replaces, fee_cap)` | signs exactly `terms`: its inputs and no other, `to` paid exactly `amount`, any other output to `house()`, a fee above each of `replaces` by the BIP 125 minimum and at or below `fee_cap`, else an error before any signature; never sends | fixed inputs (`add_inputs: false`), Core's `changeAddress` set to `house()` as now; the fee is the inputs' total minus the outputs' total, read from the unsigned transaction; on mainnet `walletpassphrase` with a 5-second timeout opens the wallet for this call, and `walletlock` closes it at once. Until slice 3 builds `sign`, the signing calls of `prepare`, `bump` and `cancel` open and close it so, and so does the pilot flag on a test chain, one signing call at a time. That exclusion is the wallet's, not one backend value's: every backend in the process on the same wallet name, compared case by case and whatever its RPC URL, shares it, so two nodes whose wallets share a name are serialised needlessly, never the reverse; the process forgets a name once no backend holds it. A backend without the pilot flag never opens the wallet, but its signing calls take the same exclusion in a task of their own, which keeps it until the call answers or passes its bound, also when the caller gives up, and first lock and confirm the wallet on each quarantined node. So it never signs while a pilot backend has that wallet open, even on a wallet encrypted after it connected. The bound that remains is the pilot's own: a request that reaches Core after its client's bound, whose answer no one reads, so nothing it signs is sent; it also refuses a wallet already encrypted at connect. Across processes the lease is the guard (section 4), and a stalled old process is the case 1m's decision 10 accepts. A signing call takes the exclusion, then hands it to a supervising task of its own, which a caller that gives up does not stop. The supervisor marks the wallet quarantined, starts a task that opens the wallet, runs the call in a further task and locks the wallet again, and clears the mark only when `walletlock` answered and `getwalletinfo` shows `unlocked_until` 0. So a lock not confirmed, or a task that ends abnormally (a panic: Tokio's mutex does not poison), leaves the wallet quarantined on that node: every later signing call on the wallet name first locks and confirms it on each node where it is quarantined, holding the exclusion while it tries, and refuses with `Quarantined` until that succeeds, so another node's lock never clears it. The process keeps a quarantined node until its lock there is confirmed, also once no backend holds the wallet name, and forgets only a name with no quarantine and no backend. A quarantined node that can no longer be reached (a retired proxy, rotated credentials) keeps every signing call on the name refused, fail closed: the service pages on `Quarantined`, and the recovery is a restart of the process, since the quarantine is in memory only and `connect_pilot` locks and confirms the wallet before it answers. After an opening that fails or passes its bound, the task keeps the exclusion for the unlock timeout before it locks and confirms. The bound that remains: an unlock request that reaches Core after the final lock (a node that held it past the client's bound) leaves the wallet open at most Core's own relock, the unlock timeout, with no signing call running; one that reaches it before the lock is closed by the lock, or quarantines the wallet. The unlock timeout is 5 s (decided 14). Only a build with the crate's `test-util` feature can shorten it, to no less than 1 s, never on a mainnet journal, and nothing lengthens it. The same feature gives tests three hooks that change no decision: a panic inside the opening task once the wallet is open, a count of the calls waiting for the wallet's exclusion, which a test awaits instead of sleeping, and whether the exclusion is held. `connect_pilot` locks the wallet and confirms it before it answers, so a wallet left open by another client is closed first. Bitcoin Core 30.2's `psbtbumpfee` also refuses a locked wallet (-13, measured), though it signs nothing, so `bump` opens the wallet for it the same way; slice 3's `plan_bump` must do the same or build the replacement without the wallet |
+| `pays(spender, to, amount)` | whether the final transaction `spender` pays `to` exactly `amount` in one output: 6d's test-journal rule for a stranger's spend ("Spenders first"); added in slice 3 (ruling of 2026-11-24) | `getrawtransaction(txid, 1, block)` of the spender's own block, so no transaction index; an output whose `scriptPubKey.address` is `to` and whose value is `amount` |
 | `spenders(reserved)` | every final transaction that spends one of these coins: the input to 6d's "Spenders first", and a `Dead` proof for an attempt authorized and never prepared. A spend in the mempool or under 6 confirmations is not one | the outpoint scan `status` already has, excluding no transaction: by the coin's script in the block filters (3a-2). A block it needs that is pruned is an error, never "no spender" |
 
 `prepare`, `bump` and `cancel` stay as `plan` then `sign`, so a test journal runs the same code
@@ -318,7 +319,7 @@ is a journaled attempt of another withdrawal on the rail makes the attempt `Dead
 `Dead`"). Any other final spender is **a stranger's spend, whatever it pays**. On a mainnet
 journal the service pages, calls `rail_pause` with `uncertain_send`, and never fails, replaces or
 re-sends that withdrawal; the hold stays (owner: point 6). On a test journal one that pays the
-destination its amount has paid: it is never failed or replaced, and pages; any other makes the
+destination its amount (`pays`) has paid: it is never failed or replaced, and pages; any other makes the
 attempt `Dead` as spec 3 has it. No spender is unattributable: an attempt only authorized has no
 transaction anywhere (below, "Signed bytes leave memory only through `prepared`"), so every
 spender of its coins is a journaled prepared attempt or a stranger.
@@ -1109,9 +1110,13 @@ fixture key above and a signed `POST /v1/withdrawals`.
   withdrawal twin `no_verified_position_broadcasts_nothing`.
 - step 4: row 13 `kill_at_every_point_pays_once`; row 14 `a_killed_binary_resumes_and_pays_once`;
   row 15's six; row 7 `a_recovery_between_check_and_act_keeps_the_record`.
-- step 5: rows 25 to 27: `a_later_attempt_conflicts_with_every_live_attempt`,
-  `no_new_send_while_an_attempt_is_live`, `no_coin_is_shared_with_another_withdrawal`,
-  `spenders_are_classified_before_any_plan`, `a_revived_coin_is_live_at_the_next_act`.
+- step 5: rows 25 to 27: `no_new_send_while_an_attempt_is_live`,
+  `no_coin_is_shared_with_another_withdrawal`, `spenders_are_classified_before_any_plan`,
+  `a_revived_coin_is_live_at_the_next_act`; and in the node crate `pays_is_one_exact_output`.
+  Row 25's `a_later_attempt_conflicts_with_every_live_attempt` moves to step 6: its bump needs
+  `plan_bump`.
+- owed from step 4, in the node crate: `plan_cancel_takes_every_live_coin_and_signs_nothing`,
+  `a_cancel_signs_exactly_its_terms_and_replaces_the_send`.
 - step 6: rows 16 to 19: `stuck_send_is_bumped`, `a_second_final_attempt_is_paid_twice`,
   `fail_needs_a_final_cancel`, `a_replaced_spender_reverses_the_failure`,
   `reorg_reopens_then_settles`.
@@ -1119,6 +1124,36 @@ fixture key above and a signed `POST /v1/withdrawals`.
   `no_lock_or_send_call_with_under_rpc_bound_left`, `a_slow_signature_is_discarded`,
   `a_held_broadcast_across_a_takeover_sends_journaled_bytes`, `a_held_relock_shares_no_coin`;
   and `a_refusal_pages_only_when_the_next_pass_is_refused_the_same_way`.
+
+**Step 5, how the tests make each case** (plan of 2026-11-24, part 4):
+- *Spenders first.* Each pass reads every journaled attempt's `status`, then a fresh `watch`,
+  and names each final spender of a `Dead` attempt: an attempt of the same withdrawal, an
+  attempt of another withdrawal on the rail (its `txid` in `watch`), or a stranger, which on a
+  test journal is asked `pays(spender, to, amount)`. A stranger that pays holds the withdrawal
+  with a page (`stranger_paid`) every pass; nothing is planned or broadcast for it again. When
+  every attempt is `Dead` by others or by strangers that did not pay, the newest dead attempt's
+  bytes are broadcast once more where `withdrawals` does not yet say `may_prepare` (the node
+  answers `Refused`, missing inputs, which 1c needs before a new `send` from `sending`), then a
+  new `send` is planned as the next attempt.
+- The test makes a spend by *another withdrawal's attempt* by journaling, under the service's
+  lease, a second withdrawal's attempt that spends the first's coin and pays the same address
+  and amount (as row 22's test journals terms itself): a build that took it for a stranger would
+  hold the first withdrawal as paid.
+- *No shared coin* is checked against `watch`, never the locks. The test makes a node that lost
+  its locks (Core keeps them in memory only: a restart drops them): the node RPC proxy holds the
+  second withdrawal's `walletcreatefundedpsbt`, the test unlocks the first's only coin by hand,
+  then releases it; Core funds the second over the first's coin, and the service signs nothing.
+- *A revived coin.* At a stop point the test runs `invalidateblock` on the block of the final
+  stranger spend that made attempt 1 `Dead` after attempt 2, a new `send`, was journaled: the
+  next act finds two live attempts with no shared coin and plans one cancel over both.
+- *Build or buy for `pays`.* Searched on 2026-11-24, "bitcoin core getrawtransaction blockhash
+  verbose check output pays address amount without txindex": Core's `getrawtransaction` with the
+  block hash reads a transaction with no index (https://bitcoincore.org/en/doc/28.0.0/rpc/rawtransactions/getrawtransaction/),
+  and its verbose `vout[].scriptPubKey.address` and `value` are the comparison; no library
+  decides it, so `pays` is that read, as `pays_like` already is.
+- *One view per act* on a test journal: immediately before each `sign` the service reads
+  `tip()`, the `status` of every journaled attempt on the rail, `watch`, checks the rules, and
+  reads `tip()` again; a moved tip ends the step.
 
 **Build or buy.** Searched on 2026-11-24, "Bitcoin Core walletcreatefundedpsbt preset inputs
 add_inputs false locked coin", "rust bitcoin crate consensus deserialize transaction txid": Core
