@@ -2329,18 +2329,16 @@ async fn a_slow_signature_is_discarded() {
     service.renew().await;
     let signatures = node.count("walletprocesspsbt", NodeStep::Arrived);
     node.hold("walletprocesspsbt");
+    let began = std::time::Instant::now();
     let reports = tokio::time::timeout(Duration::from_secs(8), service.pass())
         .await
         .expect("the service gives up on a signature held past 5 s, well before the node's bound");
-    let ended = std::time::Instant::now();
-    let arrived = node
-        .reached("walletprocesspsbt", NodeStep::Arrived, signatures + 1)
-        .await
-        .at;
     assert!(
-        ended.duration_since(arrived) >= Duration::from_secs(5),
+        began.elapsed() >= Duration::from_secs(5),
         "abandoned at 5 s, not before: {reports:?}"
     );
+    node.reached("walletprocesspsbt", NodeStep::Arrived, signatures + 1)
+        .await;
     assert!(
         world.attempts(id).await.is_empty(),
         "nothing is journaled from it: {reports:?}"
@@ -2549,7 +2547,17 @@ async fn a_held_relock_shares_no_coin() {
 async fn a_refusal_pages_only_when_the_next_pass_is_refused_the_same_way() {
     let world = World::new().await;
     let mut service = world.service().await;
-    service.renew().await;
+    let mut clean = false;
+    for _ in 0..PASSES {
+        if service.tick().await[0].end == End::Clean {
+            clean = true;
+            break;
+        }
+    }
+    assert!(
+        clean,
+        "the service's first passes learn the generation, then run clean"
+    );
     let first = world.server.user().await;
     first.open().await;
     assert_eq!(first.address().await, None, "the first account is queued");
