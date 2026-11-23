@@ -493,3 +493,122 @@ async fn pays_is_one_exact_output() {
         "a spender not in its named block is an error, never false"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plan_bump_keeps_every_coin_and_signs_nothing() {
+    let (chain, proxy, custody) = funded(&[COIN, COIN]).await;
+    let terms = planned(&chain, &custody).await;
+    let send = custody.sign(&terms, &[], u64::MAX).await.expect("the send");
+    assert_eq!(custody.broadcast(&send).await, Ok(Broadcast::Broadcast));
+    let before = [
+        "walletprocesspsbt",
+        "signrawtransactionwithwallet",
+        "psbtbumpfee",
+        "walletcreatefundedpsbt",
+    ]
+    .map(|m| proxy.count(m, Step::Arrived));
+    let bump = custody
+        .plan_bump(&terms, 2)
+        .await
+        .expect("the bump's terms");
+    assert_eq!(
+        (
+            bump.withdrawal.as_str(),
+            bump.attempt,
+            bump.kind,
+            &bump.to,
+            bump.amount
+        ),
+        ("w1", 2, AttemptKind::Bump, &terms.to, PAID)
+    );
+    assert_eq!(coins(&bump), coins(&terms), "the bump keeps every coin");
+    let after = [
+        "walletprocesspsbt",
+        "signrawtransactionwithwallet",
+        "psbtbumpfee",
+        "walletcreatefundedpsbt",
+    ]
+    .map(|m| proxy.count(m, Step::Arrived));
+    assert_eq!(before, after, "plan_bump signs and funds nothing");
+    let capped = custody
+        .sign(&bump, std::slice::from_ref(&send), send.fee)
+        .await;
+    assert!(
+        capped.is_err(),
+        "a bump capped at the replaced fee: {capped:?}"
+    );
+    let signed = custody
+        .sign(&bump, std::slice::from_ref(&send), u64::MAX)
+        .await
+        .expect("the bump is signed");
+    assert_eq!(
+        (signed.withdrawal.as_str(), signed.attempt, signed.kind),
+        ("w1", 2, AttemptKind::Bump)
+    );
+    assert_eq!(inputs(&chain, &signed.tx), coins(&terms), "the same coins");
+    let house = custody.house().await.expect("the house");
+    let held: u64 = coins(&terms)
+        .iter()
+        .map(|c| Chain::coin_value(&chain.fbx(), c))
+        .sum();
+    let mut outs = outputs(&chain, &signed.tx);
+    outs.sort();
+    let mut want = vec![
+        (terms.to.as_str().to_owned(), PAID),
+        (house.as_str().to_owned(), held - PAID - signed.fee),
+    ];
+    want.sort();
+    assert_eq!(
+        outs, want,
+        "the destination its amount, the rest to the house"
+    );
+    let vsize = decoded(&chain, &signed.tx)["vsize"]
+        .as_u64()
+        .expect("a size");
+    assert!(
+        signed.fee >= send.fee + vsize,
+        "the BIP 125 minimum: {} over {} at {vsize} vB",
+        signed.fee,
+        send.fee
+    );
+    assert_eq!(custody.broadcast(&signed).await, Ok(Broadcast::Broadcast));
+    assert_eq!(
+        chain.mempool(),
+        vec![signed.txid.clone()],
+        "the bump replaced the send"
+    );
+    chain.mine(1);
+    assert!(
+        custody.plan_bump(&terms, 3).await.is_err(),
+        "an attempt whose every coin is spent in the chain gets no bump"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn payment_is_the_output_beside_the_change() {
+    let (chain, _proxy, custody) = funded(&[COIN, COIN]).await;
+    let terms = planned(&chain, &custody).await;
+    let signed = custody.sign(&terms, &[], u64::MAX).await.expect("signed");
+    assert!(signed.change.is_some(), "the send has change");
+    assert_eq!(custody.payment(&signed), Ok((terms.to.clone(), PAID)));
+    let cancel = custody
+        .plan_cancel(std::slice::from_ref(&terms), 2)
+        .await
+        .expect("the cancel's terms");
+    let cancelled = custody
+        .sign(&cancel, std::slice::from_ref(&signed), u64::MAX)
+        .await
+        .expect("the cancel is signed");
+    assert!(
+        custody.payment(&cancelled).is_err(),
+        "a cancel pays no one but the house"
+    );
+    let bare = Signed {
+        change: None,
+        ..signed.clone()
+    };
+    assert!(
+        custody.payment(&bare).is_err(),
+        "a send with two outputs and no change named is an error, never a guess"
+    );
+}
