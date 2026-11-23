@@ -1,4 +1,4 @@
-//! The custody service's slice 3 (spec 3a-3 section 9, rows 5 (the broadcast), 11 to 19, 25 to 27):
+//! The custody service's slice 3 (spec 3a-3 section 9, rows 5 (the broadcast), 11 to 21, 25 to 27):
 //! withdrawals through the ten points of 6d on a test journal, a stop after each, against a real
 //! fbx-exchange
 //! server at the pinned commit (`check/exchange.sh`) and a real Bitcoin Core 30.2 on regtest
@@ -17,7 +17,7 @@ use common::{Loser, Pki, REGTEST, Server, User, owner_file};
 use fbx_custody_api::{Address, AttemptKind, Broadcast, Custody, CustodyWrite, Signed};
 use fbx_custody_node::BitcoinNode;
 use fbx_custody_service::pass::{End, Page, Point, Rail, Report, Service};
-use fbx_custody_service::{Exchange, Fenced, Holder, Lease, SystemClock, TICK};
+use fbx_custody_service::{Exchange, Fenced, Holder, Lease, Renewal, SystemClock, TICK, TestClock};
 use serde_json::{Value, json};
 
 const RAIL: &str = "BTC/bitcoin-regtest";
@@ -2168,4 +2168,432 @@ async fn pending_shows_each_attempt_in_flight() {
         },
     )
     .await;
+}
+
+/// A service as `holder` on the clock `clock`, which the test moves, its backend through the
+/// node RPC proxy `proxy`.
+async fn timed(
+    world: &World,
+    holder: Holder,
+    proxy: &NodeProxy,
+    clock: &TestClock,
+) -> Service<TestClock, BitcoinNode> {
+    let backend = BitcoinNode::connect(world.chain.rpc_at(&proxy.url, "fbx"))
+        .await
+        .expect("the backend connects through the proxy");
+    Service::new(
+        world.client(),
+        Lease::new(holder, clock.clone()),
+        vec![Rail {
+            id: RAIL.to_owned(),
+            backend,
+        }],
+        144,
+    )
+    .fee_cap(FEE_CAP)
+}
+
+/// What the test clock moves so that a lease of 30 s, just renewed, has 9 s left: under
+/// `RPC_BOUND` and under the 10 s that signing needs.
+const TO_9_S_LEFT: Duration = Duration::from_secs(21);
+
+/// Ticks the timed `service` until `done` holds after one, for at most `PASSES` ticks.
+async fn timed_until(
+    service: &mut Service<TestClock, BitcoinNode>,
+    what: &str,
+    mut done: impl AsyncFnMut(&[Report]) -> bool,
+) {
+    for _ in 0..PASSES {
+        let reports = service.tick().await;
+        if done(&reports).await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    panic!("{what}: not within {PASSES} ticks");
+}
+
+/// A funded account and one withdrawal not yet planned, the account funded by a service as
+/// `holder` through `node`, which is then gone.
+async fn requested(world: &World, holder: Holder, node: &NodeProxy) -> (User, u64, String) {
+    let mut funding = world.service_through(holder, node).await;
+    let (user, _) = world.funded(&mut funding).await;
+    drop(funding);
+    let (id, to) = world.withdraw(&user).await;
+    (user, id, to)
+}
+
+#[tokio::test]
+async fn no_signing_with_under_10_seconds_of_lease() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let (_user, id, _) = requested(&world, holder, &node).await;
+    let clock = TestClock::default();
+    let mut service = timed(&world, holder, &node, &clock).await;
+    assert!(
+        matches!(service.renew().await, Renewal::Taken { .. }),
+        "the lease is held for 30 s"
+    );
+    let funded = node.count("walletcreatefundedpsbt", NodeStep::Arrived);
+    let signatures = node.count("walletprocesspsbt", NodeStep::Arrived);
+    node.hold("walletcreatefundedpsbt");
+    let (reports, ()) = tokio::join!(service.pass(), async {
+        node.reached("walletcreatefundedpsbt", NodeStep::Arrived, funded + 1)
+            .await;
+        clock.advance(TO_9_S_LEFT);
+        node.release("walletcreatefundedpsbt");
+    });
+    assert_eq!(
+        node.count("walletprocesspsbt", NodeStep::Arrived),
+        signatures,
+        "no signing starts with 9 s of lease left: {reports:?}"
+    );
+    assert_eq!(
+        node.count("walletcreatefundedpsbt", NodeStep::Arrived),
+        funded + 1,
+        "the plan ran, and no signing call after it: {reports:?}"
+    );
+    assert!(world.attempts(id).await.is_empty(), "nothing is journaled");
+    timed_until(&mut service, "the attempt journaled", async |_| {
+        !world.attempts(id).await.is_empty()
+    })
+    .await;
+    assert!(
+        node.count("walletprocesspsbt", NodeStep::Arrived) > signatures,
+        "renewed, the service signs"
+    );
+}
+
+#[tokio::test]
+async fn no_lock_or_send_call_with_under_rpc_bound_left() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let (_user, id, _) = requested(&world, holder, &node).await;
+    let clock = TestClock::default();
+    let mut planner = timed(&world, holder, &node, &clock).await;
+    planner.renew().await;
+    clock.advance(TO_9_S_LEFT);
+    let lock_calls = |node: &NodeProxy| {
+        node.count("walletcreatefundedpsbt", NodeStep::Arrived)
+            + node.count("lockunspent", NodeStep::Arrived)
+    };
+    let locks = lock_calls(&node);
+    let reports = planner.pass().await;
+    assert_eq!(
+        lock_calls(&node),
+        locks,
+        "no plan or relock starts with 9 s of lease left: {reports:?}"
+    );
+    assert!(world.attempts(id).await.is_empty(), "nothing is planned");
+    planner.stop_after(Point::Verified);
+    timed_until(&mut planner, "the prepared attempt verified", async |r| {
+        r.iter().any(|r| r.end == End::Stopped(Point::Verified))
+    })
+    .await;
+    drop(planner);
+    let attempt = world.attempts(id).await[0].clone();
+    let tx = attempt["tx"].as_str().expect("bytes");
+    let mut sender = timed(&world, holder, &node, &clock).await;
+    sender.renew().await;
+    clock.advance(TO_9_S_LEFT);
+    let reports = sender.pass().await;
+    assert_eq!(
+        node.count("sendrawtransaction", NodeStep::Arrived),
+        0,
+        "no broadcast starts with 9 s of lease left: {reports:?}"
+    );
+    assert_eq!(results(&world.attempts(id).await[0]), Vec::<String>::new());
+    timed_until(&mut sender, "the attempt broadcast", async |_| {
+        world
+            .attempts(id)
+            .await
+            .first()
+            .is_some_and(|a| a["sent"] == true)
+    })
+    .await;
+    assert!(
+        broadcasts_of(&node, tx) >= 1,
+        "renewed, the journal's bytes go"
+    );
+}
+
+#[tokio::test]
+async fn a_slow_signature_is_discarded() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let (user, id, to) = requested(&world, holder, &node).await;
+    let mut service = world.service_through(holder, &node).await;
+    service.renew().await;
+    let signatures = node.count("walletprocesspsbt", NodeStep::Arrived);
+    node.hold("walletprocesspsbt");
+    let reports = tokio::time::timeout(Duration::from_secs(8), service.pass())
+        .await
+        .expect("the service gives up on a signature held past 5 s, well before the node's bound");
+    let ended = std::time::Instant::now();
+    let arrived = node
+        .reached("walletprocesspsbt", NodeStep::Arrived, signatures + 1)
+        .await
+        .at;
+    assert!(
+        ended.duration_since(arrived) >= Duration::from_secs(5),
+        "abandoned at 5 s, not before: {reports:?}"
+    );
+    assert!(
+        world.attempts(id).await.is_empty(),
+        "nothing is journaled from it: {reports:?}"
+    );
+    node.release("walletprocesspsbt");
+    node.reached("walletprocesspsbt", NodeStep::Answered, signatures + 1)
+        .await;
+    assert!(
+        world.attempts(id).await.is_empty(),
+        "the signature completed at the node after the service gave up, and returns to no one"
+    );
+    assert_eq!(node.count("sendrawtransaction", NodeStep::Arrived), 0);
+    to_completion(&world, &mut service, id).await;
+    let attempts = world.attempts(id).await;
+    assert_eq!(attempts.len(), 1, "{attempts:?}");
+    let tx = attempts[0]["tx"].as_str().expect("bytes");
+    assert_eq!(
+        broadcasts_of(&node, tx),
+        node.count("sendrawtransaction", NodeStep::Arrived),
+        "only the journaled attempt's bytes are handed to the node"
+    );
+    assert_eq!(world.paid_to(&to), [AMOUNT], "paid once");
+    assert_eq!(user.btc().await, (FUNDS - AMOUNT).to_string());
+}
+
+/// Renews `service` until it takes the lease, once the earlier holder's has run out.
+async fn takes_over(service: &mut Custodian) {
+    for _ in 0..PASSES {
+        if matches!(service.renew().await, Renewal::Taken { .. }) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!("the new holder never took the lease");
+}
+
+#[tokio::test]
+async fn a_held_broadcast_across_a_takeover_sends_journaled_bytes() {
+    let world = World::new().await;
+    let first_node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let first_holder = Holder::random();
+    let (user, id, to) = requested(&world, first_holder, &first_node).await;
+    let mut first = world.service_through(first_holder, &first_node).await;
+    first_node.hold("sendrawtransaction");
+    let pass = tokio::spawn(async move {
+        loop {
+            first.tick().await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    });
+    first_node
+        .reached("sendrawtransaction", NodeStep::Arrived, 1)
+        .await;
+    pass.abort();
+    assert!(
+        pass.await.is_err_and(|e| e.is_cancelled()),
+        "the first holder is gone"
+    );
+    let journaled = world.attempts(id).await[0].clone();
+    let tx = journaled["tx"].as_str().expect("bytes");
+    let txid = journaled["txid"].as_str().expect("a txid").to_owned();
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut next = world.service_through(Holder::random(), &node).await;
+    takes_over(&mut next).await;
+    first_node.release("sendrawtransaction");
+    common::poll(
+        "the held broadcast lands",
+        Duration::from_secs(30),
+        || async { world.chain.mempool().contains(&txid).then_some(()) },
+    )
+    .await;
+    to_completion(&world, &mut next, id).await;
+    assert_eq!(
+        node.count("walletprocesspsbt", NodeStep::Arrived),
+        0,
+        "the new holder signs nothing"
+    );
+    for proxy in [&first_node, &node] {
+        assert_eq!(
+            broadcasts_of(proxy, tx),
+            proxy.count("sendrawtransaction", NodeStep::Arrived),
+            "every broadcast hands the node the journal's bytes"
+        );
+    }
+    let attempts = world.attempts(id).await;
+    assert_eq!(attempts.len(), 1, "{attempts:?}");
+    assert_eq!(results(&attempts[0]), ["broadcast"]);
+    assert_eq!(world.paid_to(&to), [AMOUNT], "paid once");
+    assert_eq!(user.btc().await, (FUNDS - AMOUNT).to_string());
+}
+
+/// A funded account that may withdraw, on an exchange with no verified position: its address
+/// journaled and a deposit of `FUNDS` credited.
+async fn funded_unverified(world: &World, service: &mut Custodian) -> User {
+    let user = world.server.user().await;
+    user.open().await;
+    assert_eq!(
+        user.address().await,
+        None,
+        "the first ask queues the account"
+    );
+    tick_until(service, "the address journaled", async || {
+        world
+            .read(&format!("/internal/v1/address_requests?rail={RAIL}"))
+            .await
+            == json!({"accounts": []})
+    })
+    .await;
+    let address = world
+        .chain
+        .backend()
+        .await
+        .address(user.id())
+        .await
+        .expect("the account's address in the wallet");
+    world.chain.pay(address.as_str(), FUNDS);
+    world.chain.mine(6);
+    tick_until(service, "the credit", async || {
+        user.btc().await == FUNDS.to_string()
+    })
+    .await;
+    world.server.may_withdraw(&user).await;
+    user
+}
+
+#[tokio::test]
+async fn a_held_relock_shares_no_coin() {
+    let bucket = format!("fbx-custody-nobody-{:016x}", Holder::random().0 >> 64);
+    let world = World::with(&[
+        ("FBX_BACKUP_POSITION", "verifier"),
+        ("FBX_BACKUP_BUCKET", &bucket),
+    ])
+    .await;
+    let first_node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut first = world.service_through(Holder::random(), &first_node).await;
+    let user = funded_unverified(&world, &mut first).await;
+    let one = user
+        .withdraw_with(&world.chain.miner_address().to_string(), AMOUNT, 1)
+        .await;
+    first.stop_after(Point::Planned);
+    tick_until_stopped(&mut first, Point::Planned).await;
+    let coins = world.chain.locked();
+    assert_eq!(coins.len(), 1, "the plan locked the one coin: {coins:?}");
+    first_node.hold("lockunspent");
+    let pass = tokio::spawn(async move {
+        loop {
+            first.tick().await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    });
+    let release = first_node
+        .reached("lockunspent", NodeStep::Arrived, 1)
+        .await;
+    assert_eq!(
+        release.params[0],
+        json!(true),
+        "the held relock releases a lock"
+    );
+    pass.abort();
+    assert!(
+        pass.await.is_err_and(|e| e.is_cancelled()),
+        "the first holder is gone"
+    );
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut next = world.service_through(Holder::random(), &node).await;
+    takes_over(&mut next).await;
+    until_attempts(&world, &mut next, one, 1).await;
+    assert_eq!(
+        spent_by(&world, &world.attempts(one).await[0]["tx"]),
+        coins,
+        "the new holder's attempt spends the one coin"
+    );
+    let two = user
+        .withdraw_with(&world.chain.miner_address().to_string(), AMOUNT / 2, 2)
+        .await;
+    let funded = node.count("walletcreatefundedpsbt", NodeStep::Arrived);
+    let signatures = node.count("walletprocesspsbt", NodeStep::Arrived);
+    node.hold("walletcreatefundedpsbt");
+    let (reports, ()) = tokio::join!(next.tick(), async {
+        node.reached("walletcreatefundedpsbt", NodeStep::Arrived, funded + 1)
+            .await;
+        first_node.release("lockunspent");
+        common::poll(
+            "the first holder's late release lands at the node",
+            Duration::from_secs(30),
+            || async { world.chain.locked().is_empty().then_some(()) },
+        )
+        .await;
+        node.release("walletcreatefundedpsbt");
+    });
+    assert!(
+        pages(&reports).iter().any(|p| p.cause == "shared_coin"),
+        "the late release lets the node fund over the live coin, and the terms page: {reports:?}"
+    );
+    assert_eq!(
+        node.count("walletprocesspsbt", NodeStep::Arrived),
+        signatures,
+        "nothing is signed over the live coin"
+    );
+    ticks(&mut next, 3).await;
+    assert_eq!(world.attempts(two).await.len(), 0, "nothing is journaled");
+    assert_eq!(world.chain.locked(), coins, "the live coin is locked again");
+}
+
+#[tokio::test]
+async fn a_refusal_pages_only_when_the_next_pass_is_refused_the_same_way() {
+    let world = World::new().await;
+    let mut service = world.service().await;
+    service.renew().await;
+    let first = world.server.user().await;
+    first.open().await;
+    assert_eq!(first.address().await, None, "the first account is queued");
+    let second = world.server.user().await;
+    second.open().await;
+    assert_eq!(second.address().await, None, "the second account is queued");
+    let taken = world
+        .chain
+        .backend()
+        .await
+        .address(second.id())
+        .await
+        .expect("the address the backend gives the second account");
+    world
+        .client()
+        .address(fenced(&service), first.id(), RAIL, &taken, TICK)
+        .await
+        .expect("the test journals it as the first account's");
+    let once = service.tick().await;
+    assert_eq!(
+        pages_of(&once, "refused"),
+        0,
+        "a first refusal pages nothing: {once:?}"
+    );
+    assert_eq!(
+        once[0].end,
+        End::Clean,
+        "a refused address ends its own step only, and the pass goes on: {once:?}"
+    );
+    let twice = service.tick().await;
+    let refused: Vec<Page> = pages(&twice)
+        .into_iter()
+        .filter(|p| p.cause == "refused")
+        .collect();
+    assert_eq!(
+        refused.len(),
+        1,
+        "refused the same way again, it pages once: {twice:?}"
+    );
+    assert!(
+        refused[0]
+            .detail
+            .contains("an address another account or the house holds on the network"),
+        "the page carries the exchange's reason: {refused:?}"
+    );
+    assert_eq!(twice[0].end, End::Clean, "{twice:?}");
 }
