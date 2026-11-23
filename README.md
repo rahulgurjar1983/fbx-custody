@@ -45,7 +45,7 @@ reconciliation of what the wallet holds against what moved. It never runs in pro
   python3 check/test_inventory.py test.log`: `PASS`, with every test binary's count (CI writes the same
   table to its job summary).
 
-## The custody service (spec 3a-3, slice 1)
+## The custody service (spec 3a-3, slices 1 and 2)
 
 `fbx-custody-service` reads its settings from the environment and exits 2 naming a missing or
 refused one, or a journal other than `FBX_CUSTODY_JOURNAL`. It speaks to the exchange's custody
@@ -56,12 +56,21 @@ launches with a rail (`FBX_LAUNCH_TERMS`), the binary reaches its lease loop, pr
 and prints `lease lost` when the exchange goes; a rail the journal does not have stops it, exit 2
 (spec 3a-3, "Slice 1, part b").
 
+On a test journal it runs one pass per rail each tick beside its lease task (slice 2): a live
+deposit whose block left the chain is reported removed first, each waiting account gets the
+backend's one address, each final deposit is credited, the deposits cursor moves only once every
+credit of its batch is inside the verified run, and deposits not yet final are sent as
+`pending`. Steps that write from chain reads discard them when the tip moved. A pass that fails
+pages one `page rail=… cause=… detail=…` line on standard error, and the lease is renewed
+whatever the passes do.
+
 - Verify: `check/exchange.sh fetch` (it clones fbx-exchange at its pinned commit, with
   `FBX_EXCHANGE_DEPLOY_KEY` through a short-lived `ssh-agent` when set) and
   `check/exchange_selftest.sh`: `PASS`; then `eval "$(check/exchange.sh)"` (it builds that commit
-  and starts its PostgreSQL and MinIO, with no deploy key), `cargo test -p fbx-custody-service
-  --locked > test.log 2>&1 && python3 check/test_inventory.py test.log --require tests/service.rs
-  tests/clock.rs`: `PASS`; then `check/exchange.sh stop`.
+  and starts its PostgreSQL and MinIO, with no deploy key) and `eval "$(check/bitcoind.sh)"`,
+  `cargo test -p fbx-custody-service --locked > test.log 2>&1 && python3 check/test_inventory.py
+  test.log --require tests/service.rs tests/clock.rs tests/deposits.rs`: `PASS`; then
+  `check/exchange.sh stop`.
 
 ## URLs never print (spec 4)
 
