@@ -97,8 +97,14 @@ unconfirmed for 6 blocks is bumped over the same coins, signed without the walle
 its own bytes pay, and pages (row 17); a final give-up cancel with every send and bump dead ends
 the withdrawal `failed`, its spenders the proof (row 18); a completion, a paid-twice record or a
 failure whose block left the chain is reopened or reversed, with a page, and settles again (rows
-18 and 19). Every attempt in flight goes to `pending` with its confirmations, and a refused
-`credit` or `cursor` ends the deposits step, not the pass.
+18 and 19). Every attempt in flight goes to `pending` with its confirmations. Each pass reads
+every attempt's status, and classifies each withdrawal's spenders, between two reads of the tip,
+and decides nothing when it moved. A `plan`, bump, cancel or broadcast starts only with 10 s of
+lease left and is abandoned at 10 s; a signature needs 10 s left and is abandoned at 5 s, and
+nothing from it is journaled or broadcast; a broadcast or a lock release that lands after a
+takeover sends only journaled bytes and shares no coin (rows 20 and 21). A refused `address`,
+`credit`, `removed` or `cursor` ends its own step, not the pass, and pages, with the exchange's
+reason, only when the next pass is refused the same way.
 
 - Verify: `check/exchange.sh fetch` (it clones fbx-exchange at its pinned commit, with
   `FBX_EXCHANGE_DEPLOY_KEY` through a short-lived `ssh-agent` when set) and
