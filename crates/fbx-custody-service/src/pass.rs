@@ -544,7 +544,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                 journaled.push((withdrawal.id, attempt, signed, status));
             }
         }
-        let live: Vec<Outpoint> = journaled
+        let mut live: Vec<Outpoint> = journaled
             .iter()
             .filter(|(_, _, _, status)| {
                 !matches!(status, Status::Final { .. } | Status::Dead { .. })
@@ -574,7 +574,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                     self.settle(withdrawal.id, attempt, signed, status.clone())
                         .await?;
                 }
-                None if withdrawal.may_prepare => self.send(withdrawal, &live).await?,
+                None if withdrawal.may_prepare => self.send(withdrawal, &mut live).await?,
                 None => {}
             }
         }
@@ -603,8 +603,9 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         }
     }
 
-    /// Points 1 to 5 of 6d for attempt 1, a `send`, then the after-prepared table at once.
-    async fn send(&mut self, withdrawal: &Withdrawal, live: &[Outpoint]) -> Result<(), End> {
+    /// Points 1 to 5 of 6d for attempt 1, a `send`, then the after-prepared table at once. The
+    /// journaled attempt's coins join `live` before any other withdrawal is planned.
+    async fn send(&mut self, withdrawal: &Withdrawal, live: &mut Vec<Outpoint>) -> Result<(), End> {
         let Some(cap) = self.fee_cap else {
             return Err(self.refuse(
                 "fee_cap",
@@ -669,6 +670,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             ));
         };
         let journaled = self.restore(withdrawal.id, &attempt)?;
+        live.extend(journaled.inputs.iter().cloned());
         self.own.insert(journaled.txid.clone());
         let status = match self.rail.backend.status(&journaled).await {
             Ok(status) => status,
