@@ -62,14 +62,19 @@ backend's one address, each final deposit is credited, the deposits cursor moves
 credit of its batch is inside the verified run, and deposits not yet final are sent as
 `pending`. Steps that write from chain reads discard them when the tip moved. A pass that fails
 pages one `page rail=… cause=… detail=…` line on standard error, and the lease is renewed
-whatever the passes do.
+whatever the passes do. It reaches every rail's node before it asks for the lease, so one that
+cannot reach its node leaves the lease to a standby; a renewal answer that arrives after a pass
+dropped the lease holds nothing. Across a recovery (fbx-exchange's test fixture `fbx-recover-at`,
+plan 1y) a record that survived passes the verified-run gate again once its write is repeated, and
+an orphaned one never passes on its old position (row 6).
 
 - Verify: `check/exchange.sh fetch` (it clones fbx-exchange at its pinned commit, with
   `FBX_EXCHANGE_DEPLOY_KEY` through a short-lived `ssh-agent` when set) and
   `check/exchange_selftest.sh`: `PASS`; then `eval "$(check/exchange.sh)"` (it builds that commit
-  and starts its PostgreSQL and MinIO, with no deploy key) and `eval "$(check/bitcoind.sh)"`,
+  and `fbx-recover-at` with the feature `test-util`, and starts its PostgreSQL and MinIO, with no
+  deploy key) and `eval "$(check/bitcoind.sh)"`,
   `cargo test -p fbx-custody-service --locked > test.log 2>&1 && python3 check/test_inventory.py
-  test.log --require tests/service.rs tests/clock.rs tests/deposits.rs`: `PASS`; then
+  test.log --require tests/service.rs tests/clock.rs tests/deposits.rs tests/recovery.rs`: `PASS`; then
   `check/exchange.sh stop`.
 
 ## URLs never print (spec 4)

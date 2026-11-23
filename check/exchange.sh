@@ -5,6 +5,7 @@ repo="${FBX_EXCHANGE_REPO:-https://github.com/rahulgurjar1983/fbx-exchange.git}"
 dir="${XDG_CACHE_HOME:-$HOME/.cache}/fbx/fbx-exchange-$commit"
 src="$dir/src"
 exe="$dir/target/debug/fbx-exchange"
+recover="$dir/target/debug/fbx-recover-at"
 github_host_key="github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
 command -v git >/dev/null || { echo "git is required" >&2; exit 1; }
 
@@ -66,9 +67,11 @@ command -v cargo >/dev/null || { echo "cargo is required" >&2; exit 1; }
 [ -d "$src/.git" ] || { echo "$src is missing: run $0 fetch first" >&2; exit 1; }
 [ "$(git -C "$src" rev-parse HEAD)" = "$commit" ] || { echo "$src is not at fbx-exchange $commit" >&2; exit 1; }
 [ -z "$(git -C "$src" status --porcelain)" ] || { echo "$src has changes; remove $dir" >&2; exit 1; }
-(cd "$src" && CARGO_TARGET_DIR="$dir/target" cargo build --quiet --locked -p fbx-api --bin fbx-exchange >&2) \
+(cd "$src" && CARGO_TARGET_DIR="$dir/target" cargo build --quiet --locked -p fbx-api --features test-util --bins >&2) \
   || { echo "fbx-exchange $commit did not build" >&2; exit 1; }
 [ -x "$exe" ] || { echo "$exe was not built" >&2; exit 1; }
+[ -x "$recover" ] || { echo "$recover was not built" >&2; exit 1; }
 envs="$("$src/check/test_env.sh")" || { echo "the exchange's test environment did not start" >&2; exit 1; }
 echo "export FBX_EXCHANGE_EXE=$exe"
+echo "export FBX_RECOVER_AT_EXE=$recover"
 printf '%s\n' "$envs"
