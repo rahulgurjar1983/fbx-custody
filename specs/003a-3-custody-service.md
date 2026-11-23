@@ -1269,7 +1269,13 @@ completion and a failure are decided from those pinned statuses; paid twice read
 withdrawal's other attempts between two tip reads of its own; reversals already read under the
 tip rule (6a). Test: `a_moving_tip_between_status_reads_fails_nothing` (the node RPC proxy holds the
 cancel's `gettransaction` after the send's status was read, a block is mined, then the read goes
-on): no `failed` in that pass; the next pass fails it on one tip.
+on): no `failed` in that pass; the next pass fails it on one tip. Paid twice's own pin (part 7):
+`a_reorg_between_paid_twice_reads_writes_nothing`. With one attempt completed and the other
+`Final` too (as `a_second_final_attempt_is_paid_twice` makes them), the proxy holds the tip read
+that follows the other attempt's `status` in that pass; the test replaces the tip block with
+another at the same height, then lets the read go on: the pass ends `TipMoved(Withdrawals)` and
+writes no `paid_twice`; the next pass writes it once. Wrong build: paid twice without its second
+tip read.
 
 **Build or buy.** Searched on 2026-11-24, "Bitcoin Core walletcreatefundedpsbt preset inputs
 add_inputs false locked coin", "rust bitcoin crate consensus deserialize transaction txid": Core
