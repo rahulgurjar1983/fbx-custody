@@ -52,6 +52,11 @@ PLANTS = {
     "a secret in a multi-line run": FETCH.replace("run: check/exchange.sh fetch", "run: |\n          check/exchange.sh fetch\n          check/exchange.sh"),
     "a secret in a uses step's env": GOOD + f"      - uses: actions/checkout@{PIN}\n        env:\n          K: {SECRET}\n",
     "a secret in a step name": GOOD + f"      - name: {SECRET}\n        run: true\n",
+    "a mixed-case secret in a build step": GOOD + "      - env:\n          K: ${{ SeCrEtS.FBX_EXCHANGE_DEPLOY_KEY }}\n        run: check/exchange.sh\n",
+    "an upper-case secret in run text": GOOD + "      - run: echo ${{ SECRETS.x }}\n",
+    "a spaced secret in run text": GOOD + "      - run: echo ${{secrets . X}}\n",
+    "a bracketed secret in run text": GOOD + "      - run: echo ${{ secrets['X'] }}\n",
+    "a bracketed upper-case secret in a job's env": GOOD.replace("    steps:\n", "    env:\n      K: ${{ SECRETS['X'] }}\n    steps:\n", 1),
 }
 
 COMPOSITE_GOOD = f"""
