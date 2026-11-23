@@ -8,7 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::Stdio;
 use std::time::Duration;
 
-use common::{Authority, Pki, Proxy, Server, owner_file, poll};
+use common::{Authority, Pki, Proxy, Redirector, Server, owner_file, poll};
 use fbx_custody_service::{
     Gate, Generation, Holder, Lease, Position, Renewal, SystemClock, TestClock, Verdict,
 };
@@ -184,10 +184,18 @@ async fn another_journals_launch_hash_is_refused() {
         "{stderr}"
     );
     service.set("FBX_CUSTODY_JOURNAL", &launch);
-    let (_, stderr) = Service::run_for(&service.settings, Duration::from_secs(10)).await;
+    let (exit, stderr) = Service::run_for(&service.settings, Duration::from_secs(30)).await;
     assert!(
         !stderr.contains("FBX_CUSTODY_JOURNAL"),
         "the journal's own launch hash passes: {stderr}"
+    );
+    assert_eq!(
+        (exit, stderr.trim_end()),
+        (
+            Some(2),
+            "fbx-custody-service: FBX_CUSTODY_RAILS: \"BTC/bitcoin-regtest\" is not one of the journal's rails"
+        ),
+        "the pinned exchange's journal has no rails, so the next check refuses the rail"
     );
 }
 
@@ -345,5 +353,55 @@ async fn the_gate_passes_only_a_record_inside_the_verified_run() {
         gate.check(&client, &other, LEASE).await.expect("a check"),
         Verdict::Outside,
         "a position tagged with another generation never passes"
+    );
+}
+
+#[tokio::test]
+async fn a_redirect_to_plain_http_is_not_followed() {
+    let pki = Pki::new();
+    for status in [307, 308] {
+        let redirector = Redirector::start(&pki, status).await;
+        let client = pki.client_of(redirector.port);
+        let answer = client.lease(Holder::random(), LEASE).await;
+        assert_eq!(
+            answer,
+            Err(fbx_custody_service::CallError::Answer { status, code: None }),
+            "a {status} is an answer, not a hop"
+        );
+        assert_eq!(
+            redirector.plain_connections(),
+            0,
+            "the plain listener behind a {status} is never reached"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_failed_renewal_drops_the_lease() {
+    let pki = Pki::new();
+    let server = Server::start(&pki).await;
+    let client = pki.client_of(server.custody_port);
+    let mut lease = Lease::new(Holder::random(), SystemClock::new());
+    poll("the journal", Duration::from_secs(30), || async {
+        client.journal(LEASE).await.ok()
+    })
+    .await;
+    let Renewal::Taken { .. } = lease.renew(&client).await else {
+        panic!("the free lease is taken");
+    };
+    assert!(lease.holding().is_some());
+    let nowhere = pki.client_of(1);
+    let renewal = lease.renew(&nowhere).await;
+    assert!(
+        matches!(
+            renewal,
+            Renewal::Failed(fbx_custody_service::CallError::Unreachable(_))
+        ),
+        "{renewal:?}"
+    );
+    assert_eq!(
+        lease.holding(),
+        None,
+        "a renewal with no answer leaves nothing held, long before the deadline"
     );
 }

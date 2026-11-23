@@ -369,3 +369,69 @@ impl Proxy {
         self.held.load(Ordering::SeqCst)
     }
 }
+
+/// A TLS server the client trusts that answers every request with a redirect to a plain HTTP
+/// listener, which counts the connections it gets.
+pub struct Redirector {
+    pub port: u16,
+    plain: Arc<AtomicUsize>,
+}
+
+impl Redirector {
+    pub async fn start(pki: &Pki, status: u16) -> Self {
+        let plain_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a port");
+        let plain_port = plain_listener.local_addr().expect("an address").port();
+        let plain = Arc::new(AtomicUsize::new(0));
+        let reached = Arc::clone(&plain);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = plain_listener.accept().await {
+                reached.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        let (cert, key) = pki.server.der();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .expect("a server config");
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a port");
+        let port = listener.local_addr().expect("an address").port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let mut request = Vec::new();
+                    let mut buffer = [0u8; 4096];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match tls.read(&mut buffer).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(&buffer[..n]),
+                        }
+                    }
+                    let answer = format!(
+                        "HTTP/1.1 {status} Redirect\r\nLocation: http://127.0.0.1:{plain_port}/internal/v1/lease\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = tls.write_all(answer.as_bytes()).await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+        Self { port, plain }
+    }
+
+    pub fn plain_connections(&self) -> usize {
+        self.plain.load(Ordering::SeqCst)
+    }
+}
