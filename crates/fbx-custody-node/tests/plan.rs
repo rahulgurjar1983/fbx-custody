@@ -317,3 +317,135 @@ async fn restore_gives_back_the_signed_attempt() {
         "bytes that are no transaction are an error"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plan_cancel_takes_every_live_coin_and_signs_nothing() {
+    let (chain, proxy, custody) = funded(&[COIN, COIN, COIN]).await;
+    let one = planned(&chain, &custody).await;
+    let two = custody
+        .plan("w1", 2, &payee(&chain), PAID, &coins(&one))
+        .await
+        .expect("a second send beside the first's coins");
+    let cancel = custody
+        .plan_cancel(&[one.clone(), two.clone()], 3)
+        .await
+        .expect("a cancel over both live attempts");
+    let house = custody.house().await.expect("the house");
+    assert_eq!(
+        (
+            cancel.withdrawal.as_str(),
+            cancel.attempt,
+            cancel.kind,
+            &cancel.to,
+            cancel.amount
+        ),
+        ("w1", 3, AttemptKind::Cancel, &house, 0)
+    );
+    let mut both: Vec<Outpoint> = coins(&one).into_iter().chain(coins(&two)).collect();
+    both.sort();
+    both.dedup();
+    assert_eq!(coins(&cancel), both, "the cancel takes every live coin");
+    for method in [
+        "walletprocesspsbt",
+        "signrawtransactionwithwallet",
+        "sendrawtransaction",
+    ] {
+        assert_eq!(
+            proxy.count(method, Step::Arrived),
+            0,
+            "plan_cancel calls no {method}"
+        );
+    }
+    let other = custody
+        .plan("w2", 1, &payee(&chain), PAID, &both)
+        .await
+        .expect("another withdrawal's send");
+    assert!(
+        custody.plan_cancel(&[one.clone(), other], 3).await.is_err(),
+        "a cancel spans one withdrawal only"
+    );
+    let sent = custody.sign(&one, &[], u64::MAX).await.expect("signed");
+    assert_eq!(custody.broadcast(&sent).await, Ok(Broadcast::Broadcast));
+    chain.mine(1);
+    assert!(
+        custody.plan_cancel(&[one.clone(), two], 3).await.is_err(),
+        "an attempt whose every coin is spent in the chain gets no cancel"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_signs_exactly_its_terms_and_replaces_the_send() {
+    let (chain, proxy, custody) = funded(&[COIN, COIN]).await;
+    let terms = planned(&chain, &custody).await;
+    let send = custody.sign(&terms, &[], u64::MAX).await.expect("the send");
+    assert_eq!(custody.broadcast(&send).await, Ok(Broadcast::Broadcast));
+    let cancel = custody
+        .plan_cancel(std::slice::from_ref(&terms), 2)
+        .await
+        .expect("the cancel's terms");
+    let house = custody.house().await.expect("the house");
+    let signatures = proxy.count("walletprocesspsbt", Step::Arrived);
+    let capped = custody
+        .sign(&cancel, std::slice::from_ref(&send), send.fee)
+        .await;
+    assert!(
+        capped.is_err(),
+        "a cancel capped at the replaced fee: {capped:?}"
+    );
+    let elsewhere = Terms {
+        to: payee(&chain),
+        ..cancel.clone()
+    };
+    let paid_away = custody
+        .sign(&elsewhere, std::slice::from_ref(&send), u64::MAX)
+        .await;
+    assert!(
+        paid_away.is_err(),
+        "a cancel pays the house only: {paid_away:?}"
+    );
+    assert_eq!(
+        proxy.count("walletprocesspsbt", Step::Arrived),
+        signatures,
+        "the wallet signed nothing it refused"
+    );
+    let signed = custody
+        .sign(&cancel, std::slice::from_ref(&send), u64::MAX)
+        .await
+        .expect("the cancel is signed");
+    assert_eq!(
+        (signed.withdrawal.as_str(), signed.attempt, signed.kind),
+        ("w1", 2, AttemptKind::Cancel)
+    );
+    assert_eq!(inputs(&chain, &signed.tx), coins(&cancel));
+    let outs = outputs(&chain, &signed.tx);
+    let held: u64 = coins(&cancel)
+        .iter()
+        .map(|c| Chain::coin_value(&chain.fbx(), c))
+        .sum();
+    assert_eq!(
+        outs,
+        vec![(house.as_str().to_owned(), held - signed.fee)],
+        "one output, all to the house"
+    );
+    let vsize = decoded(&chain, &signed.tx)["vsize"]
+        .as_u64()
+        .expect("a size");
+    assert!(
+        signed.fee >= send.fee + vsize,
+        "the BIP 125 minimum: {} over {} at {vsize} vB",
+        signed.fee,
+        send.fee
+    );
+    assert_eq!(chain.mempool(), vec![send.txid.clone()], "sign never sends");
+    assert_eq!(custody.broadcast(&signed).await, Ok(Broadcast::Broadcast));
+    assert_eq!(chain.mempool(), vec![signed.txid.clone()]);
+    chain.mine(6);
+    assert!(matches!(
+        custody.status(&signed).await,
+        Ok(Status::Final { .. })
+    ));
+    assert!(matches!(
+        custody.status(&send).await,
+        Ok(Status::Dead { .. })
+    ));
+}
