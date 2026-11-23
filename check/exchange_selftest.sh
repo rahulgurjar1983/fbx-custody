@@ -5,7 +5,8 @@ here="$(cd "$(dirname "$0")" && pwd)"
 for t in ssh-keygen ssh-agent ssh-add setsid pgrep python3 git; do
   command -v "$t" >/dev/null || { echo "$t is required" >&2; exit 1; }
 done
-commit=8a996579a59fe98aeeddbece658af4284b7ea8d7
+commit="$(sed -n 's/^commit=\([0-9a-f]\{40\}\)$/\1/p' "$here/exchange.sh")"
+[ -n "$commit" ] || { echo "check/exchange.sh pins no commit" >&2; exit 1; }
 seed="${XDG_CACHE_HOME:-$HOME/.cache}/fbx/fbx-exchange-$commit/src"
 [ -d "$seed/.git" ] || { echo "$seed is missing: run check/exchange.sh fetch first" >&2; exit 1; }
 me="$(id -u)"

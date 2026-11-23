@@ -448,10 +448,8 @@ pub struct Journal {
     /// Its rails.
     pub rails: Vec<JournalRail>,
     /// The launch terms' asset limits, by asset; `None` on a journal launched with no terms.
-    #[serde(skip)]
     pub limits: Option<BTreeMap<String, AssetLimits>>,
     /// The launch terms' market limits, by market; `None` on a journal launched with no terms.
-    #[serde(skip)]
     pub markets: Option<BTreeMap<String, MarketLimits>>,
 }
 
