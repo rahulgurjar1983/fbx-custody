@@ -51,8 +51,10 @@ reconciliation of what the wallet holds against what moved. It never runs in pro
 refused one, or a journal other than `FBX_CUSTODY_JOURNAL`. It speaks to the exchange's custody
 listener over mutual TLS, trusting only `FBX_CUSTODY_CA`, and holds the custody lease on an
 injected monotonic clock: an answer that arrives at or after `t0 + lease_ms` is dropped, and a
-second service stands by until the first's lease runs out. Until the exchange can launch a test
-journal with a rail, the binary stops at its rails check (spec 3a-3, "Slice 1 plan").
+second service stands by until the first's lease runs out. Against a test journal the exchange
+launches with a rail (`FBX_LAUNCH_TERMS`), the binary reaches its lease loop, prints `lease held`,
+and prints `lease lost` when the exchange goes; a rail the journal does not have stops it, exit 2
+(spec 3a-3, "Slice 1, part b").
 
 - Verify: `check/exchange.sh fetch` (it clones fbx-exchange at its pinned commit, with
   `FBX_EXCHANGE_DEPLOY_KEY` through a short-lived `ssh-agent` when set) and
