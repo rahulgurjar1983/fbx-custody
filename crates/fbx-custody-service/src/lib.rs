@@ -668,7 +668,7 @@ impl Exchange {
             return Err(CallError::Answer {
                 status,
                 code: field("code"),
-                reason: field("reason").map(|r| reason(&r)),
+                reason: field("reason").map(|r| shaped(&r)),
             });
         }
         body.ok_or_else(|| CallError::Decode("not JSON".to_owned()))
@@ -1144,6 +1144,25 @@ fn attempts(bodies: Vec<AttemptBody>) -> Result<Vec<Attempt>, CallError> {
             })
         })
         .collect()
+}
+
+/// The most characters of an exchange's reason that a page, a log line or a report shows.
+const REASON_LONGEST: usize = 120;
+
+/// The exchange's reason as the service keeps it: the text itself only when it has 1 to
+/// [`REASON_LONGEST`] characters, each a lower-case ASCII letter, a digit, a space or one of
+/// `. _ : -`; any other text is `reason withheld`, so no page, log line or report carries the
+/// exchange's free text (review round 3).
+fn shaped(text: &str) -> String {
+    let fits = (1..=REASON_LONGEST).contains(&text.chars().count())
+        && text.chars().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, ' ' | '.' | '_' | ':' | '-')
+        });
+    if fits {
+        text.to_owned()
+    } else {
+        "reason withheld".to_owned()
+    }
 }
 
 /// A refusal's reason as the journal takes it: 1 to 1,024 code points, no control character.
