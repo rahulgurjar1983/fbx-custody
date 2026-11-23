@@ -163,8 +163,9 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
         }
     }
 
-    /// Ends each rail's pass right after `point` of 6d, as a kill there leaves it.
-    #[cfg(feature = "test-util")]
+    /// Ends each rail's pass right after `point` of 6d, as a kill there leaves it. Only a debug
+    /// build with the feature `test-util` has it (`check/test_hooks.py`).
+    #[cfg(all(feature = "test-util", debug_assertions))]
     pub const fn stop_after(&mut self, point: Point) {
         self.stop = Some(point);
     }
