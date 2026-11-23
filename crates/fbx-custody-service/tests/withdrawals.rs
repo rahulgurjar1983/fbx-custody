@@ -1767,3 +1767,56 @@ async fn a_revived_coin_is_live_at_the_next_act() {
         "attempt 2 is not broadcast again beside a revived attempt 1"
     );
 }
+
+#[tokio::test]
+async fn two_live_attempts_apart_page_and_hold() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let (id, _to, _user, first) = prepared_and_stopped(&world, holder, 2).await;
+    let (_, block) = final_stranger(&world, &first, None);
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut next = world.service_through(holder, &node).await;
+    next.stop_after(Point::Prepared);
+    until_attempts(&world, &mut next, id, 2).await;
+    drop(next);
+    let second = world.attempts(id).await[1].clone();
+    assert_eq!(results(&second), Vec::<String>::new(), "{second}");
+    world.chain.replace(&block);
+    world.chain.mine_empty(7);
+    let listed = world
+        .read(&format!("/internal/v1/withdrawals?rail={RAIL}"))
+        .await;
+    let entry = listed["withdrawals"]
+        .as_array()
+        .expect("withdrawals")
+        .iter()
+        .find(|w| w["id"] == id)
+        .cloned()
+        .expect("the withdrawal");
+    assert_eq!(
+        entry["may_prepare"], false,
+        "1c takes no cancel before a refusal of the newest: {entry}"
+    );
+    let before = node.count("sendrawtransaction", NodeStep::Arrived);
+    let signatures = node.count("walletprocesspsbt", NodeStep::Arrived);
+    let mut last = world.service_through(holder, &node).await;
+    let reports = ticks(&mut last, 4).await;
+    let held = pages(&reports)
+        .iter()
+        .filter(|p| p.cause == "conflict" && p.detail.contains(&format!("withdrawal {id}")))
+        .count();
+    let clean = reports.iter().filter(|r| r.end == End::Clean).count();
+    assert!(clean >= 3, "{reports:?}");
+    assert_eq!(held, clean, "each pass pages the hold: {reports:?}");
+    assert_eq!(world.attempts(id).await.len(), 2, "nothing is planned");
+    assert_eq!(
+        node.count("sendrawtransaction", NodeStep::Arrived),
+        before,
+        "nothing is broadcast"
+    );
+    assert_eq!(
+        node.count("walletprocesspsbt", NodeStep::Arrived),
+        signatures,
+        "nothing is signed"
+    );
+}
