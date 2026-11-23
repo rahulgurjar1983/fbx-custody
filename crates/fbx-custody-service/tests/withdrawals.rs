@@ -1597,10 +1597,15 @@ async fn spenders_are_classified_before_any_plan() {
         .await
         .expect("terms for the other withdrawal");
     terms.reserved = fbx_custody_api::Reserved::outpoints(spent_by(&world, &attempt["tx"]));
+    let first_signed = restored(&backend, spent, &attempt);
     let signed = backend
-        .sign(&terms, &[], FEE_CAP)
+        .sign(&terms, std::slice::from_ref(&first_signed), FEE_CAP)
         .await
-        .expect("the other withdrawal's attempt over the first's coin");
+        .expect("the other withdrawal's attempt over the first's coin, at a higher fee");
+    assert_ne!(
+        signed.txid, first_signed.txid,
+        "the other withdrawal's attempt is another transaction"
+    );
     let mut journal = world.service_through(holder, &node).await;
     journal.renew().await;
     world
