@@ -75,18 +75,16 @@ jobs:
           check/anvil.sh | sed "s/^export //" >> "$GITHUB_ENV"
       - name: reproducible test token artifact
         run: check/token_artifact.sh
-      - name: fbx-exchange at its pinned commit, with its PostgreSQL and MinIO (spec 3a-3 slice 1)
+      - name: fetch fbx-exchange at its pinned commit, the only step with the deploy key (spec 3a-3 slice 1)
         env:
           FBX_EXCHANGE_DEPLOY_KEY: ${{ secrets.FBX_EXCHANGE_DEPLOY_KEY }}
+          FBX_EXCHANGE_REPO: git@github.com:rahulgurjar1983/fbx-exchange.git
+        run: check/exchange.sh fetch
+      - name: the deploy key reaches no agent, file or started service (spec 3a-3 slice 1)
+        run: check/exchange_selftest.sh
+      - name: build fbx-exchange and start its PostgreSQL and MinIO, with no deploy key (spec 3a-3 slice 1)
         run: |
           set -euo pipefail
-          [ -n "$FBX_EXCHANGE_DEPLOY_KEY" ] || { echo "the secret FBX_EXCHANGE_DEPLOY_KEY is empty" >&2; exit 1; }
-          ssh_dir="$(mktemp -d "$RUNNER_TEMP/fbx-exchange-ssh.XXXXXX")"
-          trap 'rm -rf "$ssh_dir"' EXIT
-          (umask 077 && printf '%s\n' "$FBX_EXCHANGE_DEPLOY_KEY" > "$ssh_dir/key")
-          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$ssh_dir/known_hosts"
-          export GIT_SSH_COMMAND="ssh -i $ssh_dir/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$ssh_dir/known_hosts -o StrictHostKeyChecking=yes"
-          export FBX_EXCHANGE_REPO=git@github.com:rahulgurjar1983/fbx-exchange.git
           out="$(check/exchange.sh)"
           printf '%s\n' "$out" | sed 's/^export //' | tr ' ' '\n' | grep -v '^$' >> "$GITHUB_ENV"
       - name: test (against Bitcoin Core 30.2 on regtest), every binary reported and nothing failed, ignored or filtered out

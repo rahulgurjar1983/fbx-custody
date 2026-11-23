@@ -12,6 +12,8 @@ ROOT = Path(__file__).resolve().parent.parent
 FLEET = ["self-hosted", "fbx-custody"]
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"@sha256:[0-9a-f]{64}")
+SECRET = re.compile(r"\$\{\{[^}]*\bsecrets\b")
+FETCH_ONLY = "check/exchange.sh fetch"
 
 
 def step_problems(steps, where):
@@ -44,6 +46,35 @@ def image_problems(image, where):
     return []
 
 
+def texts(node, path):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            yield path + (str(key),), str(key)
+            yield from texts(value, path + (str(key),))
+    elif isinstance(node, list):
+        for i, value in enumerate(node):
+            yield from texts(value, path + (str(i),))
+    elif isinstance(node, str):
+        yield path, node
+
+
+def secret_problems(workflow, name):
+    allowed = set()
+    jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
+    for job_id, job in (jobs.items() if isinstance(jobs, dict) else []):
+        steps = job.get("steps") if isinstance(job, dict) else None
+        for i, step in enumerate(steps if isinstance(steps, list) else []):
+            if not isinstance(step, dict) or "uses" in step or not isinstance(step.get("env"), dict):
+                continue
+            if str(step.get("run", "")).strip() == FETCH_ONLY:
+                allowed.update(("jobs", str(job_id), "steps", str(i), "env", str(key)) for key in step["env"])
+    return [
+        f"{name}: a secret at {'.'.join(path)} is outside the env of a step whose whole run is {FETCH_ONLY!r}"
+        for path, text in texts(workflow, ())
+        if SECRET.search(text) and path not in allowed
+    ]
+
+
 def workflow_problems(workflow, name):
     jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
     if not isinstance(jobs, dict) or not jobs:
@@ -60,7 +91,7 @@ def workflow_problems(workflow, name):
         for service, spec in (services.items() if isinstance(services, dict) else [("services", services)]):
             found += image_problems(spec.get("image") if isinstance(spec, dict) else None, f"{where} service {service}")
         found += step_problems(job.get("steps"), where)
-    return found
+    return found + secret_problems(workflow, name)
 
 
 def action_problems(action, name):
@@ -108,7 +139,7 @@ def main():
         sys.exit(f"{len(fails)} failed")
     print(
         f"PASS: every job in {len(workflows)} workflow file(s) runs on the fleet, and no step there or in "
-        f"{len(actions)} local action(s) uses a setup or cache action or an unpinned action, and every step, service and job image is pinned"
+        f"{len(actions)} local action(s) uses a setup or cache action or an unpinned action, and every step, service and job image is pinned, and a secret is only in the env of a step that runs {FETCH_ONLY!r} alone"
     )
 
 

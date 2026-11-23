@@ -54,10 +54,12 @@ injected monotonic clock: an answer that arrives at or after `t0 + lease_ms` is 
 second service stands by until the first's lease runs out. Until the exchange can launch a test
 journal with a rail, the binary stops at its rails check (spec 3a-3, "Slice 1 plan").
 
-- Verify: `eval "$(check/exchange.sh)"` (it builds fbx-exchange at its pinned commit and starts
-  its PostgreSQL and MinIO), then `cargo test -p fbx-custody-service --locked > test.log 2>&1 &&
-  python3 check/test_inventory.py test.log --require tests/service.rs`: `PASS`; then
-  `check/exchange.sh stop`.
+- Verify: `check/exchange.sh fetch` (it clones fbx-exchange at its pinned commit, with
+  `FBX_EXCHANGE_DEPLOY_KEY` through a short-lived `ssh-agent` when set) and
+  `check/exchange_selftest.sh`: `PASS`; then `eval "$(check/exchange.sh)"` (it builds that commit
+  and starts its PostgreSQL and MinIO, with no deploy key), `cargo test -p fbx-custody-service
+  --locked > test.log 2>&1 && python3 check/test_inventory.py test.log --require tests/service.rs
+  tests/clock.rs`: `PASS`; then `check/exchange.sh stop`.
 
 ## URLs never print (spec 4)
 

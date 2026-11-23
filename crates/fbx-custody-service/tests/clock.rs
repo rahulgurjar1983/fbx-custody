@@ -1,6 +1,8 @@
 //! The lease clock counts time the host spends suspended (spec 3a-3, "Slice 1 plan", review
 //! round 2): inside a Linux time namespace whose `CLOCK_BOOTTIME` runs 1000 s ahead of its
-//! `CLOCK_MONOTONIC`, as suspended time would put it, `SystemClock` reads that gap.
+//! `CLOCK_MONOTONIC`, as suspended time would put it, `SystemClock` reads that gap. The child in
+//! the namespace is this binary run with the extra filter `fbx-custody-clock-probe` (review round
+//! 3), never chosen by an environment variable.
 
 use std::time::Duration;
 
@@ -8,6 +10,7 @@ use fbx_custody_service::{Clock, SystemClock};
 
 const PROBE: &str = "FBX_CUSTODY_CLOCK_PROBE";
 const TEST: &str = "the_lease_clock_counts_suspended_time";
+const CHILD: &str = "fbx-custody-clock-probe";
 const AHEAD: i128 = 1_000_000_000_000;
 const SLACK: i128 = 1_000_000_000;
 
@@ -24,7 +27,7 @@ fn gap() -> i128 {
 
 #[test]
 fn the_lease_clock_counts_suspended_time() {
-    if std::env::var_os(PROBE).is_some() {
+    if std::env::args().skip(1).any(|arg| arg == CHILD) {
         println!("gap_ns={}", gap());
         return;
     }
@@ -40,8 +43,7 @@ fn the_lease_clock_counts_suspended_time() {
             "0",
         ])
         .arg(std::env::current_exe().expect("this test binary"))
-        .args(["--exact", TEST, "--nocapture", "--test-threads", "1"])
-        .env(PROBE, "1")
+        .args(["--exact", TEST, CHILD, "--nocapture", "--test-threads", "1"])
         .output()
         .unwrap_or_else(|e| panic!("unshare (util-linux) is required to run this test: {e}"));
     let stdout = String::from_utf8_lossy(&probe.stdout);
@@ -57,6 +59,7 @@ fn the_lease_clock_counts_suspended_time() {
         .parse()
         .expect("a reading");
     let added = inside - outside;
+    println!("\nadded_ns={added}");
     assert!(
         (added - AHEAD).abs() < SLACK,
         "a boot clock 1000 s ahead of the monotonic one adds {added} ns to SystemClock's reading, not 1000 s"
