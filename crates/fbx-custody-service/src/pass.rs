@@ -242,10 +242,60 @@ impl<C: Clock, B: Custody + Sync> Run<'_, C, B> {
             Ok(cursor) => cursor,
             Err(e) => return Err(self.exchange_failed(Step::Reads, &e)),
         };
-        let _ = watch;
+        self.removals(&watch).await?;
         self.addresses().await?;
         self.deposits(cursor).await?;
         self.pending().await
+    }
+
+    async fn removals(&mut self, watch: &[Disposition]) -> Result<(), End> {
+        let live: Vec<&Disposition> = watch.iter().filter(|d| d.live).collect();
+        if live.is_empty() {
+            return Ok(());
+        }
+        let backend = &self.rail.backend;
+        let reads = async {
+            let before = backend.tip().await?;
+            let window = FINAL.saturating_add(self.watch_blocks);
+            let mut gone = Vec::new();
+            for disposition in live {
+                if before.block.height.saturating_sub(disposition.block.height) < window
+                    && !backend.in_chain(&disposition.block.hash).await?
+                {
+                    gone.push(disposition);
+                }
+            }
+            let after = backend.tip().await?;
+            Ok::<_, CustodyError>((before == after, gone))
+        };
+        let (still, gone) = match reads.await {
+            Ok(read) => read,
+            Err(e) => return Err(self.node_failed(Step::Removals, &e)),
+        };
+        if !still {
+            return Err(End::TipMoved(Step::Removals));
+        }
+        for disposition in gone {
+            let fenced = self.fenced()?;
+            if let Err(e) = self
+                .exchange
+                .removed(fenced, disposition, self.lease.bound())
+                .await
+            {
+                return Err(self.exchange_failed(Step::Removals, &e));
+            }
+            self.page(
+                "removed",
+                format!(
+                    "occurrence {} of {} left the chain with block {} at height {}",
+                    disposition.occurrence,
+                    disposition.identity["txid"],
+                    disposition.block.hash,
+                    disposition.block.height
+                ),
+            );
+        }
+        Ok(())
     }
 
     async fn addresses(&mut self) -> Result<(), End> {
