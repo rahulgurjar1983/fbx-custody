@@ -621,7 +621,7 @@ pilot's start, which is further blocked by the last column.
 | Slice | Builds | Needs from the exchange | Test harness | Rows | Blocks the slice | Blocks the pilot's start |
 |---|---|---|---|---|---|---|
 | 1 | the crate, settings, the mutual-TLS client, the lease task and its clock, the gate (section 5), standby | 1o: `lease`, `verified_run`; `journal` (**new**); 1z: a test journal launched with rails | `check/exchange.sh`; `rcgen`; the injected clock | 1, 2, 3, 4 (the lease) | none since fbx-exchange 7db13dcb (part b below) | |
-| 2 | removals of deposits, addresses, deposits, the cursor, `pending`, the tip rule, on a test journal | 1o: `address_requests`, `address`, `credit`, `removed`, `pending`, `watch`, `cursors`, `cursor` | as 1; the exchange proxy; a second node for reorganisations | 4 (no fenced call), 5 (the cursor), 6, 8, 9, 10 (the address), 24 (deposits), 28 (the renewal) | needs 19 (row 6) | needs 17 |
+| 2 | removals of deposits, addresses, deposits, the cursor, `pending`, the tip rule, on a test journal | 1o: `address_requests`, `address`, `credit`, `removed`, `pending`, `watch`, `cursors`, `cursor` | as 1; the exchange proxy; a second node for reorganisations | 4 (no fenced call), 5 (the cursor), 6, 8, 9, 10 (the address), 24 (deposits), 28 (the renewal) | 19 done (fbx-exchange b4330885) | needs 17 |
 | 3 | `plan`, `sign`, `spenders`, `tip` in the interface and the node backend; withdrawals on a test journal: the ten points, the after-prepared table, spenders first, the five rules, bumps, paid twice, failure, reversals; the late-call bounds | 1o: `withdrawals`, `prepared`, `broadcast`, `sent`, `completed`, `reopened`, `paid_twice`, `paid_twice_reversed`, `failed`, `failure_reversed` | as 2; the node RPC proxy; the stop points | 5 (the broadcast), 7, 11 to 23, 25 to 27 | needs 19 (row 7), 23 | needs 17 |
 | 4 | reconciliation | 1o: `cut`, `reconcile` | as 2 | 24 (reconciliation) | | |
 | 5 | the backend parts regtest can exercise: `origin`, `holdings`, `tip`, `spenders`; the wallet rules (no wallet created; a missing, unencrypted or legacy wallet refused; unlocked for one signing call) under the backend's pilot flag, the mode certification uses on testnet4 (1m Done-when 33); `chain_network`'s refusal of a test chain for a mainnet journal | nothing: it can start today | bitcoind on regtest with an encrypted descriptor wallet | 29, 30, 46 | | taking `main` itself: no CI or certification node runs on `main`, so the pilot's start check is its first run |
@@ -978,7 +978,46 @@ writes.
 - `pending_deposits_are_shown` (no row; the `pending` of slice 2): a deposit at 2 confirmations
   is in the account's `pending` with 2 confirmations.
 
-Row 6 stays blocked on fbx-exchange's recovery fixture (needs 19).
+### Row 6, measured 2026-11-24
+
+**The pin moves** to fbx-exchange `b43308851f279b8b2454e571bca50d306b1fc6b3` (main, PR #188, its
+plan 1y), which adds the test fixture `fbx-recover-at` behind the feature `test-util`. Plan 1y
+section 3 says how custody gets it: `check/exchange.sh` builds `cargo build --locked -p fbx-api
+--features test-util --bins` into its own cache and exports `FBX_RECOVER_AT_EXE` beside
+`FBX_EXCHANGE_EXE`. Every test that starts the exchange runs again at the new pin
+(`custody-s2r1-pin-test.log`: `cargo test -p fbx-custody-service`, exit 0).
+
+**What that commit answers**, spiked on 2026-11-24 with the two tests below before their
+assertions were final (`custody-s2r1-spike.txt`):
+
+| Step | Answer |
+|---|---|
+| the exchange under `FBX_BACKUP_POSITION=verifier`, `FBX_BACKUP_BUCKET`, `FBX_VERIFIER_LISTEN`, `FBX_VERIFIER_CA`, `FBX_VERIFIER_LEAF_KEYS` | serves; prints `listening FBX_VERIFIER_LISTEN <address>`; `verified_run` is 503 `backup` until a checkpoint is posted |
+| `fbx-exchange check-records` with `FBX_BUCKET` | `end: <generation>:<seq> <hash>`, the end of the run the bucket holds |
+| `POST /internal/v1/verified_run {bucket, generation, seq, hash, verified_at}` over the verifier listener with the verifier's certificate, that end | 200; the custody `verified_run` then answers it |
+| SIGTERM | the exchange exits 0 and gives its writer lease back |
+| `fbx-recover-at --at <end> --generation <32 hex> --verified <gen>:<seq>:<hash>` with `FBX_JOURNAL_URL`, `FBX_ADMIN_URL`, `FBX_BUCKET`, `FBX_BACKUP_POSITION=verifier` | exit 0; standard error `fbx-recover-at: test fixture, not a recovery procedure`; stdout `{"generation", "orphaned": [{"first", "gen"}…], "parent": {"gen", "hash", "seq"}, "recovery_seq"}`, `recovery_seq` the cut + 1; stored segments past the cut are in `orphaned` |
+| the exchange started again with the same settings but `FBX_LAUNCH_TERMS` (a launched journal needs none) | serves on new ports; the custody lease row keeps its token, and a holder cleared on the row (`UPDATE public.custody_lease SET holder = NULL`, plan 1y section 3, while the exchange is stopped) is granted at once |
+| the repeat of an `address` journaled at or below the cut | 200 `first: false` at its own position in the old generation |
+| the repeat of an `address` journaled past the cut | 409 `refused`: the account's request is gone with the record |
+| an API key's nonce | kept in the key store, not the journal: a nonce used before the recovery is 401 `nonce` after it |
+
+**The tests**, in `tests/recovery.rs`, run the library's lease, client and gate; the test posts
+checkpoints as the verifier, which plan 1y section 3 names as the way to hold a record outside the
+verified run. Before the recovery: an account's address is journaled, the run is stored through
+it and verified at the stored end, and its repeat passes the gate; a second account's address is
+journaled after that end and is `Outside`. The recovery cuts at the verified end, and the stored
+end of the new generation is posted.
+- row 6, `a_surviving_record_passes_after_the_repeat`: the first check after the restart is
+  `NewGeneration`; the old position is `Outside`; the repeat answers `first: false` at the same
+  position, and that answer, learned under the new generation, is `Inside`.
+- row 6, `an_orphaned_record_never_passes_on_its_old_position`: the repeat of the orphaned write
+  is 409 `refused`; a new account's address is journaled; once the verified run of the new
+  generation is past both that record's and the orphaned record's sequence numbers, the orphaned
+  position is still `Outside` and the new record is `Inside`.
+
+Each is red without the code commit (`check/exchange.sh` exporting no `FBX_RECOVER_AT_EXE`).
+Row 7 stays slice 3's.
 
 ## 9. Done when
 
@@ -1003,7 +1042,7 @@ waits for (section 8) and counts as not done until then.
 | 3 | A lease answer held past `t0 + lease_ms` is dropped, and the service writes nothing; an answer that arrives after the lease was dropped holds nothing | `a_late_lease_answer_is_dropped`, `a_renewal_answered_after_a_drop_holds_nothing` | 1, 2 (after a drop) |
 | 4 | Two services, one exchange: the second is `held`; when the first is frozen past its lease the second takes over; the first, woken, makes no fenced call after its deadline (observed at the exchange: none arrives). A service that cannot reach its node does not take the lease. The writer refusing a stale token is the exchange's own test (1o Done-when 17) | `second_service_is_fenced`, `a_woken_service_makes_no_fenced_call`, `a_service_without_its_node_leaves_the_lease_free` | 1 (the lease), 2 (no fenced call; no lease without the node) |
 | 5 | With no verified position (503 `backup`) no cursor moves and nothing is broadcast, while credits and removals go on | `no_verified_position_stops_broadcasts_and_cursors` | 2 (the cursor), 3 (the broadcast) |
-| 6 | After a recovery, a record that survived passes the gate again once its write is repeated; an orphaned one never passes on its old position | `a_surviving_record_passes_after_the_repeat`, `an_orphaned_record_never_passes_on_its_old_position` | 2, blocked |
+| 6 | After a recovery, a record that survived passes the gate again once its write is repeated; an orphaned one never passes on its old position | `a_surviving_record_passes_after_the_repeat`, `an_orphaned_record_never_passes_on_its_old_position` | 2 |
 | 7 | A recovery between the check and the act leaves the record the act relied on on the active chain | `a_recovery_between_check_and_act_keeps_the_record` | 3, blocked |
 | 8 | A deposit is credited once at 6 confirmations, also when the service is killed between `credit` and `cursor` | `deposits_credit_once`, `a_kill_between_credit_and_cursor_credits_once` | 2 |
 | 9 | A replaced block removes its credit, and the re-mined deposit is credited as a new occurrence | `reorg_removes_and_recredits` | 2 |
@@ -1140,6 +1179,7 @@ Items 1 to 13, 16 to 19 and 23 block the pilot's start (section 8 says which sli
     that procedure's rule; 1m and 1o do not); section 5 relies on it.
 18. 1n: a controllable verifier, so a test can hold a fresh but behind position (row 38).
 19. fbx-exchange's test harness: a recovery at a chosen cut that a test can run (rows 6, 7).
+    **Done**: fbx-exchange b4330885, `fbx-recover-at` (plan 1y); row 6 runs it.
 20. 1o's user route and screen: no cancel once an attempt is authorized (1c, "Withdrawals").
 21. 1c section 8: bounding `watch`.
 22. 1c open item 5: what the writer journals of a reconciliation every minute.
