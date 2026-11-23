@@ -152,6 +152,47 @@ impl Pki {
         answer.json().await.expect("JSON")
     }
 
+    /// Posts `body` to an internal route as `leaf`, through a client of the test's own.
+    pub async fn post_as(
+        &self,
+        leaf: &Leaf,
+        port: u16,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> (u16, serde_json::Value) {
+        let mut store = rustls::RootCertStore::empty();
+        for root in roots(&self.server_ca.pem) {
+            store.add(root).expect("a root");
+        }
+        let (cert, key) = leaf.der();
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .with_root_certificates(store)
+        .with_client_auth_cert(vec![cert], key)
+        .expect("a client identity");
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .tls_backend_preconfigured(tls)
+            .build()
+            .expect("a client");
+        let answer = http
+            .post(format!("https://localhost:{port}{path}"))
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .expect("the exchange answers");
+        let status = answer.status().as_u16();
+        let text = answer.text().await.expect("an answer");
+        (
+            status,
+            serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)),
+        )
+    }
+
     pub fn client_trusting(&self, port: u16, ca_pem: &str) -> Exchange {
         let (cert, key) = self.client.der();
         Exchange::connect(
@@ -170,9 +211,14 @@ pub struct Server {
     pub child: Child,
     pub custody_port: u16,
     pub public_port: u16,
+    pub verifier_port: Option<u16>,
     pub keys_url: String,
     pub master: PathBuf,
     pub dir: tempfile::TempDir,
+    pub admin_url: String,
+    pub journal_url: String,
+    pub bucket: String,
+    settings: Vec<(String, String)>,
     _cleanup: Cleanup,
 }
 
@@ -236,7 +282,7 @@ async fn create_database(name: &str) -> String {
     format!("{prefix}/{name}")
 }
 
-fn s3_settings() -> Vec<(String, String)> {
+pub fn s3_settings() -> Vec<(String, String)> {
     vec![
         ("FBX_S3_PATH_STYLE".to_owned(), "1".to_owned()),
         ("AWS_ENDPOINT_URL".to_owned(), env("FBX_TEST_S3_ENDPOINT")),
@@ -255,8 +301,8 @@ fn s3_settings() -> Vec<(String, String)> {
 }
 
 /// Makes a journal database, its writer role and the bucket with `fbx-exchange install`, and
-/// gives the writer's journal URL.
-async fn install(exe: &str, tag: &str, dir: &Path, bucket: &str) -> String {
+/// gives the database's admin URL and the writer's journal URL.
+async fn install(exe: &str, tag: &str, dir: &Path, bucket: &str) -> (String, String) {
     let journal_admin = create_database(&format!("fbx_custody_journal_{tag}")).await;
     let role = format!("fbx_writer_{tag}");
     let password = format!("pw{tag}");
@@ -280,7 +326,8 @@ async fn install(exe: &str, tag: &str, dir: &Path, bucket: &str) -> String {
     );
     let (scheme, rest) = journal_admin.split_once("://").expect("a URL");
     let (_, host) = rest.split_once('@').expect("credentials");
-    format!("{scheme}://{role}:{password}@{host}")
+    let journal = format!("{scheme}://{role}:{password}@{host}");
+    (journal_admin, journal)
 }
 
 /// Two fresh Ed25519 operator keys, rising, as 64 hex digits each: the operators a test
@@ -353,7 +400,7 @@ impl Server {
         let keys = create_database(&format!("fbx_custody_keys_{tag}")).await;
         let dir = tempfile::tempdir().expect("a directory");
         let bucket = format!("fbx-custody-{tag}");
-        let journal = install(&exe, &tag, dir.path(), &bucket).await;
+        let (admin_url, journal_url) = install(&exe, &tag, dir.path(), &bucket).await;
         let master = owner_file(dir.path(), "master.key", &"ab".repeat(32));
         let tracking = owner_file(dir.path(), "tracking", &format!("{SYNCED}\n"));
         let chronyc = dir.path().join("chronyc");
@@ -370,57 +417,83 @@ impl Server {
         let cert = owner_file(dir.path(), "internal.pem", &pki.server.pem);
         let key = owner_file(dir.path(), "internal-key.pem", &pki.server.key_pem);
         let path = |p: &Path| p.display().to_string();
-        let mut child = Command::new(&exe)
-            .env_clear()
-            .envs(s3_settings())
-            .env("FBX_JOURNAL_URL", journal)
-            .env("FBX_KEYS_URL", &keys)
-            .env("FBX_MASTER_KEY_FILE", path(&master))
-            .env("FBX_BUCKET", &bucket)
-            .env("FBX_LISTEN", "127.0.0.1:0")
-            .env("FBX_SEAL_INTERVAL_MS", "1000")
-            .env("FBX_BACKUP_POSITION", "primary")
-            .env(
-                "FBX_FEED_URL",
-                "https://127.0.0.1:1/products/BTC-USDT/book?level=1",
-            )
-            .env("FBX_CHRONYC", path(&chronyc))
-            .env("FBX_CUSTODY_LISTEN", "127.0.0.1:0")
-            .env("FBX_CUSTODY_CA", path(&client_ca))
-            .env("FBX_CUSTODY_LEAF_KEYS", &pki.client.spki)
-            .env("FBX_INTERNAL_CERT", path(&cert))
-            .env("FBX_INTERNAL_KEY", path(&key))
-            .envs(overrides.iter().copied())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("fbx-exchange starts");
-        let mut lines = tokio::io::BufReader::new(child.stdout.take().expect("stdout")).lines();
-        let ports = tokio::time::timeout(Duration::from_mins(1), announced(&mut lines))
-            .await
-            .expect("fbx-exchange announces its custody listener within 60 s");
-        let Some((custody_port, public_port)) = ports else {
-            let mut stderr = String::new();
-            child
-                .stderr
-                .take()
-                .expect("stderr")
-                .read_to_string(&mut stderr)
-                .await
-                .expect("stderr");
-            panic!("fbx-exchange exited: {stderr}");
-        };
-        tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+        let mut settings = s3_settings();
+        settings.extend(
+            [
+                ("FBX_JOURNAL_URL", journal_url.clone()),
+                ("FBX_KEYS_URL", keys.clone()),
+                ("FBX_MASTER_KEY_FILE", path(&master)),
+                ("FBX_BUCKET", bucket.clone()),
+                ("FBX_LISTEN", "127.0.0.1:0".to_owned()),
+                ("FBX_SEAL_INTERVAL_MS", "1000".to_owned()),
+                ("FBX_BACKUP_POSITION", "primary".to_owned()),
+                (
+                    "FBX_FEED_URL",
+                    "https://127.0.0.1:1/products/BTC-USDT/book?level=1".to_owned(),
+                ),
+                ("FBX_CHRONYC", path(&chronyc)),
+                ("FBX_CUSTODY_LISTEN", "127.0.0.1:0".to_owned()),
+                ("FBX_CUSTODY_CA", path(&client_ca)),
+                ("FBX_CUSTODY_LEAF_KEYS", pki.client.spki.clone()),
+                ("FBX_INTERNAL_CERT", path(&cert)),
+                ("FBX_INTERNAL_KEY", path(&key)),
+            ]
+            .map(|(k, v)| (k.to_owned(), v)),
+        );
+        for (name, value) in overrides {
+            settings.retain(|(k, _)| k != name);
+            settings.push(((*name).to_owned(), (*value).to_owned()));
+        }
+        let (child, ports) = spawn(&exe, &settings).await;
         Self {
             child,
-            custody_port,
-            public_port,
+            custody_port: ports.custody,
+            public_port: ports.public,
+            verifier_port: ports.verifier,
             keys_url: keys,
             master,
             dir,
+            admin_url,
+            journal_url,
+            bucket,
+            settings,
             _cleanup: cleanup,
         }
+    }
+
+    /// Stops the exchange as an operator does, with SIGTERM: it gives its writer lease back and
+    /// exits 0 within 30 s.
+    pub async fn stop(&mut self) {
+        let pid = self.child.id().expect("the exchange runs");
+        let sent = std::process::Command::new("kill")
+            .arg("-TERM")
+            .arg(pid.to_string())
+            .status()
+            .expect("kill runs");
+        assert!(sent.success(), "kill -TERM {pid}: {sent}");
+        let exit = tokio::time::timeout(Duration::from_secs(30), self.child.wait())
+            .await
+            .expect("the exchange exits within 30 s of SIGTERM")
+            .expect("an exit status");
+        let mut stderr = String::new();
+        if let Some(mut out) = self.child.stderr.take() {
+            out.read_to_string(&mut stderr).await.expect("stderr");
+        }
+        assert!(
+            exit.success(),
+            "a stopped exchange exits 0: {exit}: {stderr}"
+        );
+    }
+
+    /// Starts the exchange again on the same journal, key store and bucket, with the same
+    /// settings but the launch terms, which only a launch reads.
+    pub async fn restart(&mut self) {
+        self.settings.retain(|(k, _)| k != "FBX_LAUNCH_TERMS");
+        let (child, ports) = spawn(&env("FBX_EXCHANGE_EXE"), &self.settings).await;
+        self.child = child;
+        self.custody_port = ports.custody;
+        self.public_port = ports.public;
+        self.verifier_port = ports.verifier;
     }
 
     /// A new account with a trade key, made by `fbx-exchange key create --account new --scope
@@ -464,7 +537,7 @@ pub struct User {
     pub account: String,
     pub id: String,
     secret: [u8; 32],
-    port: u16,
+    pub port: u16,
     nonce: AtomicUsize,
 }
 
@@ -598,12 +671,50 @@ impl User {
     }
 }
 
-/// The custody and public listeners' ports, from the exchange's `listening` lines, or `None` if
-/// its standard output ends first.
+/// The ports an exchange listens on.
+pub struct Ports {
+    pub custody: u16,
+    pub public: u16,
+    pub verifier: Option<u16>,
+}
+
+/// Starts the exchange with exactly `settings` and waits for its listeners.
+async fn spawn(exe: &str, settings: &[(String, String)]) -> (Child, Ports) {
+    let mut child = Command::new(exe)
+        .env_clear()
+        .envs(settings.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("fbx-exchange starts");
+    let verifier = settings.iter().any(|(k, _)| k == "FBX_VERIFIER_LISTEN");
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().expect("stdout")).lines();
+    let ports = tokio::time::timeout(Duration::from_mins(1), announced(&mut lines, verifier))
+        .await
+        .expect("fbx-exchange announces its listeners within 60 s");
+    let Some(ports) = ports else {
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .expect("stderr")
+            .read_to_string(&mut stderr)
+            .await
+            .expect("stderr");
+        panic!("fbx-exchange exited: {stderr}");
+    };
+    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+    (child, ports)
+}
+
+/// The custody and public listeners' ports, and the verifier's when `verifier`, from the
+/// exchange's `listening` lines, or `None` if its standard output ends first.
 async fn announced(
     lines: &mut tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
-) -> Option<(u16, u16)> {
-    let (mut public, mut custody) = (None, None);
+    verifier: bool,
+) -> Option<Ports> {
+    let (mut public, mut custody, mut verifying) = (None, None, None);
     while let Some(line) = lines.next_line().await.expect("stdout") {
         let port = |address: &str| {
             address
@@ -617,8 +728,17 @@ async fn announced(
         if let Some(address) = line.strip_prefix("listening FBX_CUSTODY_LISTEN ") {
             custody = Some(port(address));
         }
-        if let (Some(custody), Some(public)) = (custody, public) {
-            return Some((custody, public));
+        if let Some(address) = line.strip_prefix("listening FBX_VERIFIER_LISTEN ") {
+            verifying = Some(port(address));
+        }
+        if let (Some(custody), Some(public)) = (custody, public)
+            && (verifying.is_some() || !verifier)
+        {
+            return Some(Ports {
+                custody,
+                public,
+                verifier: verifying,
+            });
         }
     }
     None
