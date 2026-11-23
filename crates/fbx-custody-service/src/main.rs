@@ -39,7 +39,6 @@ async fn main() -> ExitCode {
         let state = match lease.renew(&exchange).await {
             Renewal::Taken { .. } => "lease held",
             Renewal::Standby => "lease standby",
-            Renewal::Late | Renewal::Failed(_) if lease.holding().is_some() => "lease held",
             Renewal::Late | Renewal::Failed(_) => "lease lost",
         };
         if state != said {

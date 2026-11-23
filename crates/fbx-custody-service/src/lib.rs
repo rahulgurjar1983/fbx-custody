@@ -8,7 +8,7 @@ use std::fmt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -30,6 +30,9 @@ pub const RAILS_WITH_A_BACKEND: [&str; 3] =
 
 /// The least watch window on a mainnet journal: a day of Bitcoin blocks.
 pub const MAINNET_WATCH_BLOCKS: u64 = 144;
+
+#[cfg(not(target_os = "linux"))]
+compile_error!("fbx-custody-service runs on Linux only: its lease clock is CLOCK_BOOTTIME");
 
 const LARGEST_FILE: u64 = 1024 * 1024;
 
@@ -532,6 +535,8 @@ impl Exchange {
         .map_err(|e| Refused::new("FBX_CUSTODY_KEY", e.to_string()))?;
         let http = reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .https_only(true)
             .tls_backend_preconfigured(tls)
             .build()
             .map_err(|e| Refused::new("FBX_CUSTODY_CA", chain(&e)))?;
@@ -632,10 +637,21 @@ pub trait Clock: Send + Sync {
     fn now(&self) -> Duration;
 }
 
-/// The system's monotonic clock.
+/// The system's monotonic clock, counting suspended time: Linux `CLOCK_BOOTTIME`.
+///
+/// `Instant` is `CLOCK_MONOTONIC`, which stops while the host is suspended, so a lease deadline on
+/// it could outlive the exchange's expiry.
 #[derive(Debug, Clone, Copy)]
 pub struct SystemClock {
-    origin: Instant,
+    origin: Duration,
+}
+
+fn since_boot() -> Duration {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+    Duration::new(
+        u64::try_from(now.tv_sec).expect("the boot clock is not before the boot"),
+        u32::try_from(now.tv_nsec).expect("nanoseconds below a second"),
+    )
 }
 
 impl SystemClock {
@@ -643,7 +659,7 @@ impl SystemClock {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            origin: Instant::now(),
+            origin: since_boot(),
         }
     }
 }
@@ -656,7 +672,7 @@ impl Default for SystemClock {
 
 impl Clock for SystemClock {
     fn now(&self) -> Duration {
-        self.origin.elapsed()
+        since_boot().saturating_sub(self.origin)
     }
 }
 
@@ -708,9 +724,9 @@ pub enum Renewal {
     },
     /// 409 `held`: another holder has it. The service stands by.
     Standby,
-    /// The answer came at or after `t0 + lease_ms`: it is dropped.
+    /// The answer came at or after `t0 + lease_ms`: it is dropped, and so is the lease.
     Late,
-    /// No usable answer. The deadline held before still stands.
+    /// No usable answer: the lease is dropped at once.
     Failed(CallError),
 }
 
@@ -770,6 +786,7 @@ impl<C: Clock> Lease<C> {
                 let lease_ms = Duration::from_millis(answer.lease_ms);
                 let deadline = t0.saturating_add(lease_ms);
                 if self.clock.now() >= deadline {
+                    self.held = None;
                     return Renewal::Late;
                 }
                 let new = self.held.is_none_or(|held| held.token != answer.token);
@@ -787,7 +804,10 @@ impl<C: Clock> Lease<C> {
                 self.held = None;
                 Renewal::Standby
             }
-            Err(error) => Renewal::Failed(error),
+            Err(error) => {
+                self.held = None;
+                Renewal::Failed(error)
+            }
         }
     }
 }

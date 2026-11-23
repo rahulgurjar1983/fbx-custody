@@ -140,6 +140,53 @@ pub struct Server {
     pub child: Child,
     pub custody_port: u16,
     pub dir: tempfile::TempDir,
+    _cleanup: Cleanup,
+}
+
+/// Drops a test server's databases and writer role, also after a failed setup: each name is
+/// listed before it is made, and a name never made is skipped.
+pub struct Cleanup {
+    databases: Vec<String>,
+    roles: Vec<String>,
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let databases = std::mem::take(&mut self.databases);
+        let roles = std::mem::take(&mut self.roles);
+        let Ok(base) = std::env::var("FBX_TEST_DATABASE_URL") else {
+            return;
+        };
+        let dropped = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime");
+            runtime.block_on(async move {
+                let (client, connection) = tokio_postgres::connect(&base, tokio_postgres::NoTls)
+                    .await
+                    .expect("PostgreSQL accepts the connection");
+                tokio::spawn(connection);
+                for name in databases {
+                    client
+                        .batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
+                        .await
+                        .expect("the database is dropped");
+                }
+                for name in roles {
+                    client
+                        .batch_execute(&format!("DROP ROLE IF EXISTS {name}"))
+                        .await
+                        .expect("the role is dropped");
+                }
+            });
+        })
+        .join();
+        assert!(
+            dropped.is_ok() || std::thread::panicking(),
+            "the test server's databases and role were not dropped"
+        );
+    }
 }
 
 async fn create_database(name: &str) -> String {
@@ -207,6 +254,13 @@ impl Server {
     pub async fn start(pki: &Pki) -> Self {
         let exe = env("FBX_EXCHANGE_EXE");
         let tag = format!("{:016x}", Holder::random().0 >> 64);
+        let cleanup = Cleanup {
+            databases: vec![
+                format!("fbx_custody_journal_{tag}"),
+                format!("fbx_custody_keys_{tag}"),
+            ],
+            roles: vec![format!("fbx_writer_{tag}")],
+        };
         let keys = create_database(&format!("fbx_custody_keys_{tag}")).await;
         let dir = tempfile::tempdir().expect("a directory");
         let bucket = format!("fbx-custody-{tag}");
@@ -280,6 +334,7 @@ impl Server {
             child,
             custody_port,
             dir,
+            _cleanup: cleanup,
         }
     }
 }
