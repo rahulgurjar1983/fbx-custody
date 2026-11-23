@@ -17,6 +17,12 @@ jobs:
       - run: true
 """
 
+SECRET = "${{ secrets.FBX_EXCHANGE_DEPLOY_KEY }}"
+FETCH = GOOD + f"""      - env:
+          FBX_EXCHANGE_DEPLOY_KEY: {SECRET}
+        run: check/exchange.sh fetch
+"""
+
 PLANTS = {
     "a hosted runner": GOOD.replace("[self-hosted, fbx-custody]", "ubuntu-24.04"),
     "the fleet without its label": GOOD.replace("[self-hosted, fbx-custody]", "[self-hosted]"),
@@ -37,6 +43,15 @@ PLANTS = {
     "a service with no image": GOOD.replace("    steps:\n", "    services:\n      postgres:\n        env: {}\n    steps:\n"),
     "a job container by tag": GOOD.replace("    steps:\n", "    container: alpine:3.20\n    steps:\n"),
     "a job container mapping by tag": GOOD.replace("    steps:\n", "    container:\n      image: alpine:3.20\n    steps:\n"),
+    "a secret in the workflow's env": FETCH.replace("jobs:\n", f"env:\n  K: {SECRET}\njobs:\n", 1),
+    "a secret in a job's env": FETCH.replace("    steps:\n", f"    env:\n      K: {SECRET}\n    steps:\n", 1),
+    "a secret in a with": GOOD + f"      - uses: actions/checkout@{PIN}\n        with:\n          ssh-key: {SECRET}\n",
+    "a secret in run text": GOOD + f"      - run: echo {SECRET}\n",
+    "a secret beside the fetch": FETCH.replace("run: check/exchange.sh fetch", "run: check/exchange.sh fetch && check/exchange.sh"),
+    "a secret in the start step": FETCH.replace("run: check/exchange.sh fetch", "run: check/exchange.sh"),
+    "a secret in a multi-line run": FETCH.replace("run: check/exchange.sh fetch", "run: |\n          check/exchange.sh fetch\n          check/exchange.sh"),
+    "a secret in a uses step's env": GOOD + f"      - uses: actions/checkout@{PIN}\n        env:\n          K: {SECRET}\n",
+    "a secret in a step name": GOOD + f"      - name: {SECRET}\n        run: true\n",
 }
 
 COMPOSITE_GOOD = f"""
@@ -80,6 +95,10 @@ def main():
         if good.returncode != 0:
             fails += 1
             print(f"FAIL a fleet workflow is refused: {good.stdout}{good.stderr}")
+        fetch = run(FETCH, tmp, "fetch")
+        if fetch.returncode != 0:
+            fails += 1
+            print(f"FAIL a secret in the env of the step that only runs check/exchange.sh fetch is refused: {fetch.stdout}{fetch.stderr}")
         for i, (what, text) in enumerate(PLANTS.items()):
             r = run(text, tmp, f"plant{i}")
             if r.returncode == 0:
@@ -108,7 +127,7 @@ def main():
     if fails:
         sys.exit(f"{fails} failed")
     total = len(PLANTS) + len(COMPOSITE_PLANTS) + 1
-    print(f"PASS: the CI job check refuses {total} planted workflows and actions and passes two fleet trees")
+    print(f"PASS: the CI job check refuses {total} planted workflows and actions and passes two fleet trees and a fetch step with its secret")
 
 
 if __name__ == "__main__":

@@ -62,3 +62,22 @@ fn the_lease_clock_counts_suspended_time() {
         "a boot clock 1000 s ahead of the monotonic one adds {added} ns to SystemClock's reading, not 1000 s"
     );
 }
+
+#[test]
+fn a_preset_probe_variable_does_not_skip_the_check() {
+    let run = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+        .args(["--exact", TEST, "--nocapture", "--test-threads", "1"])
+        .env(PROBE, "1")
+        .output()
+        .expect("this test binary runs");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success(),
+        "the clock test failed with {PROBE} preset: {}{stdout}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(
+        stdout.lines().any(|line| line.starts_with("added_ns=")),
+        "with {PROBE} preset the clock test did not measure the gap: {stdout}"
+    );
+}
