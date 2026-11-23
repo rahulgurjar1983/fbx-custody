@@ -612,13 +612,19 @@ impl User {
     /// Asks for a withdrawal of `sats` to `to` on the regtest rail, with a key that may withdraw
     /// ([`Server::may_withdraw`]), and gives its id.
     pub async fn withdraw(&self, to: &str, sats: u64) -> u64 {
+        self.withdraw_with(to, sats, 1).await
+    }
+
+    /// Asks for a withdrawal as [`User::withdraw`] does, under the account's own `client_id`,
+    /// which tells one withdrawal from another of the same account.
+    pub async fn withdraw_with(&self, to: &str, sats: u64, client_id: u64) -> u64 {
         let amount = format!("{}.{:08}", sats / 100_000_000, sats % 100_000_000);
         let body = serde_json::json!({
             "asset": "BTC",
             "network": "bitcoin-regtest",
             "to": to,
             "amount": amount.trim_end_matches('0').trim_end_matches('.'),
-            "client_id": 1,
+            "client_id": client_id,
         })
         .to_string();
         let (status, answer) = self.signed("POST", "/v1/withdrawals", &body).await;

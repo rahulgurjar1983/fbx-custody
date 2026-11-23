@@ -479,6 +479,107 @@ async fn no_verified_position_broadcasts_nothing() {
     assert!(found.is_err(), "the wallet never saw it: {found:?}");
 }
 
+/// The coins `tx` spends, sorted.
+fn spent_by(world: &World, tx: &Value) -> Vec<fbx_custody_api::Outpoint> {
+    let decoded: Value = world
+        .chain
+        .fbx()
+        .call("decoderawtransaction", &[tx.clone()])
+        .expect("the journaled bytes decode");
+    let mut coins: Vec<_> = decoded["vin"]
+        .as_array()
+        .expect("inputs")
+        .iter()
+        .map(chain::outpoint)
+        .collect();
+    coins.sort();
+    coins
+}
+
+#[tokio::test]
+async fn two_withdrawals_in_one_pass_share_no_coin() {
+    let bucket = format!("fbx-custody-nobody-{:016x}", Holder::random().0 >> 64);
+    let world = World::with(&[
+        ("FBX_BACKUP_POSITION", "verifier"),
+        ("FBX_BACKUP_BUCKET", &bucket),
+    ])
+    .await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut service = world.service_through(Holder::random(), &node).await;
+    let user = world.server.user().await;
+    user.open().await;
+    assert_eq!(
+        user.address().await,
+        None,
+        "the first ask queues the account"
+    );
+    tick_until(&mut service, "the address journaled", async || {
+        world
+            .read(&format!("/internal/v1/address_requests?rail={RAIL}"))
+            .await
+            == json!({"accounts": []})
+    })
+    .await;
+    let address = world
+        .chain
+        .backend()
+        .await
+        .address(user.id())
+        .await
+        .expect("the account's address in the wallet");
+    world.chain.pay(address.as_str(), FUNDS);
+    world.chain.pay(address.as_str(), FUNDS);
+    world.chain.mine(6);
+    tick_until(&mut service, "both credits", async || {
+        user.btc().await == (2 * FUNDS).to_string()
+    })
+    .await;
+    world.server.may_withdraw(&user).await;
+    let one = user
+        .withdraw_with(&world.chain.miner_address().to_string(), AMOUNT, 1)
+        .await;
+    let two = user
+        .withdraw_with(&world.chain.miner_address().to_string(), AMOUNT, 2)
+        .await;
+    let before = node.events().len();
+    let reports = service.tick().await;
+    let first = world.attempts(one).await;
+    let second = world.attempts(two).await;
+    assert_eq!(
+        (first.len(), second.len()),
+        (1, 1),
+        "one pass prepares both, neither broadcast while no position is verified: {reports:?}"
+    );
+    let first_coins = spent_by(&world, &first[0]["tx"]);
+    let second_coins = spent_by(&world, &second[0]["tx"]);
+    assert!(
+        first_coins.iter().all(|c| !second_coins.contains(c)),
+        "the second withdrawal shares no coin with the first: {first_coins:?} {second_coins:?}"
+    );
+    let released: Vec<Value> = node.events()[before..]
+        .iter()
+        .filter(|e| e.method == "lockunspent" && e.params[0] == json!(true))
+        .map(|e| e.params[1].clone())
+        .collect();
+    for coin in &first_coins {
+        assert!(
+            released
+                .iter()
+                .flat_map(|r| r.as_array().expect("coins").iter())
+                .all(|r| chain::outpoint(r) != *coin),
+            "the first attempt's coin {coin:?} is never released while it is live: {released:?}"
+        );
+    }
+    let mut locked = world.chain.locked();
+    locked.sort();
+    let mut live: Vec<_> = first_coins.iter().chain(&second_coins).cloned().collect();
+    live.sort();
+    assert_eq!(
+        locked, live,
+        "the wallet locks exactly both attempts' coins"
+    );
+}
+
 /// Where the first service of [`killed`] stops: after a numbered point of 6d, or inside a node
 /// call, held at the node RPC proxy and released only once the service is gone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
