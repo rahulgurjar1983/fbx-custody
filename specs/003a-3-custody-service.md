@@ -1236,7 +1236,14 @@ fixture key above and a signed `POST /v1/withdrawals`.
 - *Pages carry the exchange's reason.* `CallError::Answer` gains `reason`, the error body's
   `reason` field (measured: `{"code": "refused", "reason": "an address another account or the
   house holds on the network"}`, `custody-s3f-spike.txt`), and shows it, so every page from an
-  exchange answer names why.
+  exchange answer names why. **Ruling of part 7 (review round 3):** the reason is kept only
+  when it has a strict shape: 1 to 120 characters, each a lower-case letter, a digit, a space or
+  one of `. _ : -`. Any other reason is read as `reason withheld`, so no page, log line or report
+  carries the exchange's free text (signed bytes it echoes run past 120 characters; a key or URL
+  holds upper-case letters or `/ + =`). Test, in `tests/service.rs`:
+  `an_odd_exchange_reason_is_withheld` (a real exchange reason, and one of exactly 120
+  characters, still show; hex bytes, a key-like string, 121 characters and a line break are
+  withheld, in the error's text and its debug form).
 - *How the tests make each case.* A service on `TestClock` under the holder that funded the account
   (the same-holder ruling) has the lease to `t0 + 30 s` of its own clock; moving that clock 21 s
   leaves 9 s. `no_signing_with_under_10_seconds_of_lease`: the node RPC proxy holds the plan's
