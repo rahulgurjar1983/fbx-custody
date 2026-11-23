@@ -1251,6 +1251,18 @@ fixture key above and a signed `POST /v1/withdrawals`.
   refused every pass (the writer's `owners` check): the first pass pages nothing and runs every
   later step, the second pages once with the reason.
 
+**Review round 2, finding 1 (HIGH, accepted 2026-11-24): one tip per decision.** Each `status`
+pins its own chain view, so two attempts' statuses could be read on two chains: an older send
+`Dead` before a reorganisation, a cancel `Final` after it, which together pass the failure check
+while the send can still confirm. So each pass reads the tip, every journaled attempt's `status`,
+then the tip again, and once more after each withdrawal's spenders are classified (`pays`); a
+moved tip ends the step (`TipMoved(Withdrawals)`) and nothing is decided from those reads. A
+completion and a failure are decided from those pinned statuses; paid twice reads each completed
+withdrawal's other attempts between two tip reads of its own; reversals already read under the
+tip rule (6a). Test: `a_moving_tip_between_status_reads_fails_nothing` (the node RPC proxy holds the
+cancel's `gettransaction` after the send's status was read, a block is mined, then the read goes
+on): no `failed` in that pass; the next pass fails it on one tip.
+
 **Build or buy.** Searched on 2026-11-24, "Bitcoin Core walletcreatefundedpsbt preset inputs
 add_inputs false locked coin", "rust bitcoin crate consensus deserialize transaction txid": Core
 funds preset inputs itself (the spike above), and `bitcoin` 0.32's `consensus::deserialize` and
