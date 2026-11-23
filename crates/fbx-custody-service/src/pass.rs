@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::time::Duration;
 
 use fbx_custody_api::{
     Address, AttemptKind, BlockRef, Broadcast, Cursor, CustodyError, CustodyWrite, Identity,
@@ -25,6 +26,16 @@ pub const MOST_PENDING: usize = 1_000;
 /// Blocks with a refusal of an attempt not on the network after which the service gives the
 /// withdrawal up with a cancel (spec 3a-3 section 6d, owner point 10).
 pub const GIVE_UP_BLOCKS: u32 = 6;
+
+/// The least lease left to start `sign` (1m section 1, "Fencing"; spec 3a-3 section 4).
+pub const SIGN_LEFT: Duration = Duration::from_secs(10);
+
+/// The bound of `sign` as a whole: a signature later than this is abandoned (1m section 1).
+pub const SIGN_BOUND: Duration = Duration::from_secs(5);
+
+/// The least lease left to start, and the bound of, `plan`, `plan_bump`, `plan_cancel` and
+/// `broadcast`: the node RPC bound (spec 3a-1; spec 3a-3 section 4).
+pub const RPC_BOUND: Duration = fbx_custody_node::RPC_BOUND;
 
 /// Blocks an attempt may stay unconfirmed before it is bumped (spec 3a-3 section 6d,
 /// "Patience").
@@ -62,7 +73,7 @@ impl fmt::Display for Page {
 }
 
 /// A step of the pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Step {
     /// The reads of `watch` and `cursors`.
     Reads,
@@ -117,6 +128,11 @@ pub enum End {
     TipMoved(Step),
     /// The pass reached the stop point a test set.
     Stopped(Point),
+    /// Too little lease was left to start the named backend call (section 4): it was not started.
+    ShortLease {
+        /// The call: `plan`, `plan_bump`, `plan_cancel`, `sign` or `broadcast`.
+        call: &'static str,
+    },
     /// A backend error, a refusal or an answer that does not decode ended the pass at the step.
     Failed {
         /// The step.
@@ -160,6 +176,7 @@ pub struct Service<C, B> {
     learned: HashMap<(u64, u32), Learned>,
     retries: HashMap<(u64, u32), Retry>,
     stuck: HashMap<(u64, u32), u64>,
+    refusals: HashMap<(String, Step), String>,
     stop: Option<Point>,
 }
 
@@ -181,6 +198,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
             learned: HashMap::new(),
             retries: HashMap::new(),
             stuck: HashMap::new(),
+            refusals: HashMap::new(),
             stop: None,
         }
     }
@@ -230,6 +248,8 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
                 learned: &mut self.learned,
                 retries: &mut self.retries,
                 stuck: &mut self.stuck,
+                refusals: &mut self.refusals,
+                refused: HashSet::new(),
                 stop: self.stop,
                 token: 0,
                 own: HashSet::new(),
@@ -258,6 +278,8 @@ struct Run<'a, C, B> {
     learned: &'a mut HashMap<(u64, u32), Learned>,
     retries: &'a mut HashMap<(u64, u32), Retry>,
     stuck: &'a mut HashMap<(u64, u32), u64>,
+    refusals: &'a mut HashMap<(String, Step), String>,
+    refused: HashSet<Step>,
     stop: Option<Point>,
     token: i64,
     own: HashSet<String>,
@@ -328,6 +350,41 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         End::Failed { step, detail }
     }
 
+    /// Whether the lease left lets `call` start: at least `need` left under the pass's token
+    /// (section 4). With less the call is not started and the pass ends.
+    fn room(&self, call: &'static str, need: Duration) -> Result<(), End> {
+        self.fenced()?;
+        match self.lease.left() {
+            Some(left) if left >= need => Ok(()),
+            _ => Err(End::ShortLease { call }),
+        }
+    }
+
+    /// A withdrawal's backend call bounded as a whole at `bound`: one that passes it is
+    /// abandoned, pages and ends the pass; the node may still run it (section 4).
+    async fn bounded<T>(
+        &mut self,
+        call: &'static str,
+        bound: Duration,
+        work: impl Future<Output = Result<T, CustodyError>>,
+    ) -> Result<T, End> {
+        match tokio::time::timeout(bound, work).await {
+            Ok(Ok(answer)) => Ok(answer),
+            Ok(Err(e)) => Err(self.node_failed(Step::Withdrawals, &e)),
+            Err(_elapsed) => {
+                let detail = format!(
+                    "{:?}: {call} abandoned at its bound of {bound:?}; the node may still run it",
+                    Step::Withdrawals
+                );
+                self.page("node", detail.clone());
+                Err(End::Failed {
+                    step: Step::Withdrawals,
+                    detail,
+                })
+            }
+        }
+    }
+
     async fn steps(&mut self) -> Result<(), End> {
         self.token = self.lease.holding().ok_or(End::NotHolding)?.token;
         let network = self.rail.backend.network();
@@ -368,9 +425,12 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             .flat_map(|w| w.attempts.iter().map(|a| a.txid.clone()))
             .collect();
         self.removals(&watch.dispositions).await?;
+        self.settled(Step::Removals);
         self.reversals(&watch).await?;
         self.addresses().await?;
+        self.settled(Step::Addresses);
         self.deposits(cursor).await?;
+        self.settled(Step::Deposits);
         self.withdrawals(&listed).await?;
         self.paid_twice(&watch).await?;
         self.pending().await
@@ -431,7 +491,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                 .removed(fenced, disposition, self.lease.bound())
                 .await
             {
-                return Err(self.exchange_failed(Step::Removals, &e));
+                return self.step_refused(Step::Removals, &e);
             }
             self.page(
                 "removed",
@@ -467,7 +527,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                 .address(fenced, account, &self.rail.id, &address, self.lease.bound())
                 .await
             {
-                return Err(self.exchange_failed(Step::Addresses, &e));
+                return self.step_refused(Step::Addresses, &e);
             }
         }
         Ok(())
@@ -538,14 +598,32 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         }
     }
 
-    /// A 409 `refused` on `credit` or `cursor` ends the step for the rail and the pass goes on
-    /// (section 7): the cursor stays and the deposit waits. Any other error ends the pass.
+    /// A 409 `refused` on `address`, `credit`, `removed` or `cursor` ends that step only and the
+    /// pass goes on (section 7): the cursor stays, the deposit, address or removal waits. It
+    /// pages, with the exchange's reason, only when the step's run before was refused with the
+    /// same reason; the reason is kept in memory only. Any other error ends the pass.
     fn step_refused(&mut self, step: Step, error: &CallError) -> Result<(), End> {
-        if error.is(409, "refused") {
-            self.page("refused", format!("{step:?}: {error}"));
-            return Ok(());
+        if !error.is(409, "refused") {
+            return Err(self.exchange_failed(step, error));
         }
-        Err(self.exchange_failed(step, error))
+        let reason = error.why().unwrap_or("refused").to_owned();
+        let key = (self.rail.id.clone(), step);
+        if self.refusals.get(&key) == Some(&reason) {
+            self.page(
+                "refused",
+                format!("{step:?}: {error}; refused the same way as the pass before"),
+            );
+        }
+        self.refusals.insert(key, reason);
+        self.refused.insert(step);
+        Ok(())
+    }
+
+    /// A step that ran to its end with no refusal forgets the refusal of its run before.
+    fn settled(&mut self, step: Step) {
+        if !self.refused.contains(&step) {
+            self.refusals.remove(&(self.rail.id.clone(), step));
+        }
     }
 
     async fn pending(&mut self) -> Result<(), End> {
@@ -767,10 +845,11 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             amount: withdrawal.amount,
             reserved: Reserved::outpoints(signed.inputs.clone()),
         };
-        let planned = match self.rail.backend.plan_bump(&terms, next).await {
-            Ok(planned) => planned,
-            Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
-        };
+        self.room("plan_bump", RPC_BOUND)?;
+        let rail = self.rail;
+        let planned = self
+            .bounded("plan_bump", RPC_BOUND, rail.backend.plan_bump(&terms, next))
+            .await?;
         let replaces: Vec<Signed> = mine
             .iter()
             .filter(|(_, _, _, s)| !matches!(s, Status::Final { .. } | Status::Dead { .. }))
@@ -1214,20 +1293,21 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         let id = withdrawal.id.to_string();
         let rail = self.rail;
         let backend = &rail.backend;
-        let terms = match backend
-            .plan(&id, number, &withdrawal.to, withdrawal.amount, live)
-            .await
-        {
-            Ok(terms) => terms,
-            Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
-        };
+        self.room("plan", RPC_BOUND)?;
+        let terms = self
+            .bounded(
+                "plan",
+                RPC_BOUND,
+                backend.plan(&id, number, &withdrawal.to, withdrawal.amount, live),
+            )
+            .await?;
         self.stop(Point::Planned)?;
         self.one_view(withdrawal.id, &terms).await?;
+        self.room("sign", SIGN_LEFT)?;
+        let signed = self
+            .bounded("sign", SIGN_BOUND, backend.sign(&terms, &[], cap))
+            .await?;
         self.fenced()?;
-        let signed = match backend.sign(&terms, &[], cap).await {
-            Ok(signed) => signed,
-            Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
-        };
         if signed.fee > cap {
             return Err(self.refuse(
                 "fee_cap",
@@ -1303,10 +1383,10 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             "give_up",
             format!("withdrawal {}: {why}; cancel attempt {next}", withdrawal.id),
         );
-        let planned = match backend.plan_cancel(&terms, next).await {
-            Ok(planned) => planned,
-            Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
-        };
+        self.room("plan_cancel", RPC_BOUND)?;
+        let planned = self
+            .bounded("plan_cancel", RPC_BOUND, backend.plan_cancel(&terms, next))
+            .await?;
         let replaces: Vec<Signed> = open.iter().map(|(_, _, s, _)| s.clone()).collect();
         self.signed_and_journaled(withdrawal.id, &planned, &replaces, live)
             .await
@@ -1329,12 +1409,16 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         };
         self.stop(Point::Planned)?;
         self.one_view(id, planned).await?;
-        self.fenced()?;
+        self.room("sign", SIGN_LEFT)?;
         let rail = self.rail;
-        let signed = match rail.backend.sign(planned, replaces, cap).await {
-            Ok(signed) => signed,
-            Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
-        };
+        let signed = self
+            .bounded(
+                "sign",
+                SIGN_BOUND,
+                rail.backend.sign(planned, replaces, cap),
+            )
+            .await?;
+        self.fenced()?;
         if signed.fee > cap {
             return Err(self.refuse(
                 "fee_cap",
@@ -1507,10 +1591,11 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         self.stop(Point::Verified)?;
         self.fenced()?;
         self.stop(Point::BeforeBroadcast)?;
-        let answer = match self.rail.backend.broadcast(signed).await {
-            Ok(answer) => answer,
-            Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
-        };
+        self.room("broadcast", RPC_BOUND)?;
+        let rail = self.rail;
+        let answer = self
+            .bounded("broadcast", RPC_BOUND, rail.backend.broadcast(signed))
+            .await?;
         self.stop(Point::Broadcast)?;
         let newest = match self.exchange.watch(&self.rail.id, self.lease.bound()).await {
             Ok(watch) => watch.attempt(id, attempt.attempt).and_then(Attempt::newest),

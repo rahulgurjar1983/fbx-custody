@@ -354,12 +354,14 @@ pub enum CallError {
     Unreachable(String),
     /// No answer within the call's bound.
     Abandoned,
-    /// An answer other than 200, with its status and `code`.
+    /// An answer other than 200, with its status, `code` and `reason`.
     Answer {
         /// The HTTP status.
         status: u16,
         /// The body's `code`, if it has one.
         code: Option<String>,
+        /// The body's `reason`, if it has one: why the exchange refused.
+        reason: Option<String>,
     },
     /// A 200 answer that does not decode.
     Decode(String),
@@ -370,12 +372,20 @@ impl fmt::Display for CallError {
         match self {
             Self::Unreachable(why) => write!(f, "the exchange cannot be reached: {why}"),
             Self::Abandoned => write!(f, "the call was abandoned at its bound"),
-            Self::Answer { status, code } => {
+            Self::Answer {
+                status,
+                code,
+                reason,
+            } => {
                 write!(
                     f,
                     "the exchange answered {status} {}",
                     code.as_deref().unwrap_or("-")
-                )
+                )?;
+                match reason {
+                    Some(reason) => write!(f, ": {reason}"),
+                    None => Ok(()),
+                }
             }
             Self::Decode(why) => write!(f, "the answer does not decode: {why}"),
         }
@@ -386,7 +396,14 @@ impl std::error::Error for CallError {}
 
 impl CallError {
     fn is(&self, want_status: u16, want_code: &str) -> bool {
-        matches!(self, Self::Answer { status, code: Some(code) } if *status == want_status && code == want_code)
+        matches!(self, Self::Answer { status, code: Some(code), .. } if *status == want_status && code == want_code)
+    }
+
+    fn why(&self) -> Option<&str> {
+        match self {
+            Self::Answer { reason, .. } => reason.as_deref(),
+            _ => None,
+        }
     }
 }
 
@@ -643,12 +660,15 @@ impl Exchange {
             .map_err(|_e| CallError::Abandoned)??;
         let body: Option<serde_json::Value> = serde_json::from_str(&text).ok();
         if status != 200 {
+            let field = |name: &str| {
+                body.as_ref()
+                    .and_then(|b| b[name].as_str())
+                    .map(str::to_owned)
+            };
             return Err(CallError::Answer {
                 status,
-                code: body
-                    .as_ref()
-                    .and_then(|b| b["code"].as_str())
-                    .map(str::to_owned),
+                code: field("code"),
+                reason: field("reason").map(|r| reason(&r)),
             });
         }
         body.ok_or_else(|| CallError::Decode("not JSON".to_owned()))
@@ -1821,6 +1841,12 @@ impl<C: Clock> Lease<C> {
     pub fn holding(&self) -> Option<Held> {
         let now = self.clock.now();
         self.state().held.filter(|held| now < held.deadline)
+    }
+
+    /// The lease left now: the deadline held less the clock; `None` while none is held.
+    pub fn left(&self) -> Option<Duration> {
+        let now = self.clock.now();
+        self.holding().map(|held| held.deadline.saturating_sub(now))
     }
 
     /// The bound of an internal call sent now: the deadline held, or `lease_ms` (the custody
