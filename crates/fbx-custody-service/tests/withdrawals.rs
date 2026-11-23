@@ -2804,3 +2804,135 @@ async fn a_lost_prepared_race_broadcasts_the_journaled_bytes() {
     assert_eq!(world.paid_to(&to), [AMOUNT], "paid once");
     assert_eq!(user.btc().await, (FUNDS - AMOUNT).to_string());
 }
+
+#[tokio::test]
+async fn a_reorg_between_paid_twice_reads_writes_nothing() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let (id, to, _user, first) = prepared_and_stopped(&world, holder, 2).await;
+    let (_, conflict) = final_stranger(&world, &first, None);
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut next = world.service_through(holder, &node).await;
+    until_attempts(&world, &mut next, id, 2).await;
+    until_sent(&world, &mut next, id, 1).await;
+    world.chain.mine(6);
+    tick_until(&mut next, "attempt 2 completed", async || {
+        world.state(id).await.as_deref() == Some("completed")
+    })
+    .await;
+    let second = world.attempts(id).await[1].clone();
+    let old_tip = world.chain.tip();
+    world.chain.replace(&conflict);
+    let both = world.chain.mine_with(&[
+        first["tx"].as_str().expect("bytes").to_owned(),
+        second["tx"].as_str().expect("bytes").to_owned(),
+    ]);
+    world.chain.mine_empty(5);
+    while world.chain.tip() <= old_tip {
+        world.chain.mine_empty(1);
+    }
+    tick_until(
+        &mut next,
+        "the reopening and the completion again",
+        async || {
+            let outcomes = listed_of(&world, id, "outcomes").await;
+            outcomes.iter().any(|o| o["live"] == false)
+                && outcomes
+                    .iter()
+                    .any(|o| o["live"] == true && o["paid_twice"] == false)
+        },
+    )
+    .await;
+    let outcomes = listed_of(&world, id, "outcomes").await;
+    assert!(
+        outcomes.iter().all(|o| o["paid_twice"] == false),
+        "no paid twice before the pass under test: {outcomes:?}"
+    );
+    let done = outcomes
+        .iter()
+        .find(|o| o["live"] == true)
+        .expect("a live completion")["attempt"]
+        .clone();
+    let other = world
+        .attempts(id)
+        .await
+        .into_iter()
+        .find(|a| a["attempt"] != done)
+        .expect("the other attempt");
+    let other_txid = other["txid"].clone();
+    let start = node.events().len();
+    let before = node.count("getblockchaininfo", NodeStep::Arrived);
+    node.hold("getblockchaininfo");
+    let finished = tokio::sync::Notify::new();
+    let (reports, reorged) = tokio::join!(
+        async {
+            let reports = next.tick().await;
+            finished.notify_one();
+            reports
+        },
+        async {
+            for n in before + 1.. {
+                tokio::select! {
+                    _ = node.reached("getblockchaininfo", NodeStep::Arrived, n) => {}
+                    () = finished.notified() => return false,
+                }
+                let read = node.events()[start..].iter().any(|e| {
+                    e.method == "getrawtransaction"
+                        && e.step == NodeStep::Answered
+                        && e.params[0] == other_txid
+                });
+                if read {
+                    world
+                        .chain
+                        .replace(&world.chain.block_at(world.chain.tip()));
+                    world.chain.mine_empty(1);
+                    node.release("getblockchaininfo");
+                    return true;
+                }
+                node.let_through("getblockchaininfo");
+            }
+            false
+        }
+    );
+    node.release("getblockchaininfo");
+    let outcomes = listed_of(&world, id, "outcomes").await;
+    assert!(
+        outcomes.iter().all(|o| o["paid_twice"] == false),
+        "a status read on one tip and a tip read on the next write no paid twice: {outcomes:?} {reports:?}"
+    );
+    assert!(
+        reorged,
+        "the other attempt's status was read, then the tip: {reports:?}"
+    );
+    assert_eq!(
+        reports[0].end,
+        End::TipMoved(fbx_custody_service::pass::Step::Withdrawals),
+        "{reports:?}"
+    );
+    let reports = tick_until(&mut next, "the paid twice on one tip", async || {
+        listed_of(&world, id, "outcomes")
+            .await
+            .iter()
+            .any(|o| o["paid_twice"] == true)
+    })
+    .await;
+    let reports = [reports, ticks(&mut next, 3).await].concat();
+    let outcomes = listed_of(&world, id, "outcomes").await;
+    let twice: Vec<&Value> = outcomes
+        .iter()
+        .filter(|o| o["paid_twice"] == true)
+        .collect();
+    assert_eq!(twice.len(), 1, "paid twice once: {outcomes:?}");
+    assert_eq!(
+        (
+            &twice[0]["attempt"],
+            &twice[0]["txid"],
+            &twice[0]["block"]["hash"],
+            &twice[0]["live"]
+        ),
+        (&other["attempt"], &other_txid, &json!(both), &json!(true)),
+        "{outcomes:?}"
+    );
+    assert!(pages_of(&reports, "paid_twice") >= 1, "{reports:?}");
+    assert_eq!(world.paid_to(&to), [AMOUNT, AMOUNT], "the chain paid twice");
+}
