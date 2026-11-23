@@ -589,7 +589,7 @@ spec 3's pause.
 | A new generation from `verified_run` | forgets every position, ends the pass, learns positions again by repeating writes | compares `seq` across generations |
 | 409 `lease` | drops the lease at once, ends the pass, asks again | repeats the write under the old token |
 | 409 `held` | stands by | calls the backend |
-| 409 `refused` on `address`, `credit`, `removed`, `cursor` | ends the step for the rail; pages if the next pass is refused the same way | moves the cursor past it, or tries another address |
+| 409 `refused` on `address`, `credit`, `removed`, `cursor` | ends that step only, and the pass goes on with the next step; pages if the next pass is refused the same way (ruling of 2026-11-24, part 6) | moves the cursor past it, or tries another address |
 | 409 `refused` on `authorize` | drops the terms; `relock` frees the coins | signs |
 | 409 `refused` on `prepared` | discards the signed bytes, pages | broadcasts them |
 | `prepared` answers `first` false | drops its own bytes, takes the journal's from `watch` | broadcasts bytes the journal does not hold |
@@ -1236,7 +1236,7 @@ waits for (section 8) and counts as not done until then.
 | 4 | Two services, one exchange: the second is `held`; when the first is frozen past its lease the second takes over; the first, woken, makes no fenced call after its deadline (observed at the exchange: none arrives). A service that cannot reach its node does not take the lease. The writer refusing a stale token is the exchange's own test (1o Done-when 17) | `second_service_is_fenced`, `a_woken_service_makes_no_fenced_call`, `a_service_without_its_node_leaves_the_lease_free` | 1 (the lease), 2 (no fenced call; no lease without the node) |
 | 5 | With no verified position (503 `backup`) no cursor moves and nothing is broadcast, while credits and removals go on | `no_verified_position_stops_broadcasts_and_cursors` | 2 (the cursor), 3 (the broadcast) |
 | 6 | After a recovery, a record that survived passes the gate again once its write is repeated; an orphaned one never passes on its old position | `a_surviving_record_passes_after_the_repeat`, `an_orphaned_record_never_passes_on_its_old_position` | 2 |
-| 7 | A recovery between the check and the act leaves the record the act relied on on the active chain | `a_recovery_between_check_and_act_keeps_the_record` | 3, blocked |
+| 7 | A recovery between the check and the act leaves the record the act relied on on the active chain | `a_recovery_between_check_and_act_keeps_the_record` | 3 |
 | 8 | A deposit is credited once at 6 confirmations, also when the service is killed between `credit` and `cursor` | `deposits_credit_once`, `a_kill_between_credit_and_cursor_credits_once` | 2 |
 | 9 | A replaced block removes its credit, and the re-mined deposit is credited as a new occurrence | `reorg_removes_and_recredits` | 2 |
 | 10 | An account gets one address across restarts; no address is asked for while a flag is set | `an_account_gets_one_address_across_restarts` | 2, 6 |
@@ -1374,9 +1374,12 @@ Items 1 to 13, 16 to 19 and 23 block the pilot's start (section 8 says which sli
     that procedure's rule; 1m and 1o do not); section 5 relies on it.
 18. 1n: a controllable verifier, so a test can hold a fresh but behind position (row 38).
 19. fbx-exchange's test harness: a recovery at a chosen cut that a test can run (rows 6, 7).
-    **Done**: fbx-exchange b4330885, `fbx-recover-at` (plan 1y); row 6 runs it.
+    **Done**: fbx-exchange b4330885, `fbx-recover-at` (plan 1y); rows 6 and 7 run it (row 7 since
+    slice 3 step 4, `a_recovery_between_check_and_act_keeps_the_record`).
 20. 1o's user route and screen: no cancel once an attempt is authorized (1c, "Withdrawals").
-21. 1c section 8: bounding `watch`.
+21. 1c section 8: bounding `watch`. Paid twice reads, each pass, the `status` of every other send
+    and bump of each completed withdrawal in `watch` with more than one paying attempt; that cost
+    grows with `watch` and is accepted for the pilot (ruling of 2026-11-24, part 6).
 22. 1c open item 5: what the writer journals of a reconciliation every minute.
 23. 1c section 4 (owner: spec 1m step 0): "`withdrawal_broadcast` is not once per key: one record
     per broadcast" becomes "one record per change of result: a broadcast of an attempt whose
