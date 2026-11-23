@@ -2805,16 +2805,17 @@ async fn a_lost_prepared_race_broadcasts_the_journaled_bytes() {
     assert_eq!(user.btc().await, (FUNDS - AMOUNT).to_string());
 }
 
-#[tokio::test]
-async fn a_reorg_between_paid_twice_reads_writes_nothing() {
-    let world = World::new().await;
+/// Two attempts of one withdrawal, both final, as [`a_second_final_attempt_is_paid_twice`]
+/// makes them, the service through `node` having completed one again after the reorganisation
+/// and written no paid twice yet. Gives the withdrawal, its destination, the block that holds
+/// both attempts, the service and the attempt that is not the live completion.
+async fn both_final(world: &World, node: &NodeProxy) -> (u64, String, String, Custodian, Value) {
     let holder = Holder::random();
-    let (id, to, _user, first) = prepared_and_stopped(&world, holder, 2).await;
-    let (_, conflict) = final_stranger(&world, &first, None);
-    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
-    let mut next = world.service_through(holder, &node).await;
-    until_attempts(&world, &mut next, id, 2).await;
-    until_sent(&world, &mut next, id, 1).await;
+    let (id, to, _user, first) = prepared_and_stopped(world, holder, 2).await;
+    let (_, conflict) = final_stranger(world, &first, None);
+    let mut next = world.service_through(holder, node).await;
+    until_attempts(world, &mut next, id, 2).await;
+    until_sent(world, &mut next, id, 1).await;
     world.chain.mine(6);
     tick_until(&mut next, "attempt 2 completed", async || {
         world.state(id).await.as_deref() == Some("completed")
@@ -2835,7 +2836,7 @@ async fn a_reorg_between_paid_twice_reads_writes_nothing() {
         &mut next,
         "the reopening and the completion again",
         async || {
-            let outcomes = listed_of(&world, id, "outcomes").await;
+            let outcomes = listed_of(world, id, "outcomes").await;
             outcomes.iter().any(|o| o["live"] == false)
                 && outcomes
                     .iter()
@@ -2843,7 +2844,7 @@ async fn a_reorg_between_paid_twice_reads_writes_nothing() {
         },
     )
     .await;
-    let outcomes = listed_of(&world, id, "outcomes").await;
+    let outcomes = listed_of(world, id, "outcomes").await;
     assert!(
         outcomes.iter().all(|o| o["paid_twice"] == false),
         "no paid twice before the pass under test: {outcomes:?}"
@@ -2859,14 +2860,26 @@ async fn a_reorg_between_paid_twice_reads_writes_nothing() {
         .into_iter()
         .find(|a| a["attempt"] != done)
         .expect("the other attempt");
-    let other_txid = other["txid"].clone();
+    (id, to, both, next, other)
+}
+
+/// One pass of `service`; the node RPC proxy holds the first tip read (`getblockchaininfo`)
+/// after the node answered the `status` read of `txid`, the test replaces the tip block with
+/// another at the same height, then lets the read go on. Gives the pass's reports and whether
+/// the tip was replaced.
+async fn tick_with_a_reorg_after_status(
+    world: &World,
+    node: &NodeProxy,
+    service: &mut Custodian,
+    txid: &Value,
+) -> (Vec<Report>, bool) {
     let start = node.events().len();
     let before = node.count("getblockchaininfo", NodeStep::Arrived);
     node.hold("getblockchaininfo");
     let finished = tokio::sync::Notify::new();
     let (reports, reorged) = tokio::join!(
         async {
-            let reports = next.tick().await;
+            let reports = service.tick().await;
             finished.notify_one();
             reports
         },
@@ -2879,7 +2892,7 @@ async fn a_reorg_between_paid_twice_reads_writes_nothing() {
                 let read = node.events()[start..].iter().any(|e| {
                     e.method == "getrawtransaction"
                         && e.step == NodeStep::Answered
-                        && e.params[0] == other_txid
+                        && e.params[0] == *txid
                 });
                 if read {
                     world
@@ -2895,6 +2908,17 @@ async fn a_reorg_between_paid_twice_reads_writes_nothing() {
         }
     );
     node.release("getblockchaininfo");
+    (reports, reorged)
+}
+
+#[tokio::test]
+async fn a_reorg_between_paid_twice_reads_writes_nothing() {
+    let world = World::new().await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let (id, to, both, mut next, other) = both_final(&world, &node).await;
+    let other_txid = other["txid"].clone();
+    let (reports, reorged) =
+        tick_with_a_reorg_after_status(&world, &node, &mut next, &other_txid).await;
     let outcomes = listed_of(&world, id, "outcomes").await;
     assert!(
         outcomes.iter().all(|o| o["paid_twice"] == false),
