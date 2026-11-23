@@ -849,6 +849,101 @@ The tests commit holds the new types with `limits` and `markets` skipped by the 
 `None`), so the tests build and fail at their assertions, as fbx-exchange plan 1z's stub did; the
 code commit decodes them and moves the pin.
 
+### Slice 2 plan, measured 2026-11-24
+
+**The pin stays** at fbx-exchange `7db13dcbd93ff00cbd862b206f2dda71cef02330`: it routes every call
+slice 2 needs (`crates/fbx-api/src/internal.rs:134-161`).
+
+**What that commit answers**, spiked on 2026-11-24 against the built binary on a regtest-rail
+journal, through the service's own client certificate (`custody-s2-spike.txt`; a throwaway test
+file, not committed):
+
+| Call | Answer |
+|---|---|
+| `GET /v1/deposit-address?asset=BTC&network=bitcoin-regtest`, signed, account never opened | 400 `rail` |
+| `POST /v1/faucet`, signed with a `trade` key, on a journal with no house funds | 409 `faucet_empty`; it opens the account first (fbx-exchange's own binary test says so) |
+| the deposit address, after that | 200 `{"state":"pending"}`, twice; then `GET address_requests?rail=` gives `{"accounts":["<32 hex>"]}` |
+| `POST address {holder, token, account, rail, address}` | 200 `{position: {generation, seq}, first: true}`; the repeat `first: false` at the same position; another address for the account 409 `refused` "a second address for (account, rail)"; an account not queued 409 `refused` |
+| the deposit address, then | 200 `{"address":…, "state":"ready"}`; `address_requests` is empty again |
+| `POST credit {holder, token, rail, identity, block}` | 200 `{position, first, kind, occurrence}` (`kind` `credited`, or `suspense` with `reason` `unassigned_address`); the repeat gives the same position with `first: false`; the same identity in another block while the first is live: 409 `refused` "a transfer with a live disposition in another block, until its removal" |
+| `GET watch?rail=` | `{dispositions: [{identity, occurrence, kind, block: {hash, height}, live, credited_to}], withdrawals: []}`; `identity` is `{amount, k, network, to, token, txid}`, `amount` a decimal string |
+| `GET cursors?rail=` | `{"cursors":[]}`, then `[{feed: "deposits", position: {hash, height}}]` |
+| `POST cursor {holder, token, rail, feed: "deposits", position: {hash, height}}` | 200 `{position, first}`; the repeat `first: false`; a lower block 409 `refused` "a cursor below the rail's last" |
+| `POST pending {holder, token, rail, deposits: [{identity, confirmations}], attempts: []}` | 200 `{}`; the account's `GET /v1/deposits` then lists it under `pending` with its confirmations, only for an address the account holds |
+| `POST removed {holder, token, identity, occurrence}` | 200 `{position, first}`, the repeat `first: false`; the account's deposit shows `removed` and its BTC balance goes back to 0; a credit of the identity in another block is then occurrence 2 |
+| a write with another token, or another holder | 409 `lease` |
+| `GET verified_run`, exchange started with `FBX_BACKUP_POSITION=verifier` and an empty `FBX_BACKUP_BUCKET` | 503 `backup` |
+
+**What slice 2 builds**, in `crates/fbx-custody-service`:
+
+- **The calls** above, in the client, each bounded as section 4 says.
+- **One lease, two users.** The lease task renews it; each pass reads it. A clone of `Lease`
+  shares the one lease, so a 409 `lease` in a pass drops it at once for the task too. A pass
+  takes the token it starts with; a different token, or none, before any fenced call ends the
+  pass there.
+- **The pass of section 6 on a test journal**: `watch` and `cursors`; removals (6a), deposits'
+  dispositions only; `watch` again after a removal; addresses (6b); deposits (6c); `pending`. A
+  backend error, a refused or malformed answer ends the rail's pass at that step and pages. The
+  tip rule holds for removals and deposits. Removals look at live dispositions inside the watch
+  window: a block whose depth is at most 6 plus `FBX_CUSTODY_WATCH_BLOCKS`. `pending` sends the
+  1,000 deepest. The cursor moves only after one gate check finds every disposition of the batch
+  inside the verified run; with an empty batch it still needs a 200 of the noted generation. The
+  Bitcoin backend's cursor is `height:hash`, the journal's `{hash, height}`.
+- **The binary**: after the journal check it starts the lease task, then each tick connects the
+  node if it is not connected (cookie read again each time) and runs one pass per rail. A node
+  that cannot be reached is a pass that fails at its first step: it pages, and the lease task
+  goes on. Rows of section 3 about the node (its chain, its filter index, the wallet's birth,
+  the house address, the pilot flag's passphrase) are not built here: they need `rail_state`
+  (slice 6) or come with slice 5's backend.
+- **Not built here**: own change (slice 3, row 11), flags (slice 6), withdrawals in `pending`.
+
+**The test harness.** An account is made as fbx-exchange's own tests make one: `fbx-exchange key
+create --account new --scope trade`, a signed `POST /v1/faucet` (409 `faucet_empty`, the account
+opened), then a signed `GET /v1/deposit-address`. Requests are signed with HMAC-SHA256 from
+`aws-lc-rs`, already a dev dependency. The node is `check/bitcoind.sh`'s Bitcoin Core 30.2 through
+the node crate's own test harness and node RPC proxy (`tests/common` of `fbx-custody-node`,
+included by path, not copied). **A reorganisation** is a second regtest node: it takes the first's
+blocks up to the fork with `submitblock`, mines the competing chain with `generateblock` (the
+deposit re-mined at another height), and hands it back with `submitblock`, so the service's node
+reorganises as it would from a peer; nothing runs `invalidateblock` on the service's node (owner:
+point 12). Searched on 2026-11-24: "Bitcoin Core regtest reorg test second node submitblock
+generateblock without p2p": Bitcoin Core's own functional tests move from `invalidateblock` to
+fork-based reorganisations fed with `submitblock` (bitcoin/bitcoin issue 32531, pull requests
+32587 and 33959), so the harness does the same. **A kill between `credit` and `cursor`** needs no
+stop point: a new process's first gate check notes the generation and ends the pass (section 5),
+so a process dropped after its first pass has credited and not moved the cursor. **No verified
+position** is the exchange started with `FBX_BACKUP_POSITION=verifier` and a bucket no verifier
+writes.
+
+**The tests**, each red without slice 2's code:
+- row 10, `an_account_gets_one_address_across_restarts`: an account asks; the service journals
+  the backend's address; a second account's address made by the backend before a kill (the only
+  thing a kill between the two calls leaves) is the one the next service journals; after a
+  restart of the service every account's address is the same and nothing more is journaled.
+- row 8, `deposits_credit_once`: a deposit at 5 confirmations is not credited; at 6 it is, once,
+  and later passes credit nothing more; the account's balance is the amount, once.
+  `a_kill_between_credit_and_cursor_credits_once`: the first service's only pass credits and
+  leaves the cursor; it is dropped; the next takes the lease after it runs out, its credit
+  answers `first: false`, the cursor passes the deposit, and the account is credited once.
+- row 5 (the cursor), `no_verified_position_stops_broadcasts_and_cursors`: with 503 `backup` the
+  deposit is credited and, after a reorganisation, removed, and `cursors` stays empty.
+- row 9, `reorg_removes_and_recredits`: the credited block is replaced; the next pass journals
+  `removed`, then credits the re-mined deposit as occurrence 2 at its new block.
+- row 24 (the tip rule), `a_moving_tip_discards_the_steps_reads`: the node RPC proxy holds
+  `listsinceblock`; a block is mined; released, the pass credits nothing and moves no cursor; the
+  next pass credits.
+- row 4 (no fenced call), `a_woken_service_makes_no_fenced_call`: the first service holds, then
+  passes the lease's length without renewing while an address request waits; the second takes
+  over; the first's pass sends no byte to the exchange (a counting proxy in front of it), and the
+  second's pass journals the address.
+- row 28 (the renewal), `a_failing_pass_skips_no_watch_and_no_renewal`: the binary with a node
+  that does not answer pages every pass and still says `lease held` for longer than the lease,
+  while a second holder is `held` throughout. The watches are slice 7's.
+- `pending_deposits_are_shown` (no row; the `pending` of slice 2): a deposit at 2 confirmations
+  is in the account's `pending` with 2 confirmations.
+
+Row 6 stays blocked on fbx-exchange's recovery fixture (needs 19).
+
 ## 9. Done when
 
 Every test runs the real service library, or the binary where the outcome is a start or an exit,
@@ -870,7 +965,7 @@ waits for (section 8) and counts as not done until then.
 | 1 | A missing setting, a key others can read, a plain URL, another journal's launch hash and a rail the journal does not have each stop the start, exit 2, naming the cause; the journal's own launch hash and rail reach the lease loop | `a_bad_setting_exits_2_naming_it`, `another_journals_launch_hash_is_refused`, `a_rails_journal_answer_parses_and_another_rail_is_refused`, `a_matching_launch_hash_reaches_the_lease_loop` | 1 |
 | 2 | An exchange whose certificate another CA issued is not spoken to | `an_exchange_from_another_ca_is_refused` | 1 |
 | 3 | A lease answer held past `t0 + lease_ms` is dropped, and the service writes nothing | `a_late_lease_answer_is_dropped` | 1 |
-| 4 | Two services, one exchange: the second is `held`; when the first is frozen past its lease the second takes over; the first, woken, makes no fenced call after its deadline (observed at the exchange: none arrives). The writer refusing a stale token is the exchange's own test (1o Done-when 17) | `second_service_is_fenced` | 1 (the lease), 2 (no fenced call) |
+| 4 | Two services, one exchange: the second is `held`; when the first is frozen past its lease the second takes over; the first, woken, makes no fenced call after its deadline (observed at the exchange: none arrives). The writer refusing a stale token is the exchange's own test (1o Done-when 17) | `second_service_is_fenced`, `a_woken_service_makes_no_fenced_call` | 1 (the lease), 2 (no fenced call) |
 | 5 | With no verified position (503 `backup`) no cursor moves and nothing is broadcast, while credits and removals go on | `no_verified_position_stops_broadcasts_and_cursors` | 2 (the cursor), 3 (the broadcast) |
 | 6 | After a recovery, a record that survived passes the gate again once its write is repeated; an orphaned one never passes on its old position | `a_surviving_record_passes_after_the_repeat`, `an_orphaned_record_never_passes_on_its_old_position` | 2, blocked |
 | 7 | A recovery between the check and the act leaves the record the act relied on on the active chain | `a_recovery_between_check_and_act_keeps_the_record` | 3, blocked |
