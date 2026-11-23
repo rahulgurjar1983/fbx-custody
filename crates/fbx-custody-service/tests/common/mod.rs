@@ -252,6 +252,11 @@ async fn install(exe: &str, tag: &str, dir: &Path, bucket: &str) -> String {
 
 impl Server {
     pub async fn start(pki: &Pki) -> Self {
+        Self::start_with(pki, &[]).await
+    }
+
+    /// Starts the exchange as [`Server::start`] does, with `overrides` replacing its settings.
+    pub async fn start_with(pki: &Pki, overrides: &[(&str, &str)]) -> Self {
         let exe = env("FBX_EXCHANGE_EXE");
         let tag = format!("{:016x}", Holder::random().0 >> 64);
         let cleanup = Cleanup {
@@ -301,6 +306,7 @@ impl Server {
             .env("FBX_CUSTODY_LEAF_KEYS", &pki.client.spki)
             .env("FBX_INTERNAL_CERT", path(&cert))
             .env("FBX_INTERNAL_KEY", path(&key))
+            .envs(overrides.iter().copied())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)

@@ -5,6 +5,8 @@ mod common;
 
 use common::{Pki, Server, env};
 
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn counts() -> (i64, i64) {
     let (client, connection) =
         tokio_postgres::connect(&env("FBX_TEST_DATABASE_URL"), tokio_postgres::NoTls)
@@ -32,6 +34,7 @@ async fn counts() -> (i64, i64) {
 
 #[tokio::test]
 async fn a_server_leaves_no_database_or_role_behind() {
+    let _alone = ONE_AT_A_TIME.lock().await;
     let before = counts().await;
     let pki = Pki::new();
     let server = Server::start(&pki).await;
@@ -47,4 +50,20 @@ async fn a_server_leaves_no_database_or_role_behind() {
         before,
         "a dropped server leaves none behind"
     );
+}
+
+#[tokio::test]
+async fn a_failed_setup_leaves_no_database_or_role_behind() {
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let before = counts().await;
+    let pki = Pki::new();
+    let setup = tokio::spawn(async move {
+        Server::start_with(&pki, &[("FBX_SEAL_INTERVAL_MS", "not a number")]).await
+    })
+    .await;
+    assert!(
+        setup.as_ref().is_err_and(tokio::task::JoinError::is_panic),
+        "the exchange refuses the setting after install, so the setup fails"
+    );
+    assert_eq!(counts().await, before, "a failed setup leaves none behind");
 }
