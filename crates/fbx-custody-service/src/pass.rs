@@ -242,8 +242,10 @@ impl<C: Clock, B: Custody + Sync> Run<'_, C, B> {
             Ok(cursor) => cursor,
             Err(e) => return Err(self.exchange_failed(Step::Reads, &e)),
         };
-        let _ = (watch, cursor);
-        self.addresses().await
+        let _ = watch;
+        self.addresses().await?;
+        self.deposits(cursor).await?;
+        self.pending().await
     }
 
     async fn addresses(&mut self) -> Result<(), End> {
@@ -271,4 +273,91 @@ impl<C: Clock, B: Custody + Sync> Run<'_, C, B> {
         }
         Ok(())
     }
+
+    async fn deposits(&mut self, cursor: Option<BlockRef>) -> Result<(), End> {
+        let after = cursor
+            .as_ref()
+            .map(|block| Cursor::new(format!("{}:{}", block.height, block.hash)));
+        let backend = &self.rail.backend;
+        let reads = async {
+            let before = backend.tip().await?;
+            let read = backend.deposits(after.as_ref()).await?;
+            let after = backend.tip().await?;
+            Ok::<_, CustodyError>((before == after, read))
+        };
+        let (still, (batch, next)) = match reads.await {
+            Ok(read) => read,
+            Err(e) => return Err(self.node_failed(Step::Deposits, &e)),
+        };
+        if !still {
+            return Err(End::TipMoved(Step::Deposits));
+        }
+        let mut learned = Vec::with_capacity(batch.len());
+        for deposit in &batch {
+            let tag = self.gate.noted();
+            let fenced = self.fenced()?;
+            match self
+                .exchange
+                .credit(fenced, &self.rail.id, deposit, self.lease.bound())
+                .await
+            {
+                Ok(credited) => learned.push(Gate::learned(credited.written.position, tag)),
+                Err(e) => return Err(self.exchange_failed(Step::Deposits, &e)),
+            }
+        }
+        let next = match block_of(&next) {
+            Ok(next) => next,
+            Err(e) => return Err(self.node_failed(Step::Deposits, &e)),
+        };
+        if cursor.as_ref() == Some(&next) {
+            return Ok(());
+        }
+        match self
+            .gate
+            .check_all(self.exchange, &learned, self.lease.bound())
+            .await
+        {
+            Ok(Verdict::Inside) => {}
+            Ok(Verdict::Outside | Verdict::NoVerifiedRun) => return Ok(()),
+            Ok(Verdict::NewGeneration) => return Err(End::NewGeneration),
+            Err(e) => return Err(self.exchange_failed(Step::Deposits, &e)),
+        }
+        let fenced = self.fenced()?;
+        match self
+            .exchange
+            .cursor(fenced, &self.rail.id, &next, self.lease.bound())
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) => Err(self.exchange_failed(Step::Deposits, &e)),
+        }
+    }
+
+    async fn pending(&mut self) -> Result<(), End> {
+        let mut pending = match self.rail.backend.pending().await {
+            Ok(pending) => pending,
+            Err(e) => return Err(self.node_failed(Step::Pending, &e)),
+        };
+        pending.sort_by_key(|p| std::cmp::Reverse(p.confirmations));
+        pending.truncate(MOST_PENDING);
+        let fenced = self.fenced()?;
+        match self
+            .exchange
+            .pending(fenced, &self.rail.id, &pending, self.lease.bound())
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(e) => Err(self.exchange_failed(Step::Pending, &e)),
+        }
+    }
+}
+
+/// The journal's block for a backend cursor of the form `height:hash`.
+fn block_of(cursor: &Cursor) -> Result<BlockRef, CustodyError> {
+    let bad = || CustodyError::Cursor(cursor.as_str().to_owned());
+    let (height, hash) = cursor.as_str().split_once(':').ok_or_else(bad)?;
+    Ok(BlockRef {
+        hash: hash.to_owned(),
+        height: height.parse().map_err(|_e| bad())?,
+    })
 }
