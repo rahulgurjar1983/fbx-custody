@@ -492,7 +492,7 @@ fn spent_by(world: &World, tx: &Value) -> Vec<fbx_custody_api::Outpoint> {
     let decoded: Value = world
         .chain
         .fbx()
-        .call("decoderawtransaction", &[tx.clone()])
+        .call("decoderawtransaction", std::slice::from_ref(tx))
         .expect("the journaled bytes decode");
     let mut coins: Vec<_> = decoded["vin"]
         .as_array()
@@ -967,25 +967,23 @@ enum Found {
     Final,
 }
 
-#[tokio::test]
-async fn each_result_and_status_acts_as_the_table_says() {
-    let world = World::with(&[("FBX_WITHDRAWAL_BURST", "20")]).await;
-    let holder = Holder::random();
-    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
-    let mut service = world.service_through(holder, &node).await;
-    let mut cells = Vec::new();
-    for newest in [None, Some("broadcast"), Some("refused"), Some("unknown")] {
-        for found in [Found::Final, Found::InFlight, Found::NotSent] {
-            cells.push((newest, found));
-        }
-    }
-    let count = u64::try_from(cells.len()).expect("a count");
-    let (user, _) = world.funded_coins(&mut service, count).await;
-    world.server.may_withdraw(&user).await;
+/// One cell of the after-prepared table: the newest journaled result, where the chain has the
+/// attempt, the withdrawal, its signed attempt and its destination.
+type Cell = (Option<&'static str>, Found, u64, Signed, String);
+
+/// Journals one withdrawal per cell under `service`'s lease, as the service's points 1 to 5 and
+/// 7 to 8 would: terms planned beside every earlier cell's coins, signed, `prepared`, and the
+/// cell's newest result. The service runs no pass meanwhile.
+async fn journal_cells(
+    world: &World,
+    service: &mut Custodian,
+    user: &User,
+    cells: &[(Option<&'static str>, Found)],
+) -> Vec<Cell> {
     let backend = world.chain.backend().await;
     let mut live = Vec::new();
     let mut made = Vec::new();
-    for (n, &(newest, found)) in (1..).zip(&cells) {
+    for (n, &(newest, found)) in (1..).zip(cells) {
         let to = world.chain.miner_address().to_string();
         let id = user.withdraw_with(&to, AMOUNT, n).await;
         service.renew().await;
@@ -1000,7 +998,7 @@ async fn each_result_and_status_acts_as_the_table_says() {
         live.extend(signed.inputs.iter().cloned());
         let client = world.client();
         client
-            .prepared(fenced(&service), id, &signed, TICK)
+            .prepared(fenced(service), id, &signed, TICK)
             .await
             .expect("the cell's prepared");
         let answer = match newest {
@@ -1014,12 +1012,65 @@ async fn each_result_and_status_acts_as_the_table_says() {
         };
         if let Some(answer) = answer {
             client
-                .broadcast(fenced(&service), id, 1, &answer, TICK)
+                .broadcast(fenced(service), id, 1, &answer, TICK)
                 .await
                 .expect("the cell's newest result");
         }
         made.push((newest, found, id, signed, to));
     }
+    made
+}
+
+/// What the table says the cell ends as, once the service has run.
+async fn assert_cell(world: &World, node: &NodeProxy, mempool: &[String], cell: &Cell) {
+    let (newest, found, id, signed, to) = cell;
+    let name = format!("{newest:?} {found:?}");
+    let watched = world.watched(*id).await.expect("the cell's withdrawal");
+    let attempts = watched["attempts"].as_array().expect("attempts");
+    assert_eq!(attempts.len(), 1, "{name}: nothing is planned: {watched}");
+    let mut want: Vec<&str> = newest.iter().copied().collect();
+    let handed = broadcasts_of(node, &signed.tx);
+    if *found == Found::Final {
+        assert_eq!(watched["state"], "completed", "{name}: completed");
+        assert_eq!(attempts[0]["sent"], false, "{name}: completed with no sent");
+        assert_eq!(handed, 0, "{name}: a final attempt is not broadcast");
+        assert_eq!(
+            watched["outcomes"].as_array().expect("outcomes").len(),
+            1,
+            "{name}: {watched}"
+        );
+        assert_eq!(world.paid_to(to), [AMOUNT], "{name}: paid once");
+    } else {
+        if want.last() != Some(&"broadcast") {
+            want.push("broadcast");
+        }
+        assert_eq!(attempts[0]["sent"], true, "{name}: sent");
+        assert!(mempool.contains(&signed.txid), "{name}: on the network");
+        let once = usize::from(!(*found == Found::InFlight && *newest == Some("broadcast")));
+        assert_eq!(handed, once, "{name}: broadcasts handed to the node");
+    }
+    assert_eq!(
+        results(&attempts[0]),
+        want,
+        "{name}: one record per result change"
+    );
+}
+
+#[tokio::test]
+async fn each_result_and_status_acts_as_the_table_says() {
+    let world = World::with(&[("FBX_WITHDRAWAL_BURST", "20")]).await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut service = world.service_through(Holder::random(), &node).await;
+    let mut cells = Vec::new();
+    for newest in [None, Some("broadcast"), Some("refused"), Some("unknown")] {
+        for found in [Found::Final, Found::InFlight, Found::NotSent] {
+            cells.push((newest, found));
+        }
+    }
+    let count = u64::try_from(cells.len()).expect("a count");
+    let (user, _) = world.funded_coins(&mut service, count).await;
+    world.server.may_withdraw(&user).await;
+    let made = journal_cells(&world, &mut service, &user, &cells).await;
     let send = |signed: &Signed| {
         let _: String = world
             .chain
@@ -1042,10 +1093,9 @@ async fn each_result_and_status_acts_as_the_table_says() {
     world.chain.settle();
     tick_until(&mut service, "every cell acted on", async || {
         for (_, found, id, _, _) in &made {
-            let attempts = world.attempts(*id).await;
             let done = match found {
                 Found::Final => world.state(*id).await.as_deref() == Some("completed"),
-                Found::InFlight | Found::NotSent => attempts[0]["sent"] == true,
+                Found::InFlight | Found::NotSent => world.attempts(*id).await[0]["sent"] == true,
             };
             if !done {
                 return false;
@@ -1056,43 +1106,8 @@ async fn each_result_and_status_acts_as_the_table_says() {
     .await;
     ticks(&mut service, 3).await;
     let mempool = world.chain.mempool();
-    for (newest, found, id, signed, to) in &made {
-        let cell = format!("{newest:?} {found:?}");
-        let watched = world.watched(*id).await.expect("the cell's withdrawal");
-        let attempts = watched["attempts"].as_array().expect("attempts");
-        assert_eq!(attempts.len(), 1, "{cell}: nothing is planned: {watched}");
-        let mut want: Vec<&str> = newest.iter().copied().collect();
-        let handed = broadcasts_of(&node, &signed.tx);
-        match found {
-            Found::Final => {
-                assert_eq!(watched["state"], "completed", "{cell}: completed");
-                assert_eq!(attempts[0]["sent"], false, "{cell}: completed with no sent");
-                assert_eq!(handed, 0, "{cell}: a final attempt is not broadcast");
-                assert_eq!(
-                    watched["outcomes"].as_array().expect("outcomes").len(),
-                    1,
-                    "{cell}: {watched}"
-                );
-            }
-            Found::InFlight | Found::NotSent => {
-                if want.last() != Some(&"broadcast") {
-                    want.push("broadcast");
-                }
-                assert_eq!(attempts[0]["sent"], true, "{cell}: sent");
-                assert!(mempool.contains(&signed.txid), "{cell}: on the network");
-                let once =
-                    usize::from(!(*found == Found::InFlight && *newest == Some("broadcast")));
-                assert_eq!(handed, once, "{cell}: broadcasts handed to the node");
-            }
-        }
-        assert_eq!(
-            results(&attempts[0]),
-            want,
-            "{cell}: one record per result change"
-        );
-        if *found == Found::Final {
-            assert_eq!(world.paid_to(to), [AMOUNT], "{cell}: paid once");
-        }
+    for cell in &made {
+        assert_cell(&world, &node, &mempool, cell).await;
     }
 }
 

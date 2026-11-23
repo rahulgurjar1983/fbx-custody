@@ -1100,9 +1100,9 @@ impl Loser {
             .await
             .expect("a port");
         let port = listener.local_addr().expect("an address").port();
-        let lose = Arc::new(std::sync::Mutex::new(None::<String>));
-        let lost = Arc::new(AtomicUsize::new(0));
-        let (losing, counting) = (Arc::clone(&lose), Arc::clone(&lost));
+        let rule = Arc::new(std::sync::Mutex::new(None::<String>));
+        let count = Arc::new(AtomicUsize::new(0));
+        let (losing, counting) = (Arc::clone(&rule), Arc::clone(&count));
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let acceptor = acceptor.clone();
@@ -1157,7 +1157,11 @@ impl Loser {
                 });
             }
         });
-        Self { port, lose, lost }
+        Self {
+            port,
+            lose: rule,
+            lost: count,
+        }
     }
 
     /// Loses the answer to the next request to `path`, once the exchange has answered it.
