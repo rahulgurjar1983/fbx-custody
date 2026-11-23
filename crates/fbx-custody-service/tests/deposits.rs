@@ -328,3 +328,120 @@ async fn a_woken_service_makes_no_fenced_call() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn deposits_credit_once() {
+    let world = World::new().await;
+    let mut service = world.service().await;
+    let (user, address) = with_address(&world, &mut service).await;
+    let txid = world.chain.pay(&address, PAID);
+    world.chain.mine(5);
+    for _ in 0..3 {
+        service.tick().await;
+    }
+    assert_eq!(
+        world.dispositions().await,
+        Vec::<Value>::new(),
+        "at 5 confirmations"
+    );
+    assert_eq!(user.btc().await, "0");
+    world.chain.mine(1);
+    let (_, height) = world.block_of(&txid);
+    tick_until(
+        &mut service,
+        "the credit and the cursor past it",
+        async || world.cursor().await.is_some_and(|c| c >= height),
+    )
+    .await;
+    for _ in 0..3 {
+        service.tick().await;
+    }
+    let dispositions = world.dispositions().await;
+    assert_eq!(dispositions.len(), 1, "{dispositions:?}");
+    assert_eq!(
+        (
+            &dispositions[0]["kind"],
+            &dispositions[0]["occurrence"],
+            &dispositions[0]["live"],
+            &dispositions[0]["identity"]["txid"],
+            &dispositions[0]["identity"]["amount"],
+        ),
+        (
+            &json!("credited"),
+            &json!(1),
+            &json!(true),
+            &json!(txid),
+            &json!(PAID.to_string()),
+        )
+    );
+    assert_eq!(user.btc().await, PAID.to_string(), "credited once");
+    assert_eq!(
+        deposits_of(&user.deposits().await),
+        [("credited".to_owned(), height, txid)]
+    );
+}
+
+#[tokio::test]
+async fn a_kill_between_credit_and_cursor_credits_once() {
+    let world = World::new().await;
+    let mut first = world.service().await;
+    let (user, address) = with_address(&world, &mut first).await;
+    let before = world
+        .cursor()
+        .await
+        .expect("the first service moved the cursor");
+    let txid = world.chain.pay(&address, PAID);
+    world.chain.mine(6);
+    let (_, height) = world.block_of(&txid);
+    assert!(before < height);
+    drop(first);
+    let mut killed = world.service().await;
+    take_over(&mut killed).await;
+    let reports = killed.pass().await;
+    assert_eq!(
+        reports.iter().map(|r| &r.end).collect::<Vec<_>>(),
+        [&End::NewGeneration],
+        "a new process's first gate check notes the generation and ends the pass: {reports:?}"
+    );
+    assert_eq!(
+        user.btc().await,
+        PAID.to_string(),
+        "credited before the kill"
+    );
+    assert_eq!(
+        world.cursor().await,
+        Some(before),
+        "the cursor did not move"
+    );
+    drop(killed);
+    let mut next = world.service().await;
+    take_over(&mut next).await;
+    tick_until(&mut next, "the cursor past the deposit", async || {
+        world.cursor().await.is_some_and(|c| c >= height)
+    })
+    .await;
+    assert_eq!(user.btc().await, PAID.to_string(), "credited once");
+    assert_eq!(
+        deposits_of(&user.deposits().await),
+        [("credited".to_owned(), height, txid)]
+    );
+    assert_eq!(world.dispositions().await.len(), 1);
+}
+
+#[tokio::test]
+async fn pending_deposits_are_shown() {
+    let world = World::new().await;
+    let mut service = world.service().await;
+    let (user, address) = with_address(&world, &mut service).await;
+    let txid = world.chain.pay(&address, PAID);
+    world.chain.mine(2);
+    tick_until(&mut service, "the pending deposit", async || {
+        user.deposits().await["pending"]
+            .as_array()
+            .expect("pending")
+            .iter()
+            .any(|p| p["txid"] == txid.as_str() && p["confirmations"] == 2)
+    })
+    .await;
+    assert_eq!(user.btc().await, "0", "pending is shown, never credited");
+}
