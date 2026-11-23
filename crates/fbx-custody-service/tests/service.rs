@@ -9,7 +9,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::Stdio;
 use std::time::Duration;
 
-use common::{Authority, Pki, Proxy, REGTEST, Redirector, Server, owner_file, poll};
+use common::{Answerer, Authority, Pki, Proxy, REGTEST, Redirector, Server, owner_file, poll};
 use fbx_custody_service::{
     AssetLimits, Gate, Generation, Holder, Journal, JournalRail, Lease, MarketLimits, Position,
     Renewal, SystemClock, TICK, TestClock, Verdict,
@@ -140,16 +140,31 @@ impl Running {
         said
     }
 
-    /// Every stdout line the service says during `window`.
+    /// Every stdout line the service says during `window`, through which it must keep running:
+    /// a closed stdout before the window ends, or an exit by its end, fails the test.
     async fn during(&mut self, window: Duration) -> Vec<String> {
         let mut said = Vec::new();
-        let _ = tokio::time::timeout(window, async {
+        let closed = tokio::time::timeout(window, async {
             while let Some(line) = self.lines.next_line().await.expect("stdout") {
                 said.push(line);
             }
         })
-        .await;
+        .await
+        .is_ok();
+        let exit = self.child.try_wait().expect("the service's state");
+        assert!(
+            !closed && exit.is_none(),
+            "the service stopped within {window:?} (stdout closed: {closed}, exit: {exit:?}); it said {said:?}"
+        );
         said
+    }
+
+    /// Stops the service and gives what it wrote to stderr.
+    async fn stop(mut self) -> String {
+        self.child.kill().await.expect("the service stops");
+        let mut text = String::new();
+        self.stderr.read_to_string(&mut text).await.expect("stderr");
+        text
     }
 }
 
@@ -604,4 +619,77 @@ async fn a_lost_exchange_makes_the_binary_say_lease_lost() {
         !after.iter().any(|line| line == "lease held"),
         "with no exchange the binary never says it holds the lease again: {after:?}"
     );
+}
+
+#[tokio::test]
+async fn a_journal_answer_without_both_limits_and_markets_is_refused() {
+    let pki = Pki::new();
+    let limits = serde_json::json!({"BTC": {"ceiling": "2100000000000000", "day": "5000000", "exchange_day": null, "net": null}});
+    let markets = serde_json::json!({"BTC-USDT": {"max_lots": 10_000, "max_open": 200, "max_price": 10_000_000_000_u64, "max_value": "1000000000000", "min_price": 1}});
+    let null = serde_json::Value::Null;
+    let answer = |limits: Option<&serde_json::Value>, markets: Option<&serde_json::Value>| {
+        let mut body = serde_json::json!({
+            "launch": "ab".repeat(32),
+            "mainnet": false,
+            "rails": [{"minimum": "10000", "rail": "BTC/bitcoin-regtest", "token": null}],
+        });
+        if let Some(limits) = limits {
+            body["limits"] = limits.clone();
+        }
+        if let Some(markets) = markets {
+            body["markets"] = markets.clone();
+        }
+        body.to_string()
+    };
+    for (limits, markets, why) in [
+        (Some(&null), Some(&null), "both null"),
+        (Some(&limits), Some(&markets), "both given"),
+    ] {
+        let server = Answerer::start(&pki, answer(limits, markets)).await;
+        let journal = pki.client_of(server.port).journal(LEASE).await;
+        assert!(journal.is_ok(), "{why} decodes: {journal:?}");
+    }
+    let refused = [
+        (None, Some(&null), "limits missing"),
+        (Some(&null), None, "markets missing"),
+        (None, None, "both missing"),
+        (Some(&limits), Some(&null), "only limits given"),
+        (Some(&null), Some(&markets), "only markets given"),
+        (None, Some(&markets), "limits missing, markets given"),
+        (Some(&limits), None, "limits given, markets missing"),
+    ];
+    let mut runs = Vec::new();
+    for (limits, markets, why) in refused {
+        let server = Answerer::start(&pki, answer(limits, markets)).await;
+        let journal = pki.client_of(server.port).journal(LEASE).await;
+        assert!(
+            matches!(journal, Err(fbx_custody_service::CallError::Decode(_))),
+            "{why}: the answer does not decode: {journal:?}"
+        );
+        let service = Service::new(&pki, server.port);
+        runs.push(tokio::spawn(async move {
+            let Service {
+                dir: _dir,
+                settings,
+            } = service;
+            let mut running = Service::spawn(&settings);
+            let said = running.during(TICK.saturating_mul(2)).await;
+            let stderr = running.stop().await;
+            (why, said, stderr)
+        }));
+    }
+    for run in runs {
+        let (why, said, stderr) = run.await.expect("a run");
+        assert_eq!(
+            said,
+            Vec::<String>::new(),
+            "{why}: the binary never reaches its lease loop; stderr: {stderr}"
+        );
+        assert!(
+            stderr.starts_with(
+                "fbx-custody-service: waiting for the exchange: the answer does not decode: "
+            ),
+            "{why}: the binary keeps waiting for a journal answer that decodes: {stderr}"
+        );
+    }
 }

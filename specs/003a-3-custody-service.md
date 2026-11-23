@@ -829,6 +829,15 @@ start check and reaches its lease loop.
   unknown fields, as the exchange's wire form does. No rule of slice 1 reads them; the pilot's
   deploy check (1z section 5) and later slices do. The rails check is unchanged: a rail of
   `FBX_CUSTODY_RAILS` the journal does not have stops the start, exit 2.
+- **Both keys or the answer is refused** (review of part b). The answer must carry both `limits`
+  and `markets`, and they are both `null` or both given: a missing key, or only one of them given,
+  does not decode, as any malformed journal answer does, so the binary keeps waiting for the
+  exchange and never reaches its lease loop. The pinned exchange always sends both keys
+  (`journal_answer`, `crates/fbx-api/src/internal_protocol.rs:1726`).
+- **Values are validated at the point a later slice first uses them.** The parser checks no decimal
+  syntax, bound or asset and market name: no rule of slice 1 reads them, the exchange owns the
+  rules and refuses bad terms at launch (plan 1z), and a second copy of those rules here would
+  drift.
 - **The binary** needs no change: the tests run it as it is.
 - **Build or buy.** Nothing new is hand-rolled: the terms file and the answer are fbx-exchange's
   own forms (plan 1z), written with `serde_json` and decoded with serde's derive.
@@ -843,7 +852,11 @@ start check and reaches its lease loop.
   binary's first word is `lease held`.
 - `a_lost_exchange_makes_the_binary_say_lease_lost`: held, then the exchange killed: the binary
   says `lease lost` within three ticks, and nothing more in the three ticks after (never `lease
-  held`).
+  held`), and the binary is still running through those three ticks and at their end.
+- `a_journal_answer_without_both_limits_and_markets_is_refused`: a TLS server the client trusts
+  answers the pinned form with a key missing, or with only one of the two given: the client's
+  `journal` is a decode error, and the binary, given the answer's own launch hash and rail, says
+  nothing on stdout (no lease loop) and keeps waiting; both `null` and both given decode.
 
 The tests commit holds the new types with `limits` and `markets` skipped by the decoder (always
 `None`), so the tests build and fail at their assertions, as fbx-exchange plan 1z's stub did; the
