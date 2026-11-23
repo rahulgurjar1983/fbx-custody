@@ -1,4 +1,4 @@
-//! The custody service's slice 3 (spec 3a-3 section 9, rows 5 (the broadcast), 11 to 14):
+//! The custody service's slice 3 (spec 3a-3 section 9, rows 5 (the broadcast), 11 to 15):
 //! withdrawals through the ten points of 6d on a test journal, a stop after each, against a real
 //! fbx-exchange
 //! server at the pinned commit (`check/exchange.sh`) and a real Bitcoin Core 30.2 on regtest
@@ -13,11 +13,11 @@ use std::time::Duration;
 
 use chain::Chain;
 use chain::proxy::{Proxy as NodeProxy, Step as NodeStep};
-use common::{Pki, REGTEST, Server, User, owner_file};
-use fbx_custody_api::{Custody, CustodyWrite};
+use common::{Loser, Pki, REGTEST, Server, User, owner_file};
+use fbx_custody_api::{Address, AttemptKind, Broadcast, Custody, CustodyWrite, Signed};
 use fbx_custody_node::BitcoinNode;
 use fbx_custody_service::pass::{End, Page, Point, Rail, Report, Service};
-use fbx_custody_service::{Exchange, Holder, Lease, SystemClock, TICK};
+use fbx_custody_service::{Exchange, Fenced, Holder, Lease, SystemClock, TICK};
 use serde_json::{Value, json};
 
 const RAIL: &str = "BTC/bitcoin-regtest";
@@ -163,6 +163,12 @@ impl World {
 
     /// A funded account: its address journaled, a deposit of `FUNDS` final and credited.
     async fn funded(&self, service: &mut Custodian) -> (User, String) {
+        self.funded_coins(service, 1).await
+    }
+
+    /// A funded account as [`World::funded`] makes one, from `coins` deposits of `FUNDS` each,
+    /// so that the wallet holds that many final coins.
+    async fn funded_coins(&self, service: &mut Custodian, coins: u64) -> (User, String) {
         let user = self.server.user().await;
         user.open().await;
         assert_eq!(
@@ -175,10 +181,12 @@ impl World {
         })
         .await;
         let address = user.address().await.expect("an address");
-        self.chain.pay(&address, FUNDS);
+        for _ in 0..coins {
+            self.chain.pay(&address, FUNDS);
+        }
         self.chain.mine(6);
         tick_until(service, "the funding credit", async || {
-            user.btc().await == FUNDS.to_string()
+            user.btc().await == (coins * FUNDS).to_string()
         })
         .await;
         (user, address)
@@ -833,4 +841,558 @@ async fn a_killed_binary_resumes_and_pays_once() {
     assert_eq!(results(&attempts[0]), ["broadcast"]);
     assert_eq!(world.paid_to(&to), [AMOUNT], "paid exactly once");
     assert_eq!(user.btc().await, (FUNDS - AMOUNT).to_string());
+}
+
+/// The fenced identity `service` writes under now.
+fn fenced(service: &Custodian) -> Fenced {
+    Fenced {
+        holder: service.lease().holder(),
+        token: service.lease().holding().expect("the lease is held").token,
+    }
+}
+
+/// How often the service handed the node exactly the bytes `tx`.
+fn broadcasts_of(node: &NodeProxy, tx: &str) -> usize {
+    node.events()
+        .iter()
+        .filter(|e| {
+            e.method == "sendrawtransaction" && e.step == NodeStep::Arrived && e.params[0] == tx
+        })
+        .count()
+}
+
+/// Ticks `service` `n` times and gives every report.
+async fn ticks(service: &mut Custodian, n: usize) -> Vec<Report> {
+    let mut all = Vec::new();
+    for _ in 0..n {
+        all.extend(service.tick().await);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    all
+}
+
+fn pages_of(reports: &[Report], cause: &str) -> usize {
+    pages(reports).iter().filter(|p| p.cause == cause).count()
+}
+
+/// The journaled attempt as the backend's [`Signed`].
+fn restored(backend: &BitcoinNode, id: u64, attempt: &Value) -> Signed {
+    backend
+        .restore(
+            &id.to_string(),
+            u32::try_from(attempt["attempt"].as_u64().expect("a number")).expect("in range"),
+            match attempt["kind"].as_str().expect("a kind") {
+                "send" => AttemptKind::Send,
+                "bump" => AttemptKind::Bump,
+                _ => AttemptKind::Cancel,
+            },
+            attempt["tx"].as_str().expect("bytes"),
+            attempt["network_fee"]
+                .as_str()
+                .expect("a fee")
+                .parse()
+                .expect("a whole number"),
+            attempt["change"]
+                .as_u64()
+                .map(|c| u32::try_from(c).expect("an index")),
+        )
+        .expect("the journal's bytes decode")
+}
+
+/// A stranger's spend of every coin `attempt` spends, paying the miner and a fee `over` the
+/// attempt's: the wallet's keys sign it outside the service, and it waits in the mempool, so the
+/// node refuses the attempt's bytes (an insufficient fee to replace it) while no final spend
+/// makes the attempt `Dead`.
+fn stranger(world: &World, attempt: &Value, over: u64) -> String {
+    let coins = spent_by(world, &attempt["tx"]);
+    let fbx = world.chain.fbx();
+    let held: u64 = coins
+        .iter()
+        .map(|c| chain::Chain::coin_value(&fbx, c))
+        .sum();
+    let fee: u64 = attempt["network_fee"]
+        .as_str()
+        .expect("a fee")
+        .parse::<u64>()
+        .expect("a whole number")
+        + over;
+    let ins: Vec<Value> = coins
+        .iter()
+        .map(|c| json!({"txid": c.txid, "vout": c.vout}))
+        .collect();
+    let to = world.chain.miner_address().to_string();
+    let raw: String = fbx
+        .call(
+            "createrawtransaction",
+            &[
+                json!(ins),
+                json!([{to: bitcoin::Amount::from_sat(held - fee).to_btc()}]),
+            ],
+        )
+        .expect("an unsigned spend");
+    let signed: Value = fbx
+        .call("signrawtransactionwithwallet", &[json!(raw)])
+        .expect("signed with the wallet's keys");
+    assert_eq!(signed["complete"], true, "{signed}");
+    let txid: String = world
+        .chain
+        .node
+        .client
+        .call("sendrawtransaction", &[signed["hex"].clone()])
+        .expect("the stranger's spend is in the mempool");
+    world.chain.settle();
+    txid
+}
+
+/// A withdrawal whose first service stopped right after `prepared` was journaled, then a
+/// stranger's spend of its coins in the mempool ([`stranger`]). Gives its id and attempt.
+async fn refused_setup(world: &World, holder: Holder) -> (u64, Value) {
+    let first_node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut first = world.service_through(holder, &first_node).await;
+    let (user, _) = world.funded(&mut first).await;
+    let (id, _) = world.withdraw(&user).await;
+    first.stop_after(Point::Prepared);
+    tick_until_stopped(&mut first, Point::Prepared).await;
+    drop(first);
+    let attempt = world.attempts(id).await[0].clone();
+    stranger(world, &attempt, 200);
+    (id, attempt)
+}
+
+/// Where a cell of the after-prepared table finds the attempt on the chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Found {
+    NotSent,
+    InFlight,
+    Final,
+}
+
+#[tokio::test]
+async fn each_result_and_status_acts_as_the_table_says() {
+    let world = World::with(&[("FBX_WITHDRAWAL_BURST", "20")]).await;
+    let holder = Holder::random();
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut service = world.service_through(holder, &node).await;
+    let mut cells = Vec::new();
+    for newest in [None, Some("broadcast"), Some("refused"), Some("unknown")] {
+        for found in [Found::Final, Found::InFlight, Found::NotSent] {
+            cells.push((newest, found));
+        }
+    }
+    let count = u64::try_from(cells.len()).expect("a count");
+    let (user, _) = world.funded_coins(&mut service, count).await;
+    world.server.may_withdraw(&user).await;
+    let backend = world.chain.backend().await;
+    let mut live = Vec::new();
+    let mut made = Vec::new();
+    for (n, &(newest, found)) in (1..).zip(&cells) {
+        let to = world.chain.miner_address().to_string();
+        let id = user.withdraw_with(&to, AMOUNT, n).await;
+        service.renew().await;
+        let terms = backend
+            .plan(&id.to_string(), 1, &Address::new(to.clone()), AMOUNT, &live)
+            .await
+            .expect("the cell's terms");
+        let signed = backend
+            .sign(&terms, &[], FEE_CAP)
+            .await
+            .expect("the cell's attempt");
+        live.extend(signed.inputs.iter().cloned());
+        let client = world.client();
+        client
+            .prepared(fenced(&service), id, &signed, TICK)
+            .await
+            .expect("the cell's prepared");
+        let answer = match newest {
+            None => None,
+            Some("broadcast") => Some(Broadcast::Broadcast),
+            Some("refused") => Some(Broadcast::Refused {
+                code: -26,
+                reason: "a refusal the cell starts from".to_owned(),
+            }),
+            Some(_) => Some(Broadcast::Unknown),
+        };
+        if let Some(answer) = answer {
+            client
+                .broadcast(fenced(&service), id, 1, &answer, TICK)
+                .await
+                .expect("the cell's newest result");
+        }
+        made.push((newest, found, id, signed, to));
+    }
+    let send = |signed: &Signed| {
+        let _: String = world
+            .chain
+            .node
+            .client
+            .call("sendrawtransaction", &[json!(signed.tx)])
+            .expect("the node takes the cell's bytes");
+    };
+    for (_, found, _, signed, _) in &made {
+        if *found == Found::Final {
+            send(signed);
+        }
+    }
+    world.chain.mine(6);
+    for (_, found, _, signed, _) in &made {
+        if *found == Found::InFlight {
+            send(signed);
+        }
+    }
+    world.chain.settle();
+    tick_until(&mut service, "every cell acted on", async || {
+        for (_, found, id, _, _) in &made {
+            let attempts = world.attempts(*id).await;
+            let done = match found {
+                Found::Final => world.state(*id).await.as_deref() == Some("completed"),
+                Found::InFlight | Found::NotSent => attempts[0]["sent"] == true,
+            };
+            if !done {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+    ticks(&mut service, 3).await;
+    let mempool = world.chain.mempool();
+    for (newest, found, id, signed, to) in &made {
+        let cell = format!("{newest:?} {found:?}");
+        let watched = world.watched(*id).await.expect("the cell's withdrawal");
+        let attempts = watched["attempts"].as_array().expect("attempts");
+        assert_eq!(attempts.len(), 1, "{cell}: nothing is planned: {watched}");
+        let mut want: Vec<&str> = newest.iter().copied().collect();
+        let handed = broadcasts_of(&node, &signed.tx);
+        match found {
+            Found::Final => {
+                assert_eq!(watched["state"], "completed", "{cell}: completed");
+                assert_eq!(attempts[0]["sent"], false, "{cell}: completed with no sent");
+                assert_eq!(handed, 0, "{cell}: a final attempt is not broadcast");
+                assert_eq!(
+                    watched["outcomes"].as_array().expect("outcomes").len(),
+                    1,
+                    "{cell}: {watched}"
+                );
+            }
+            Found::InFlight | Found::NotSent => {
+                if want.last() != Some(&"broadcast") {
+                    want.push("broadcast");
+                }
+                assert_eq!(attempts[0]["sent"], true, "{cell}: sent");
+                assert!(mempool.contains(&signed.txid), "{cell}: on the network");
+                let once =
+                    usize::from(!(*found == Found::InFlight && *newest == Some("broadcast")));
+                assert_eq!(handed, once, "{cell}: broadcasts handed to the node");
+            }
+        }
+        assert_eq!(
+            results(&attempts[0]),
+            want,
+            "{cell}: one record per result change"
+        );
+        if *found == Found::Final {
+            assert_eq!(world.paid_to(to), [AMOUNT], "{cell}: paid once");
+        }
+    }
+}
+
+#[tokio::test]
+async fn unknown_is_held() {
+    let world = World::new().await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut service = world.service_through(Holder::random(), &node).await;
+    let (user, _) = world.funded(&mut service).await;
+    node.drop_unanswered("sendrawtransaction");
+    let (id, to) = world.withdraw(&user).await;
+    tick_until(&mut service, "the lost broadcast recorded", async || {
+        world
+            .attempts(id)
+            .await
+            .first()
+            .is_some_and(|a| results(a) == ["unknown"])
+    })
+    .await;
+    let attempt = world.attempts(id).await[0].clone();
+    let tx = attempt["tx"].as_str().expect("bytes").to_owned();
+    let txid = attempt["txid"].as_str().expect("a txid").to_owned();
+    let handed = broadcasts_of(&node, &tx);
+    ticks(&mut service, 3).await;
+    world.chain.mine(6);
+    ticks(&mut service, 3).await;
+    let attempts = world.attempts(id).await;
+    assert_eq!(
+        attempts.len(),
+        1,
+        "nothing is planned while unknown: {attempts:?}"
+    );
+    assert_eq!(
+        results(&attempts[0]),
+        ["unknown"],
+        "one record for the repeated unknown"
+    );
+    assert_eq!(attempts[0]["sent"], false);
+    assert!(!world.chain.mempool().contains(&txid));
+    assert!(
+        broadcasts_of(&node, &tx) >= handed + 6,
+        "the same bytes go again each pass while unknown"
+    );
+    assert_eq!(
+        node.count("sendrawtransaction", NodeStep::Arrived),
+        broadcasts_of(&node, &tx),
+        "no other bytes are broadcast"
+    );
+    node.forward("sendrawtransaction");
+    node.lose_answer("sendrawtransaction");
+    tick_until(&mut service, "sent once status finds it", async || {
+        world.attempts(id).await[0]["sent"] == true
+    })
+    .await;
+    assert!(node.count("sendrawtransaction", NodeStep::Lost) >= 1);
+    assert!(world.chain.mempool().contains(&txid), "the node has it");
+    assert_eq!(
+        results(&world.attempts(id).await[0]),
+        ["unknown"],
+        "a lost answer is unknown again, the same as the newest"
+    );
+    node.forward("sendrawtransaction");
+    world.chain.mine(6);
+    tick_until(&mut service, "the completion", async || {
+        world.state(id).await.as_deref() == Some("completed")
+    })
+    .await;
+    assert_eq!(world.paid_to(&to), [AMOUNT], "paid exactly once");
+    assert_eq!(user.btc().await, (FUNDS - AMOUNT).to_string());
+}
+
+#[tokio::test]
+async fn refused_is_retried() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let (id, attempt) = refused_setup(&world, holder).await;
+    let tx = attempt["tx"].as_str().expect("bytes").to_owned();
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut next = world.service_through(holder, &node).await;
+    let reports = tick_until(&mut next, "the refusal recorded", async || {
+        results(&world.attempts(id).await[0]) == ["refused"]
+    })
+    .await;
+    assert_eq!(pages_of(&reports, "refused"), 1, "the first refusal pages");
+    let reports = ticks(&mut next, 3).await;
+    assert_eq!(
+        broadcasts_of(&node, &tx),
+        1,
+        "no second broadcast at the same block"
+    );
+    assert_eq!(pages_of(&reports, "refused"), 0);
+    for block in 1..=3 {
+        world.chain.mine_empty(1);
+        let reports = ticks(&mut next, 3).await;
+        assert_eq!(
+            broadcasts_of(&node, &tx),
+            1 + block,
+            "the same bytes once at each new block"
+        );
+        assert_eq!(
+            pages_of(&reports, "refused"),
+            1,
+            "a page at each new block of refusals"
+        );
+        let attempts = world.attempts(id).await;
+        assert_eq!(
+            results(&attempts[0]),
+            ["refused"],
+            "one record per result change"
+        );
+        assert_eq!(attempts.len(), 1, "no give-up before 6 blocks of refusals");
+    }
+    assert_eq!(
+        node.count("sendrawtransaction", NodeStep::Arrived),
+        broadcasts_of(&node, &tx),
+        "only the journal's bytes are broadcast"
+    );
+}
+
+#[tokio::test]
+async fn a_lost_result_answer_writes_one_record() {
+    let world = World::new().await;
+    let loser = Loser::start(&world.pki, world.server.custody_port).await;
+    let mut service = World::custodian(
+        world.pki.client_of(loser.port),
+        Holder::random(),
+        world.chain.backend().await,
+    );
+    let (user, _) = world.funded(&mut service).await;
+    let (id, to) = world.withdraw(&user).await;
+    loser.lose_next("/internal/v1/broadcast");
+    let reports = tick_until(&mut service, "the attempt sent", async || {
+        world
+            .attempts(id)
+            .await
+            .first()
+            .is_some_and(|a| a["sent"] == true)
+    })
+    .await;
+    assert_eq!(loser.lost(), 1, "one broadcast answer was lost");
+    assert!(
+        reports.iter().any(|r| matches!(
+            &r.end,
+            End::Failed {
+                step: fbx_custody_service::pass::Step::Withdrawals,
+                ..
+            }
+        )),
+        "the pass with the lost answer ended: {reports:?}"
+    );
+    world.chain.mine(6);
+    tick_until(&mut service, "the completion", async || {
+        world.state(id).await.as_deref() == Some("completed")
+    })
+    .await;
+    ticks(&mut service, 3).await;
+    assert_eq!(
+        results(&world.attempts(id).await[0]),
+        ["broadcast"],
+        "the lost answer's record is the only one"
+    );
+    assert_eq!(world.paid_to(&to), [AMOUNT], "paid exactly once");
+    killed(Kill::After(Point::Broadcast)).await;
+}
+
+#[tokio::test]
+async fn an_older_final_attempt_completes_without_sent() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let first_node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut first = world.service_through(holder, &first_node).await;
+    let (user, _) = world.funded(&mut first).await;
+    let (id, to) = world.withdraw(&user).await;
+    first.stop_after(Point::Sent);
+    tick_until_stopped(&mut first, Point::Sent).await;
+    let one = world.attempts(id).await[0].clone();
+    let backend = world.chain.backend().await;
+    let bump = backend
+        .bump(&restored(&backend, id, &one), 2)
+        .await
+        .expect("a replacement, signed and not sent");
+    first.renew().await;
+    world
+        .client()
+        .prepared(fenced(&first), id, &bump, TICK)
+        .await
+        .expect("1c takes a next attempt from in_flight");
+    drop(first);
+    world.chain.mine(6);
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut next = world.service_through(holder, &node).await;
+    tick_until(&mut next, "the completion", async || {
+        world.state(id).await.as_deref() == Some("completed")
+    })
+    .await;
+    ticks(&mut next, 3).await;
+    let watched = world.watched(id).await.expect("the withdrawal");
+    let attempts = watched["attempts"].as_array().expect("attempts");
+    assert_eq!(attempts.len(), 2, "{watched}");
+    assert_eq!(attempts[1]["sent"], false, "the newer attempt gets no sent");
+    assert_eq!(results(&attempts[1]), Vec::<String>::new());
+    assert_eq!(
+        broadcasts_of(&node, &bump.tx),
+        0,
+        "the newer attempt is not broadcast"
+    );
+    let outcomes = watched["outcomes"].as_array().expect("outcomes");
+    assert_eq!(outcomes.len(), 1, "{watched}");
+    assert_eq!(
+        outcomes[0]["attempt"], 1,
+        "the older final attempt completes"
+    );
+    assert_eq!(world.paid_to(&to), [AMOUNT], "paid exactly once");
+}
+
+#[tokio::test]
+async fn refused_unknown_refused_gives_up() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let (id, attempt) = refused_setup(&world, holder).await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut next = world.service_through(holder, &node).await;
+    tick_until(&mut next, "refused", async || {
+        results(&world.attempts(id).await[0]) == ["refused"]
+    })
+    .await;
+    node.drop_unanswered("sendrawtransaction");
+    world.chain.mine_empty(1);
+    tick_until(&mut next, "refused, unknown", async || {
+        results(&world.attempts(id).await[0]) == ["refused", "unknown"]
+    })
+    .await;
+    ticks(&mut next, 3).await;
+    assert_eq!(
+        results(&world.attempts(id).await[0]),
+        ["refused", "unknown"]
+    );
+    node.forward("sendrawtransaction");
+    tick_until(&mut next, "refused, unknown, refused", async || {
+        results(&world.attempts(id).await[0]) == ["refused", "unknown", "refused"]
+    })
+    .await;
+    for _ in 0..4 {
+        assert_eq!(
+            world.attempts(id).await.len(),
+            1,
+            "no give-up before the sixth block of refusals"
+        );
+        world.chain.mine_empty(1);
+        ticks(&mut next, 2).await;
+    }
+    tick_until(&mut next, "the give-up cancel", async || {
+        world.attempts(id).await.len() == 2
+    })
+    .await;
+    tick_until(&mut next, "the cancel sent", async || {
+        world.attempts(id).await[1]["sent"] == true
+    })
+    .await;
+    let attempts = world.attempts(id).await;
+    assert_eq!(
+        results(&attempts[0]),
+        ["refused", "unknown", "refused"],
+        "one record per result change"
+    );
+    let cancel = &attempts[1];
+    assert_eq!(
+        (cancel["attempt"].clone(), cancel["kind"].clone()),
+        (json!(2), json!("cancel"))
+    );
+    assert_eq!(results(cancel), ["broadcast"]);
+    assert_eq!(
+        spent_by(&world, &cancel["tx"]),
+        spent_by(&world, &attempt["tx"]),
+        "the cancel spends the refused attempt's coins"
+    );
+    let house = world
+        .chain
+        .backend()
+        .await
+        .house()
+        .await
+        .expect("the house");
+    let decoded: Value = world
+        .chain
+        .fbx()
+        .call("decoderawtransaction", &[cancel["tx"].clone()])
+        .expect("the cancel decodes");
+    let outs = decoded["vout"].as_array().expect("outputs");
+    assert_eq!(outs.len(), 1, "{decoded}");
+    assert_eq!(
+        outs[0]["scriptPubKey"]["address"],
+        house.as_str(),
+        "the cancel pays the house"
+    );
+    assert!(
+        world
+            .chain
+            .mempool()
+            .contains(&cancel["txid"].as_str().expect("a txid").to_owned()),
+        "the cancel replaced the stranger's spend"
+    );
 }

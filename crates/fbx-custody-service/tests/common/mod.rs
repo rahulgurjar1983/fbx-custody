@@ -1009,3 +1009,164 @@ impl Answerer {
         Self { port }
     }
 }
+
+/// A pass-through HTTP proxy in front of the exchange's custody listener (spec 3a-3 section 9). It
+/// takes the service's TLS with the exchange's own certificate, sends each request on unchanged
+/// under the service's client certificate, and passes the exchange's answer back. Once told, it
+/// lets the exchange answer the next request to one path and loses that answer: the record is
+/// written, and the service never hears of it.
+pub struct Loser {
+    pub port: u16,
+    lose: Arc<std::sync::Mutex<Option<String>>>,
+    lost: Arc<AtomicUsize>,
+}
+
+struct Request {
+    method: String,
+    target: String,
+    body: Vec<u8>,
+}
+
+async fn request_of<S: tokio::io::AsyncRead + Unpin>(tls: &mut S) -> Option<Request> {
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 4096];
+    let end = loop {
+        if let Some(at) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+            break at + 4;
+        }
+        match tls.read(&mut buffer).await {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => request.extend_from_slice(&buffer[..n]),
+        }
+    };
+    let head = String::from_utf8_lossy(&request[..end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let mut first = lines.next()?.split_whitespace();
+    let method = first.next()?.to_owned();
+    let target = first.next()?.to_owned();
+    let mut length = 0usize;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse().expect("a length");
+        }
+    }
+    let mut body = request[end..].to_vec();
+    while body.len() < length {
+        match tls.read(&mut buffer).await {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => body.extend_from_slice(&buffer[..n]),
+        }
+    }
+    Some(Request {
+        method,
+        target,
+        body,
+    })
+}
+
+impl Loser {
+    pub async fn start(pki: &Pki, exchange: u16) -> Self {
+        let (cert, key) = pki.server.der();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .expect("a server config");
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let mut store = rustls::RootCertStore::empty();
+        for root in roots(&pki.server_ca.pem) {
+            store.add(root).expect("a root");
+        }
+        let (cert, key) = pki.client.der();
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .with_root_certificates(store)
+        .with_client_auth_cert(vec![cert], key)
+        .expect("a client identity");
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .tls_backend_preconfigured(tls)
+            .build()
+            .expect("a client");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a port");
+        let port = listener.local_addr().expect("an address").port();
+        let lose = Arc::new(std::sync::Mutex::new(None::<String>));
+        let lost = Arc::new(AtomicUsize::new(0));
+        let (losing, counting) = (Arc::clone(&lose), Arc::clone(&lost));
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                let http = http.clone();
+                let losing = Arc::clone(&losing);
+                let counting = Arc::clone(&counting);
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let Some(request) = request_of(&mut tls).await else {
+                        return;
+                    };
+                    let answer = http
+                        .request(
+                            reqwest::Method::from_bytes(request.method.as_bytes())
+                                .expect("a method"),
+                            format!("https://localhost:{exchange}{}", request.target),
+                        )
+                        .header("content-type", "application/json")
+                        .body(request.body)
+                        .send()
+                        .await
+                        .expect("the exchange answers");
+                    let status = answer.status();
+                    let bytes = answer.bytes().await.expect("the exchange's answer");
+                    let path = request.target.split('?').next().unwrap_or_default();
+                    let lost_now = {
+                        let mut lose = losing.lock().expect("the proxy state");
+                        if lose.as_deref() == Some(path) {
+                            *lose = None;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if lost_now {
+                        counting.fetch_add(1, Ordering::SeqCst);
+                        return;
+                    }
+                    let head = format!(
+                        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        status.as_u16(),
+                        status.canonical_reason().unwrap_or("Status"),
+                        bytes.len()
+                    );
+                    if tls.write_all(head.as_bytes()).await.is_ok()
+                        && tls.write_all(&bytes).await.is_ok()
+                    {
+                        let _ = tls.shutdown().await;
+                    }
+                });
+            }
+        });
+        Self { port, lose, lost }
+    }
+
+    /// Loses the answer to the next request to `path`, once the exchange has answered it.
+    pub fn lose_next(&self, path: &str) {
+        *self.lose.lock().expect("the proxy state") = Some(path.to_owned());
+    }
+
+    /// The answers lost so far.
+    pub fn lost(&self) -> usize {
+        self.lost.load(Ordering::SeqCst)
+    }
+}

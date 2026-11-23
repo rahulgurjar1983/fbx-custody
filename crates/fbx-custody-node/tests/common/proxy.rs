@@ -1,7 +1,8 @@
 //! The node RPC proxy (spec 3a-3 section 9): a pass-through HTTP proxy in front of a real
 //! bitcoind's RPC port. It forwards every request to bitcoind unchanged and decides nothing; a test
-//! can hold a named method until it releases it or lets one request of it through, or drop it
-//! unanswered, and wait for each request to arrive or be answered. One hook changes an answer:
+//! can hold a named method until it releases it or lets one request of it through, drop it
+//! unanswered before bitcoind sees it, or let bitcoind answer it and lose the answer, and wait for
+//! each request to arrive or be answered. One hook changes an answer:
 //! `mark_incomplete` sets `completed` false in the next real answer of a method, as Core's answer
 //! for an aborted `scanblocks` reads.
 
@@ -22,6 +23,7 @@ pub enum Step {
     Arrived,
     Answered,
     Dropped,
+    Lost,
 }
 
 #[derive(Debug, Clone)]
@@ -38,6 +40,7 @@ struct State {
     held: BTreeSet<String>,
     turns: BTreeMap<String, usize>,
     dropped: BTreeSet<String>,
+    lost: BTreeSet<String>,
     incomplete: BTreeSet<String>,
 }
 
@@ -178,13 +181,19 @@ impl Proxy {
             .insert(method.to_owned());
     }
 
-    pub fn forward(&self, method: &str) {
+    pub fn lose_answer(&self, method: &str) {
         self.shared
             .state
             .lock()
             .expect("the proxy state")
-            .dropped
-            .remove(method);
+            .lost
+            .insert(method.to_owned());
+    }
+
+    pub fn forward(&self, method: &str) {
+        let mut state = self.shared.state.lock().expect("the proxy state");
+        state.dropped.remove(method);
+        state.lost.remove(method);
     }
 
     pub fn count(&self, method: &str, step: Step) -> usize {
@@ -287,6 +296,16 @@ async fn serve(stream: TcpStream, target: String, http: reqwest::Client, shared:
         let answer = forwarded.send().await.expect("bitcoind answers");
         let status = answer.status();
         let mut bytes = answer.bytes().await.expect("bitcoind's answer").to_vec();
+        if shared
+            .state
+            .lock()
+            .expect("the proxy state")
+            .lost
+            .contains(&method)
+        {
+            shared.record(&method, &params, Step::Lost);
+            return;
+        }
         if shared
             .state
             .lock()
