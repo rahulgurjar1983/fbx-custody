@@ -741,12 +741,53 @@ service not renewing for longer than the lease, which the exchange measures on i
   stop` now fails unless that folder is gone after the exchange's own `test_env.sh stop`.
 
 **CI.** The `check` job reads fbx-exchange over SSH with a read-only deploy key, the secret
-`FBX_EXCHANGE_DEPLOY_KEY` (the owner makes the key and the secret). One step fails if the secret is
-empty, writes it to an owner-only file under `$RUNNER_TEMP`, pins GitHub's published ed25519 host
-key, runs `check/exchange.sh` with `GIT_SSH_COMMAND` set to that key alone (`IdentitiesOnly`), puts
-its exports in the job's environment, and removes the key file, never printing it. A step under
-`if: always()` runs `check/exchange.sh stop`. The runner needs docker and the pinned MinIO at
-`~/.local/bin/minio`, and unprivileged user and time namespaces.
+`FBX_EXCHANGE_DEPLOY_KEY` (the owner makes the key and the secret). Review round 3 changed how
+(below): the secret is in one step's environment, the step that only fetches, and no key file is
+ever written. A step under `if: always()` runs `check/exchange.sh stop`. The runner needs docker,
+OpenSSH's `ssh-agent` and `ssh-add`, the pinned MinIO at `~/.local/bin/minio`, and unprivileged
+user and time namespaces.
+
+**Review round 3 (2026-11-23), four changes:**
+
+- **Who can run code on the runner (standing precondition).** The runner is persistent, so a
+  secret on it is safe only while no fork pull request can run a workflow there. Checked on
+  2026-11-23, and to be checked again before any secret is added to this runner:
+  `gh api repos/rahulgurjar1983/fbx-custody -q '[.private,.allow_forking]'` gives `[true,false]`;
+  `gh api repos/rahulgurjar1983/fbx-custody/actions/permissions/fork-pr-workflows-private-repos`
+  gives `run_workflows_from_fork_pull_requests` false and `send_secrets_and_variables` false;
+  `gh api orgs/rahulgurjar1983 -q .members_can_fork_private_repositories` gives `false`. If any of
+  the three changes, the secret leaves this runner first.
+- **The secret reaches the fetch alone.** `check/exchange.sh fetch` only clones the pinned
+  commit; `check/exchange.sh` (build and start) then needs that clone, and unsets
+  `FBX_EXCHANGE_DEPLOY_KEY` before it builds or starts anything. In CI the secret is in the
+  environment of the one step whose whole `run` is `check/exchange.sh fetch`; build and start are
+  a later step that never sees it. `check/ci_jobs.py` fails a workflow with a secret anywhere but
+  in such a step's `env`: in the workflow's or a job's `env`, in a `with`, in `run` text, or in the
+  `env` of a step that runs anything else. Tests: `check/ci_jobs_selftest.py` plants each of
+  those; `check/exchange_selftest.sh` starts the exchange with a throwaway key in
+  `FBX_EXCHANGE_DEPLOY_KEY`, and the started MinIO's `/proc/<pid>/environ` holds neither that
+  name nor the key.
+- **No key file; an agent that dies with the step.** `fetch` pipes the key on stdin to
+  `ssh-agent -t 300 check/exchange.sh fetch-with-agent`; the inner command loads it with
+  `ssh-add -t 300 -`, makes `git clone` use only that agent's key and GitHub's pinned host key
+  (`ssh -F none -o IdentitiesOnly=yes -o IdentityFile=<the agent's public key> -o
+  IdentityAgent=$SSH_AUTH_SOCK -o UserKnownHostsFile=<pinned> -o StrictHostKeyChecking=yes`), and
+  kills the agent on exit. In this mode the agent exits when its command dies, so a hard kill of
+  the step leaves no key behind, and `-t 300` drops the key in any case. Searched on 2026-11-23:
+  "ssh-agent key lifetime stdin ssh-add GitHub Actions deploy key without file"; the known action,
+  `webfactory/ssh-agent`, keeps its agent for the rest of the job (later steps are meant to use
+  it) with no key lifetime, and is a third-party action, so the script uses OpenSSH itself. Spiked on 2026-11-23 (OpenSSH 9.6p1,
+  `custody-s1-r3-spike-agent.txt`): after `kill -KILL` of the command, the agent was gone 10 s
+  later; with those `ssh` options against `git@github.com` the only key offered was the agent's
+  (`explicit agent`). Tests, `check/exchange_selftest.sh` with a key it makes and deletes: a fetch
+  from a local clone succeeds and leaves no new `ssh-agent`, no file holding the key, and nothing
+  in its temporary folder; a fetch hard-killed while its `ssh` waits on a listener that never
+  answers leaves no new `ssh-agent` 15 s later.
+- **The clock test's child is chosen by its argv.** The probe runs when the test binary's
+  arguments carry the extra filter `fbx-custody-clock-probe` (which matches no test), never by an
+  environment variable. Test: `a_preset_probe_variable_does_not_skip_the_check` runs the clock test
+  with the old `FBX_CUSTODY_CLOCK_PROBE=1` preset; it must still measure the gap (it prints the
+  `added_ns=` line its assertion checks).
 
 ## 9. Done when
 
