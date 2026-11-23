@@ -76,7 +76,11 @@ backend plans its coins, signs exactly those terms under the fee cap (`FBX_BITCO
 signed attempt is journaled with `prepared`, and only the journal's bytes are broadcast, once that
 record is inside the verified run; a `broadcast` result is recorded only when it differs from the
 newest in `watch`, then `sent` once the node has it and `completed` at 6 confirmations. The
-withdrawal's change to the house is neither credited nor sent as `pending`.
+withdrawal's change to the house is neither credited nor sent as `pending`. A service stopped
+after any point of 6d, or inside a signing or broadcast call, or a binary killed with SIGKILL once
+`prepared` is journaled, is followed by one that pays the address exactly once and signs nothing
+once `prepared` is journaled; across a recovery between the gate check and the broadcast the
+`prepared` record the broadcast relied on survives (rows 7, 13, 14).
 
 - Verify: `check/exchange.sh fetch` (it clones fbx-exchange at its pinned commit, with
   `FBX_EXCHANGE_DEPLOY_KEY` through a short-lived `ssh-agent` when set) and

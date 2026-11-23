@@ -60,6 +60,30 @@ pub enum Step {
     Pending,
 }
 
+/// A point of 6d's table after which a test can end the pass, as a kill there leaves it: the
+/// service keeps nothing on disk, so the next service, a new value, starts from the journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Point {
+    /// 1: the coins are chosen and locked.
+    Planned,
+    /// 4: the terms are signed.
+    Signed,
+    /// 5: `prepared` is journaled.
+    Prepared,
+    /// 6: the `prepared` record is inside the verified run.
+    Verified,
+    /// 7, before the node call.
+    BeforeBroadcast,
+    /// 7, after the node call.
+    Broadcast,
+    /// 8: the result is recorded, or found already the newest.
+    Recorded,
+    /// 9: `sent` is journaled.
+    Sent,
+    /// 10: `completed` is journaled.
+    Completed,
+}
+
 /// How a rail's pass ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum End {
@@ -73,6 +97,8 @@ pub enum End {
     NewGeneration,
     /// The tip moved during the step's reads: they are discarded and nothing is written from them.
     TipMoved(Step),
+    /// The pass reached the stop point a test set.
+    Stopped(Point),
     /// A backend error, a refusal or an answer that does not decode ended the pass at the step.
     Failed {
         /// The step.
@@ -114,6 +140,7 @@ pub struct Service<C, B> {
     watch_blocks: u64,
     fee_cap: Option<u64>,
     learned: HashMap<(u64, u32), Learned>,
+    stop: Option<Point>,
 }
 
 impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
@@ -132,7 +159,14 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
             watch_blocks,
             fee_cap: None,
             learned: HashMap::new(),
+            stop: None,
         }
+    }
+
+    /// Ends each rail's pass right after `point` of 6d, as a kill there leaves it.
+    #[cfg(feature = "test-util")]
+    pub const fn stop_after(&mut self, point: Point) {
+        self.stop = Some(point);
     }
 
     /// The most one attempt may pay the network, in satoshis (`FBX_BITCOIN_FEE_CAP`). Without
@@ -171,6 +205,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
                 watch_blocks: self.watch_blocks,
                 fee_cap: self.fee_cap,
                 learned: &mut self.learned,
+                stop: self.stop,
                 token: 0,
                 own: HashSet::new(),
                 pages: Vec::new(),
@@ -194,6 +229,7 @@ struct Run<'a, C, B> {
     watch_blocks: u64,
     fee_cap: Option<u64>,
     learned: &'a mut HashMap<(u64, u32), Learned>,
+    stop: Option<Point>,
     token: i64,
     own: HashSet<String>,
     pages: Vec<Page>,
@@ -220,6 +256,14 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             cause: cause.to_owned(),
             detail: detail.into(),
         });
+    }
+
+    fn stop(&self, point: Point) -> Result<(), End> {
+        if self.stop == Some(point) {
+            Err(End::Stopped(point))
+        } else {
+            Ok(())
+        }
     }
 
     fn fenced(&self) -> Result<Fenced, End> {
@@ -580,6 +624,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             Ok(terms) => terms,
             Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
         };
+        self.stop(Point::Planned)?;
         self.fenced()?;
         let signed = match backend.sign(&terms, &[], cap).await {
             Ok(signed) => signed,
@@ -594,6 +639,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                 ),
             ));
         }
+        self.stop(Point::Signed)?;
         let tag = self.gate.noted();
         let fenced = self.fenced()?;
         let written = match self
@@ -608,6 +654,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             (withdrawal.id, signed.attempt),
             Gate::learned(written.position, tag),
         );
+        self.stop(Point::Prepared)?;
         let attempt = match self.exchange.watch(&self.rail.id, self.lease.bound()).await {
             Ok(watch) => watch.attempt(withdrawal.id, signed.attempt).cloned(),
             Err(e) => return Err(self.exchange_failed(Step::Withdrawals, &e)),
@@ -707,11 +754,14 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             Ok(Verdict::NewGeneration) => return Err(End::NewGeneration),
             Err(e) => return Err(self.exchange_failed(Step::Withdrawals, &e)),
         }
+        self.stop(Point::Verified)?;
         self.fenced()?;
+        self.stop(Point::BeforeBroadcast)?;
         let answer = match self.rail.backend.broadcast(signed).await {
             Ok(answer) => answer,
             Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
         };
+        self.stop(Point::Broadcast)?;
         let newest = match self.exchange.watch(&self.rail.id, self.lease.bound()).await {
             Ok(watch) => watch.attempt(id, attempt.attempt).and_then(Attempt::newest),
             Err(e) => return Err(self.exchange_failed(Step::Withdrawals, &e)),
@@ -726,6 +776,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                 return Err(self.exchange_failed(Step::Withdrawals, &e));
             }
         }
+        self.stop(Point::Recorded)?;
         if let Broadcast::Refused { code, reason } = &answer {
             self.page(
                 "refused",
@@ -755,7 +806,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             )
             .await
         {
-            Ok(_) => Ok(()),
+            Ok(_) => self.stop(Point::Sent),
             Err(e) => Err(self.exchange_failed(Step::Withdrawals, &e)),
         }
     }
@@ -786,7 +837,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             .completed(fenced, id, &landing, self.lease.bound())
             .await
         {
-            Ok(_) => Ok(()),
+            Ok(_) => self.stop(Point::Completed),
             Err(e) => Err(self.exchange_failed(Step::Withdrawals, &e)),
         }
     }
