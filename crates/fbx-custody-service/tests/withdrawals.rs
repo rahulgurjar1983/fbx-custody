@@ -1,4 +1,4 @@
-//! The custody service's slice 3 (spec 3a-3 section 9, rows 5 (the broadcast), 11 to 21, 25 to 27):
+//! The custody service's slice 3 (spec 3a-3 section 9, rows 5 (the broadcast), 11 to 22, 25 to 27):
 //! withdrawals through the ten points of 6d on a test journal, a stop after each, against a real
 //! fbx-exchange
 //! server at the pinned commit (`check/exchange.sh`) and a real Bitcoin Core 30.2 on regtest
@@ -2668,4 +2668,139 @@ async fn a_moving_tip_between_status_reads_fails_nothing() {
         world.state(id).await.as_deref() == Some("failed")
     })
     .await;
+}
+
+/// A second signature of the terms in the PSBT `held`, made outside the service with the change
+/// at the other output, so that its bytes and `txid` differ from the held one's.
+fn other_signature(world: &World, held: &str, to: &str, house: &str) -> (String, u64, u32) {
+    let fbx = world.chain.fbx();
+    let decoded: Value = fbx
+        .call("decodepsbt", &[json!(held)])
+        .expect("the held PSBT decodes");
+    let ins: Vec<Value> = decoded["tx"]["vin"]
+        .as_array()
+        .expect("inputs")
+        .iter()
+        .map(|i| json!({"txid": i["txid"], "vout": i["vout"]}))
+        .collect();
+    let outs = decoded["tx"]["vout"].as_array().expect("outputs");
+    assert_eq!(outs.len(), 2, "a payment and its change: {decoded}");
+    let paying = outs
+        .iter()
+        .position(|o| o["scriptPubKey"]["address"] == to)
+        .expect("the payment");
+    let funded: Value = fbx
+        .call(
+            "walletcreatefundedpsbt",
+            &[
+                json!(ins),
+                json!([{to: bitcoin::Amount::from_sat(AMOUNT).to_btc()}]),
+                json!(0),
+                json!({
+                    "add_inputs": false,
+                    "replaceable": true,
+                    "changeAddress": house,
+                    "changePosition": paying,
+                    "lockUnspents": false,
+                    "fee_rate": fbx_custody_node::FEE_RATE,
+                }),
+            ],
+        )
+        .expect("the same terms funded with the change moved");
+    let processed: Value = fbx
+        .call("walletprocesspsbt", &[funded["psbt"].clone(), json!(true)])
+        .expect("signed with the wallet's keys");
+    assert_eq!(processed["complete"], true, "{processed}");
+    let finalized: Value = fbx
+        .call("finalizepsbt", &[processed["psbt"].clone()])
+        .expect("finalized");
+    let fee = bitcoin::Amount::from_btc(funded["fee"].as_f64().expect("a fee"))
+        .expect("a fee")
+        .to_sat();
+    (
+        finalized["hex"].as_str().expect("bytes").to_owned(),
+        fee,
+        u32::try_from(funded["changepos"].as_u64().expect("a change")).expect("an index"),
+    )
+}
+
+#[tokio::test]
+async fn a_lost_prepared_race_broadcasts_the_journaled_bytes() {
+    let world = World::new().await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut service = world.service_through(Holder::random(), &node).await;
+    let (user, _) = world.funded(&mut service).await;
+    let (id, to) = world.withdraw(&user).await;
+    service.renew().await;
+    let fenced = fenced(&service);
+    let backend = world.chain.backend().await;
+    let house = backend.house().await.expect("the house address");
+    let before = node.count("finalizepsbt", NodeStep::Arrived);
+    node.hold("finalizepsbt");
+    let (reports, (theirs, ours)) = tokio::join!(service.tick(), async {
+        let held = node
+            .reached("finalizepsbt", NodeStep::Arrived, before + 1)
+            .await;
+        let held = held.params[0].as_str().expect("the signed PSBT").to_owned();
+        let theirs: Value = world
+            .chain
+            .fbx()
+            .call("finalizepsbt", &[json!(held)])
+            .expect("the service's signature finalizes");
+        let theirs = theirs["hex"].as_str().expect("bytes").to_owned();
+        let (hex, fee, change) = other_signature(&world, &held, &to, house.as_str());
+        let ours = backend
+            .restore(
+                &id.to_string(),
+                1,
+                AttemptKind::Send,
+                &hex,
+                fee,
+                Some(change),
+            )
+            .expect("the second signature decodes");
+        assert_ne!(ours.tx, theirs, "the two signatures' bytes differ");
+        world
+            .client()
+            .prepared(fenced, id, &ours, TICK)
+            .await
+            .expect("the second signature is journaled first");
+        node.release("finalizepsbt");
+        (theirs, ours)
+    });
+    let attempts = world.attempts(id).await;
+    assert_eq!(attempts.len(), 1, "one attempt: {attempts:?}");
+    assert_eq!(
+        attempts[0]["txid"],
+        json!(ours.txid),
+        "the journal keeps the first record: {reports:?}"
+    );
+    assert_eq!(
+        broadcasts_of(&node, &theirs),
+        0,
+        "the service's own signature, which lost the race, is never broadcast: {reports:?}"
+    );
+    to_completion(&world, &mut service, id).await;
+    ticks(&mut service, 3).await;
+    assert_eq!(broadcasts_of(&node, &theirs), 0, "never broadcast later");
+    assert!(
+        broadcasts_of(&node, &ours.tx) >= 1,
+        "the journal's bytes are broadcast"
+    );
+    assert_eq!(
+        broadcasts_of(&node, &ours.tx),
+        node.count("sendrawtransaction", NodeStep::Arrived),
+        "every byte string handed to the node is the journal's"
+    );
+    assert_eq!(
+        node.count("walletprocesspsbt", NodeStep::Arrived),
+        1,
+        "the service signed once and signs nothing again"
+    );
+    let attempts = world.attempts(id).await;
+    assert_eq!(attempts.len(), 1, "{attempts:?}");
+    assert_eq!(attempts[0]["txid"], json!(ours.txid));
+    assert_eq!(results(&attempts[0]), ["broadcast"]);
+    assert_eq!(world.paid_to(&to), [AMOUNT], "paid once");
+    assert_eq!(user.btc().await, (FUNDS - AMOUNT).to_string());
 }
