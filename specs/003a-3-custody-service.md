@@ -705,13 +705,24 @@ service not renewing for longer than the lease, which the exchange measures on i
   in `Cargo.lock` under `tempfile`, has `clock_gettime(ClockId::Boottime)` behind its `time`
   feature, and `nix` and `zeitstempel` would be new crates, so the service uses `rustix`. The
   service builds for Linux only (`deny.toml` names `x86_64-unknown-linux-gnu`); elsewhere the
-  crate stops the build with `compile_error!`. No test proves the suspend case: a runner cannot
-  suspend inside a test, and a time namespace only offsets the clocks, which leaves differences
-  equal. The lease rules under a moved clock are rows 3 and 4's.
+  crate stops the build with `compile_error!`.
+- **Round 2: a test of the boot clock.** `SystemClock` has no origin of its own: its reading is
+  `CLOCK_BOOTTIME` itself (the lease uses only differences). A Linux time namespace takes separate
+  offsets for `CLOCK_BOOTTIME` and `CLOCK_MONOTONIC`; spiked on 2026-11-23 (util-linux 2.42.2,
+  `custody-s1-r2-spike-timens.txt`): `unshare --user --map-root-user --time --boottime 1000
+  --monotonic 0 python3 -c ...` printed boot time minus monotonic time as `1000.0000010759977`,
+  exit 0. Test: `the_lease_clock_counts_suspended_time` runs its own test binary inside such a
+  namespace; there `SystemClock`'s reading less `CLOCK_MONOTONIC` is 1000 s more than outside, as
+  suspended time would make it. A clock on `Instant` or `CLOCK_MONOTONIC` reads no such gap. The
+  test fails, naming the cause, where `unshare` or user and time namespaces are missing.
 - **No answer, no lease.** Any renewal without a usable answer (no connection, abandoned, a
   non-200 other than `held`, a body that does not decode, or a late answer) drops the lease at
   once, as section 4's "Not holding" says. Test: `a_failed_renewal_drops_the_lease` (taken, then a
-  renewal that reaches no exchange, well before the deadline: not holding).
+  renewal that reaches no exchange, well before the deadline: not holding). The binary's word for
+  it is `lease lost` (round 2: accepted). The binary-level case,
+  `a_lost_exchange_makes_the_binary_say_lease_lost` (taken, then the exchange unreachable: the
+  binary prints `lease lost` and never `lease held` after it), is **not written and blocked** on
+  fbx-exchange plan 1z, as the binary never reaches its lease loop against a journal with no rails.
 - **The rail refusal is stated.** `another_journals_launch_hash_is_refused` asserts that the
   journal's own launch hash passes that check and then exits 2 at `FBX_CUSTODY_RAILS`, the pinned
   exchange's journal having no rails. The positive case,
@@ -722,13 +733,20 @@ service not renewing for longer than the lease, which the exchange measures on i
 - **The harness cleans up.** The test server drops its two databases and its writer role when it
   is dropped, also after a failed setup. Test: `a_server_leaves_no_database_or_role_behind` (its
   own test binary, so no other test runs beside it: the counts of `fbx_custody_%` databases and
-  `fbx_writer_%` roles are the same before and after). The bucket stays: it is made with S3 Object
-  Lock in compliance mode for a day, so neither its objects nor it can be deleted; MinIO's data
-  leaves with `check/exchange.sh stop`.
+  `fbx_writer_%` roles are the same before and after), and, round 2,
+  `a_failed_setup_leaves_no_database_or_role_behind` (the exchange is started with a setting it
+  refuses after `install` made the databases and the role; the setup fails, and none are left).
+  The bucket stays: it is made with S3 Object Lock in compliance mode for a day, so neither its
+  objects nor it can be deleted; it lives in the test MinIO's data folder, and `check/exchange.sh
+  stop` now fails unless that folder is gone after the exchange's own `test_env.sh stop`.
 
-**CI.** The `check` job would need: a read token for the private fbx-exchange repository in
-`FBX_EXCHANGE_REPO`, docker and the pinned MinIO on the `fbx-custody` runner, and a step that runs
-`eval "$(check/exchange.sh)"` before the tests and `check/exchange.sh stop` with `if: always()`.
+**CI.** The `check` job reads fbx-exchange over SSH with a read-only deploy key, the secret
+`FBX_EXCHANGE_DEPLOY_KEY` (the owner makes the key and the secret). One step fails if the secret is
+empty, writes it to an owner-only file under `$RUNNER_TEMP`, pins GitHub's published ed25519 host
+key, runs `check/exchange.sh` with `GIT_SSH_COMMAND` set to that key alone (`IdentitiesOnly`), puts
+its exports in the job's environment, and removes the key file, never printing it. A step under
+`if: always()` runs `check/exchange.sh stop`. The runner needs docker and the pinned MinIO at
+`~/.local/bin/minio`, and unprivileged user and time namespaces.
 
 ## 9. Done when
 
