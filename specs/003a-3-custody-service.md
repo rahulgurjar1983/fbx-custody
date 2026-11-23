@@ -1125,6 +1125,14 @@ fixture key above and a signed `POST /v1/withdrawals`.
   `no_lock_or_send_call_with_under_rpc_bound_left`, `a_slow_signature_is_discarded`,
   `a_held_broadcast_across_a_takeover_sends_journaled_bytes`, `a_held_relock_shares_no_coin`;
   and `a_refusal_pages_only_when_the_next_pass_is_refused_the_same_way`.
+- part 7: row 22 `a_lost_prepared_race_broadcasts_the_journaled_bytes`. The node RPC proxy holds
+  the service's `finalizepsbt`, the call after its signature (the wallet's exclusion is free
+  again, so the test can sign). The test reads the held PSBT's coins, signs the same terms
+  itself with the change at the other output (so its bytes and `txid` differ from the
+  service's), and journals that attempt under the service's lease; then the proxy lets
+  `finalizepsbt` through. The service's `prepared` is answered `first: false` at the test's
+  position, and the bytes handed to the node are the journal's only: the service's own
+  signature is never broadcast, nothing is signed again, and the address is paid once.
 
 **Step 5, how the tests make each case** (plan of 2026-11-24, part 4):
 - *Spenders first.* Each pass reads every journaled attempt's `status`, then a fresh `watch`,
