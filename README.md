@@ -90,7 +90,15 @@ spender is named as one of the withdrawal's own attempts, another withdrawal's j
 or a stranger; a stranger that pays the destination its amount (`pays`) holds the withdrawal with
 a page; otherwise, once every attempt is dead, the dead bytes go once more and a new `send`
 follows. No new `send` while an attempt is live; two live attempts that share no coin get one
-cancel over both; and terms over another withdrawal's live coin, by `watch`, are never signed.
+cancel over both; and terms over another withdrawal's live coin, by `watch`, are never signed. Two
+live attempts that share no coin, while the writer takes no cancel yet, page and are held. A send
+unconfirmed for 6 blocks is bumped over the same coins, signed without the wallet's funding
+(rows 16 and 25); a second final paying attempt is journaled `paid_twice` once, with the amount
+its own bytes pay, and pages (row 17); a final give-up cancel with every send and bump dead ends
+the withdrawal `failed`, its spenders the proof (row 18); a completion, a paid-twice record or a
+failure whose block left the chain is reopened or reversed, with a page, and settles again (rows
+18 and 19). Every attempt in flight goes to `pending` with its confirmations, and a refused
+`credit` or `cursor` ends the deposits step, not the pass.
 
 - Verify: `check/exchange.sh fetch` (it clones fbx-exchange at its pinned commit, with
   `FBX_EXCHANGE_DEPLOY_KEY` through a short-lived `ssh-agent` when set) and
