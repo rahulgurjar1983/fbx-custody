@@ -56,7 +56,7 @@ impl World {
         self.pki.client_of(self.server.custody_port)
     }
 
-    async fn custodian(&self, exchange: Exchange, backend: BitcoinNode) -> Custodian {
+    fn custodian(exchange: Exchange, backend: BitcoinNode) -> Custodian {
         Service::new(
             exchange,
             Lease::new(Holder::random(), SystemClock::new()),
@@ -69,8 +69,7 @@ impl World {
     }
 
     async fn service(&self) -> Custodian {
-        self.custodian(self.client(), self.chain.backend().await)
-            .await
+        Self::custodian(self.client(), self.chain.backend().await)
     }
 
     async fn account(&self) -> User {
@@ -320,9 +319,7 @@ async fn an_account_gets_one_address_across_restarts() {
 async fn a_woken_service_makes_no_fenced_call() {
     let world = World::new().await;
     let proxy = Proxy::start(world.server.custody_port).await;
-    let mut first = world
-        .custodian(world.pki.client_of(proxy.port), world.chain.backend().await)
-        .await;
+    let mut first = World::custodian(world.pki.client_of(proxy.port), world.chain.backend().await);
     assert!(
         matches!(first.renew().await, Renewal::Taken { .. }),
         "the first takes the free lease"
@@ -559,7 +556,7 @@ async fn a_moving_tip_discards_the_steps_reads() {
     let backend = BitcoinNode::connect(world.chain.rpc_at(&proxy.url, "fbx"))
         .await
         .expect("the backend connects through the proxy");
-    let mut service = world.custodian(world.client(), backend).await;
+    let mut service = World::custodian(world.client(), backend);
     let (user, address) = with_address(&world, &mut service).await;
     world.chain.pay(&address, PAID);
     world.chain.mine(6);

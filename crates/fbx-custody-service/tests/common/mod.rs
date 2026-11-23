@@ -397,29 +397,9 @@ impl Server {
             .spawn()
             .expect("fbx-exchange starts");
         let mut lines = tokio::io::BufReader::new(child.stdout.take().expect("stdout")).lines();
-        let ports = tokio::time::timeout(Duration::from_mins(1), async {
-            let (mut public, mut custody) = (None, None);
-            while let Some(line) = lines.next_line().await.expect("stdout") {
-                let port = |address: &str| {
-                    address
-                        .parse::<std::net::SocketAddr>()
-                        .expect("an address")
-                        .port()
-                };
-                if let Some(address) = line.strip_prefix("listening FBX_LISTEN ") {
-                    public = Some(port(address));
-                }
-                if let Some(address) = line.strip_prefix("listening FBX_CUSTODY_LISTEN ") {
-                    custody = Some(port(address));
-                }
-                if let (Some(custody), Some(public)) = (custody, public) {
-                    return Some((custody, public));
-                }
-            }
-            None
-        })
-        .await
-        .expect("fbx-exchange announces its custody listener within 60 s");
+        let ports = tokio::time::timeout(Duration::from_mins(1), announced(&mut lines))
+            .await
+            .expect("fbx-exchange announces its custody listener within 60 s");
         let Some((custody_port, public_port)) = ports else {
             let mut stderr = String::new();
             child
@@ -616,6 +596,32 @@ impl User {
         }
         panic!("{method} {target} still answered 503 resuming after 100 tries");
     }
+}
+
+/// The custody and public listeners' ports, from the exchange's `listening` lines, or `None` if
+/// its standard output ends first.
+async fn announced(
+    lines: &mut tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+) -> Option<(u16, u16)> {
+    let (mut public, mut custody) = (None, None);
+    while let Some(line) = lines.next_line().await.expect("stdout") {
+        let port = |address: &str| {
+            address
+                .parse::<std::net::SocketAddr>()
+                .expect("an address")
+                .port()
+        };
+        if let Some(address) = line.strip_prefix("listening FBX_LISTEN ") {
+            public = Some(port(address));
+        }
+        if let Some(address) = line.strip_prefix("listening FBX_CUSTODY_LISTEN ") {
+            custody = Some(port(address));
+        }
+        if let (Some(custody), Some(public)) = (custody, public) {
+            return Some((custody, public));
+        }
+    }
+    None
 }
 
 /// Polls `check` every 100 ms until it gives a value, for at most `limit`.
