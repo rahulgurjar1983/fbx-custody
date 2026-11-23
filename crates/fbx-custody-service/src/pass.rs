@@ -3,7 +3,7 @@
 //! Removals of deposits, addresses, deposits and the cursor, withdrawals through the points of
 //! 6d, and `pending`, each step under the tip rule where it writes from chain reads.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use fbx_custody_api::{
@@ -13,7 +13,7 @@ use fbx_custody_api::{
 
 use crate::{
     Attempt, CallError, Clock, Disposition, Exchange, Fenced, Gate, Landing, Learned, Lease,
-    Recorded, Renewal, Verdict, Watch, Withdrawal,
+    Proven, Recorded, Renewal, Reversal, Verdict, Watch, Withdrawal,
 };
 
 /// Confirmations that make a block final (spec 3, "Finality").
@@ -25,6 +25,10 @@ pub const MOST_PENDING: usize = 1_000;
 /// Blocks with a refusal of an attempt not on the network after which the service gives the
 /// withdrawal up with a cancel (spec 3a-3 section 6d, owner point 10).
 pub const GIVE_UP_BLOCKS: u32 = 6;
+
+/// Blocks an attempt may stay unconfirmed before it is bumped (spec 3a-3 section 6d,
+/// "Patience").
+pub const PATIENCE_BLOCKS: u64 = 6;
 
 /// What the service remembers of a journaled attempt's broadcasts, in memory only: a start
 /// begins again at nothing (6d, "Giving up after refusals").
@@ -155,6 +159,7 @@ pub struct Service<C, B> {
     fee_cap: Option<u64>,
     learned: HashMap<(u64, u32), Learned>,
     retries: HashMap<(u64, u32), Retry>,
+    stuck: HashMap<(u64, u32), u64>,
     stop: Option<Point>,
 }
 
@@ -175,6 +180,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
             fee_cap: None,
             learned: HashMap::new(),
             retries: HashMap::new(),
+            stuck: HashMap::new(),
             stop: None,
         }
     }
@@ -223,9 +229,12 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
                 fee_cap: self.fee_cap,
                 learned: &mut self.learned,
                 retries: &mut self.retries,
+                stuck: &mut self.stuck,
                 stop: self.stop,
                 token: 0,
                 own: HashSet::new(),
+                reversed: HashSet::new(),
+                flying: Vec::new(),
                 pages: Vec::new(),
                 pending: Vec::new(),
             };
@@ -248,9 +257,12 @@ struct Run<'a, C, B> {
     fee_cap: Option<u64>,
     learned: &'a mut HashMap<(u64, u32), Learned>,
     retries: &'a mut HashMap<(u64, u32), Retry>,
+    stuck: &'a mut HashMap<(u64, u32), u64>,
     stop: Option<Point>,
     token: i64,
     own: HashSet<String>,
+    reversed: HashSet<u64>,
+    flying: Vec<(u64, u32, u64)>,
     pages: Vec<Page>,
     pending: Vec<Pending>,
 }
@@ -356,9 +368,11 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             .flat_map(|w| w.attempts.iter().map(|a| a.txid.clone()))
             .collect();
         self.removals(&watch.dispositions).await?;
+        self.reversals(&watch).await?;
         self.addresses().await?;
         self.deposits(cursor).await?;
         self.withdrawals(&listed).await?;
+        self.paid_twice(&watch).await?;
         self.pending().await
     }
 
@@ -493,7 +507,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                 .await
             {
                 Ok(credited) => learned.push(Gate::learned(credited.written.position, tag)),
-                Err(e) => return Err(self.exchange_failed(Step::Deposits, &e)),
+                Err(e) => return self.step_refused(Step::Deposits, &e),
             }
         }
         let next = match block_of(&next) {
@@ -520,8 +534,18 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             .await
         {
             Ok(_) => Ok(()),
-            Err(e) => Err(self.exchange_failed(Step::Deposits, &e)),
+            Err(e) => self.step_refused(Step::Deposits, &e),
         }
+    }
+
+    /// A 409 `refused` on `credit` or `cursor` ends the step for the rail and the pass goes on
+    /// (section 7): the cursor stays and the deposit waits. Any other error ends the pass.
+    fn step_refused(&mut self, step: Step, error: &CallError) -> Result<(), End> {
+        if error.is(409, "refused") {
+            self.page("refused", format!("{step:?}: {error}"));
+            return Ok(());
+        }
+        Err(self.exchange_failed(step, error))
     }
 
     async fn pending(&mut self) -> Result<(), End> {
@@ -535,10 +559,13 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         pending.retain(|p| !self.own_change(&p.identity, house.as_ref()));
         pending.sort_by_key(|p| std::cmp::Reverse(p.confirmations));
         pending.truncate(MOST_PENDING);
+        let mut flying = std::mem::take(&mut self.flying);
+        flying.sort_by_key(|(_, _, confirmations)| std::cmp::Reverse(*confirmations));
+        flying.truncate(MOST_PENDING);
         let fenced = self.fenced()?;
         match self
             .exchange
-            .pending(fenced, &self.rail.id, &pending, self.lease.bound())
+            .pending(fenced, &self.rail.id, &pending, &flying, self.lease.bound())
             .await
         {
             Ok(()) => {
@@ -560,6 +587,10 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                     Ok(status) => status,
                     Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
                 };
+                if let Status::InFlight { confirmations, .. } = status {
+                    self.flying
+                        .push((withdrawal.id, attempt.attempt, confirmations));
+                }
                 journaled.push((withdrawal.id, attempt, signed, status));
             }
         }
@@ -624,6 +655,21 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             );
             return Ok(());
         }
+        let paying: Vec<&(u64, &Attempt, Signed, Status)> = mine
+            .iter()
+            .copied()
+            .filter(|(_, a, _, _)| a.kind != AttemptKind::Cancel)
+            .collect();
+        if mine
+            .iter()
+            .any(|(_, a, _, s)| a.kind == AttemptKind::Cancel && matches!(s, Status::Final { .. }))
+            && !paying.is_empty()
+            && paying
+                .iter()
+                .all(|(_, _, _, s)| matches!(s, Status::Dead { .. }))
+        {
+            return self.fail(withdrawal.id, mine).await;
+        }
         let open: Vec<&(u64, &Attempt, Signed, Status)> = mine
             .iter()
             .copied()
@@ -670,6 +716,306 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                 &format!("refused at {GIVE_UP_BLOCKS} blocks"),
             )
             .await?;
+            return Ok(());
+        }
+        self.patience(withdrawal, mine, newest, live).await
+    }
+
+    /// Patience (6d): the newest send or bump unconfirmed for [`PATIENCE_BLOCKS`] blocks since a
+    /// pass first found it so, a height kept in memory only, is bumped over the same coins once
+    /// 1c takes a next attempt.
+    async fn patience(
+        &mut self,
+        withdrawal: &Withdrawal,
+        mine: &[&(u64, &Attempt, Signed, Status)],
+        newest: &(u64, &Attempt, Signed, Status),
+        live: &mut Vec<Outpoint>,
+    ) -> Result<(), End> {
+        let (_, attempt, signed, status) = newest;
+        let key = (withdrawal.id, attempt.attempt);
+        if attempt.kind == AttemptKind::Cancel
+            || !matches!(
+                status,
+                Status::InFlight {
+                    confirmations: 0,
+                    ..
+                }
+            )
+        {
+            self.stuck.remove(&key);
+            return Ok(());
+        }
+        let tip = match self.rail.backend.tip().await {
+            Ok(tip) => tip.block.height,
+            Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
+        };
+        let since = *self.stuck.entry(key).or_insert(tip);
+        if tip.saturating_sub(since) < PATIENCE_BLOCKS || !withdrawal.may_prepare {
+            return Ok(());
+        }
+        let Some(next) = attempt.attempt.checked_add(1) else {
+            return Err(self.refuse(
+                "exchange",
+                format!("withdrawal {}: too many attempts", withdrawal.id),
+            ));
+        };
+        let terms = Terms {
+            withdrawal: withdrawal.id.to_string(),
+            attempt: attempt.attempt,
+            kind: attempt.kind,
+            to: withdrawal.to.clone(),
+            amount: withdrawal.amount,
+            reserved: Reserved::outpoints(signed.inputs.clone()),
+        };
+        let planned = match self.rail.backend.plan_bump(&terms, next).await {
+            Ok(planned) => planned,
+            Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
+        };
+        let replaces: Vec<Signed> = mine
+            .iter()
+            .filter(|(_, _, _, s)| !matches!(s, Status::Final { .. } | Status::Dead { .. }))
+            .map(|(_, _, s, _)| s.clone())
+            .collect();
+        self.stuck.remove(&key);
+        self.signed_and_journaled(withdrawal.id, &planned, &replaces, live)
+            .await
+    }
+
+    /// Failure (6d, "Giving up"): a final cancel and every send and bump `Dead`. The proof names
+    /// each send and bump with its spenders by txid rising; the network fee is the journal's
+    /// attempts' among the spenders, as 1c checks it.
+    async fn fail(
+        &mut self,
+        id: u64,
+        mine: &[&(u64, &Attempt, Signed, Status)],
+    ) -> Result<(), End> {
+        let mut proof = Vec::new();
+        let mut spent = BTreeSet::new();
+        for (_, attempt, _, status) in mine {
+            if attempt.kind == AttemptKind::Cancel {
+                continue;
+            }
+            let Status::Dead { spenders } = status else {
+                return Ok(());
+            };
+            let mut spenders = spenders.clone();
+            spenders.sort_by(|a, b| a.txid.cmp(&b.txid));
+            spenders.dedup_by(|a, b| a.txid == b.txid);
+            spent.extend(spenders.iter().map(|s| s.txid.clone()));
+            proof.push(Proven {
+                attempt: attempt.attempt,
+                spenders,
+            });
+        }
+        proof.sort_by_key(|p| p.attempt);
+        let mut network_fee = 0u64;
+        for (_, attempt, _, _) in mine {
+            if spent.contains(&attempt.txid) {
+                network_fee = network_fee.saturating_add(attempt.network_fee);
+            }
+        }
+        let fenced = self.fenced()?;
+        match self
+            .exchange
+            .failed(fenced, id, &proof, network_fee, self.lease.bound())
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) => Err(self.exchange_failed(Step::Withdrawals, &e)),
+        }
+    }
+
+    /// Reversals (6a) of withdrawals, under the tip rule: inside the window, a live paid-twice
+    /// record whose block left the chain is reversed, then a live completion so is reopened, then
+    /// a live failure with a proof block gone whose sends and bumps are no longer all `Dead`.
+    async fn reversals(&mut self, watch: &Watch) -> Result<(), End> {
+        let mut failing = Vec::new();
+        for watched in &watch.withdrawals {
+            for failure in watched.failures.iter().filter(|f| f.live) {
+                let mut attempts = Vec::new();
+                for attempt in watched
+                    .attempts
+                    .iter()
+                    .filter(|a| a.kind != AttemptKind::Cancel)
+                {
+                    attempts.push(self.restore(watched.id, attempt)?);
+                }
+                failing.push((watched.id, failure, attempts));
+            }
+        }
+        let outcomes: Vec<(u64, &crate::Outcome)> = watch
+            .withdrawals
+            .iter()
+            .flat_map(|w| w.outcomes.iter().filter(|o| o.live).map(|o| (w.id, o)))
+            .collect();
+        if outcomes.is_empty() && failing.is_empty() {
+            return Ok(());
+        }
+        let rail = self.rail;
+        let backend = &rail.backend;
+        let window = FINAL.saturating_add(self.watch_blocks);
+        let reads = async {
+            let before = backend.tip().await?;
+            let mut gone = HashSet::new();
+            let mut blocks: Vec<BlockRef> = outcomes.iter().map(|(_, o)| o.block.clone()).collect();
+            for (_, failure, _) in &failing {
+                for proven in &failure.proof {
+                    blocks.extend(proven.spenders.iter().map(|s| s.block.clone()));
+                }
+            }
+            for block in &blocks {
+                if before.block.height.saturating_sub(block.height) < window
+                    && !backend.in_chain(&block.hash).await?
+                {
+                    gone.insert(block.hash.clone());
+                }
+            }
+            let mut revived = Vec::new();
+            for (id, failure, attempts) in &failing {
+                let hit = failure
+                    .proof
+                    .iter()
+                    .any(|p| p.spenders.iter().any(|s| gone.contains(&s.block.hash)));
+                if !hit {
+                    continue;
+                }
+                let mut all_dead = true;
+                for signed in attempts {
+                    all_dead &= matches!(backend.status(signed).await?, Status::Dead { .. });
+                }
+                if !all_dead {
+                    revived.push((*id, failure.occurrence));
+                }
+            }
+            let after = backend.tip().await?;
+            Ok::<_, CustodyError>((before == after, gone, revived))
+        };
+        let (still, gone, revived) = match reads.await {
+            Ok(read) => read,
+            Err(e) => return Err(self.node_failed(Step::Removals, &e)),
+        };
+        if !still {
+            return Err(End::TipMoved(Step::Removals));
+        }
+        self.reverse(&outcomes, &gone, revived).await
+    }
+
+    /// The writes of [`Self::reversals`]: every paid-twice reversal, then every reopening, then
+    /// every failure reversal; each pages.
+    async fn reverse(
+        &mut self,
+        outcomes: &[(u64, &crate::Outcome)],
+        gone: &HashSet<String>,
+        revived: Vec<(u64, u64)>,
+    ) -> Result<(), End> {
+        let mut writes = Vec::new();
+        for twice in [true, false] {
+            for (id, outcome) in outcomes {
+                if outcome.paid_twice == twice && gone.contains(&outcome.block.hash) {
+                    let reversal = if twice {
+                        Reversal::PaidTwice {
+                            attempt: outcome.attempt,
+                            occurrence: outcome.occurrence,
+                        }
+                    } else {
+                        Reversal::Reopened {
+                            attempt: outcome.attempt,
+                            occurrence: outcome.occurrence,
+                        }
+                    };
+                    writes.push((*id, reversal, &outcome.block));
+                }
+            }
+        }
+        let mut all: Vec<(u64, Reversal, Option<String>)> = writes
+            .into_iter()
+            .map(|(id, r, b)| (id, r, Some(b.hash.clone())))
+            .collect();
+        all.extend(
+            revived
+                .into_iter()
+                .map(|(id, occurrence)| (id, Reversal::Failure { occurrence }, None)),
+        );
+        for (id, reversal, block) in all {
+            let fenced = self.fenced()?;
+            if let Err(e) = self
+                .exchange
+                .reversed(fenced, id, reversal, self.lease.bound())
+                .await
+            {
+                return Err(self.exchange_failed(Step::Removals, &e));
+            }
+            self.reversed.insert(id);
+            self.page(
+                "reversed",
+                format!(
+                    "withdrawal {id}: {reversal:?}, its block {} left the chain",
+                    block.as_deref().unwrap_or("of the proof")
+                ),
+            );
+        }
+        Ok(())
+    }
+
+    /// Paid twice (6d): for each withdrawal of `watch` with a live completion, every other send or
+    /// bump that is `Final` and has no live paid-twice record is journaled `paid_twice`, with
+    /// the amount its own bytes pay, and pages. A withdrawal reversed in this pass waits for the
+    /// next, which reads `watch` again.
+    async fn paid_twice(&mut self, watch: &Watch) -> Result<(), End> {
+        for watched in &watch.withdrawals {
+            if self.reversed.contains(&watched.id) {
+                continue;
+            }
+            let Some(done) = watched.outcomes.iter().find(|o| o.live && !o.paid_twice) else {
+                continue;
+            };
+            for attempt in &watched.attempts {
+                if attempt.kind == AttemptKind::Cancel
+                    || attempt.attempt == done.attempt
+                    || watched
+                        .outcomes
+                        .iter()
+                        .any(|o| o.live && o.paid_twice && o.attempt == attempt.attempt)
+                {
+                    continue;
+                }
+                let signed = self.restore(watched.id, attempt)?;
+                let status = match self.rail.backend.status(&signed).await {
+                    Ok(status) => status,
+                    Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
+                };
+                let Status::Final {
+                    block, network_fee, ..
+                } = status
+                else {
+                    continue;
+                };
+                let amount = match self.rail.backend.payment(&signed) {
+                    Ok((_, amount)) => amount,
+                    Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
+                };
+                let fenced = self.fenced()?;
+                let landing = Landing {
+                    attempt: attempt.attempt,
+                    txid: &signed.txid,
+                    block: &block,
+                    network_fee,
+                };
+                if let Err(e) = self
+                    .exchange
+                    .paid_twice(fenced, watched.id, &landing, amount, self.lease.bound())
+                    .await
+                {
+                    return Err(self.exchange_failed(Step::Withdrawals, &e));
+                }
+                self.page(
+                    "paid_twice",
+                    format!(
+                        "withdrawal {}: attempt {} paid again in block {} after attempt {}'s completion",
+                        watched.id, attempt.attempt, block.hash, done.attempt
+                    ),
+                );
+            }
         }
         Ok(())
     }
@@ -904,7 +1250,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         live: &mut Vec<Outpoint>,
         why: &str,
     ) -> Result<(), End> {
-        let Some(cap) = self.fee_cap else {
+        if self.fee_cap.is_none() {
             return Err(self.refuse(
                 "fee_cap",
                 format!(
@@ -912,7 +1258,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                     withdrawal.id
                 ),
             ));
-        };
+        }
         let rail = self.rail;
         let backend = &rail.backend;
         let house = match backend.house().await {
@@ -961,11 +1307,31 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             Ok(planned) => planned,
             Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
         };
-        self.stop(Point::Planned)?;
-        self.one_view(withdrawal.id, &planned).await?;
-        self.fenced()?;
         let replaces: Vec<Signed> = open.iter().map(|(_, _, s, _)| s.clone()).collect();
-        let signed = match backend.sign(&planned, &replaces, cap).await {
+        self.signed_and_journaled(withdrawal.id, &planned, &replaces, live)
+            .await
+    }
+
+    /// Points 1 (done: `planned`) to 5 of a bump or a cancel replacing `replaces`, then the
+    /// after-prepared table at once.
+    async fn signed_and_journaled(
+        &mut self,
+        id: u64,
+        planned: &Terms,
+        replaces: &[Signed],
+        live: &mut Vec<Outpoint>,
+    ) -> Result<(), End> {
+        let Some(cap) = self.fee_cap else {
+            return Err(self.refuse(
+                "fee_cap",
+                format!("withdrawal {id}: no fee cap is set, so nothing is signed"),
+            ));
+        };
+        self.stop(Point::Planned)?;
+        self.one_view(id, planned).await?;
+        self.fenced()?;
+        let rail = self.rail;
+        let signed = match rail.backend.sign(planned, replaces, cap).await {
             Ok(signed) => signed,
             Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
         };
@@ -973,13 +1339,13 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             return Err(self.refuse(
                 "fee_cap",
                 format!(
-                    "withdrawal {}: a cancel fee of {} is above the cap {cap}; nothing is journaled",
-                    withdrawal.id, signed.fee
+                    "withdrawal {id}: a fee of {} is above the cap {cap}; nothing is journaled",
+                    signed.fee
                 ),
             ));
         }
         self.stop(Point::Signed)?;
-        self.journal(withdrawal.id, &signed, live).await
+        self.journal(id, &signed, live).await
     }
 
     /// Point 5, `prepared`, then the after-prepared table for the journal's attempt at once. Its

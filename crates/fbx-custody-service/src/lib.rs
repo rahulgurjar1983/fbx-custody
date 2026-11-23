@@ -15,7 +15,7 @@ use std::time::Duration;
 pub mod pass;
 
 use fbx_custody_api::{
-    AccountId, Address, AttemptKind, BlockRef, Broadcast, Deposit, Pending, Signed,
+    AccountId, Address, AttemptKind, BlockRef, Broadcast, Deposit, Pending, Signed, Spender,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -888,6 +888,67 @@ impl Attempt {
     }
 }
 
+/// A reversal of a withdrawal's live record whose block left the chain (spec 3a-3 section 6a).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reversal {
+    /// A completion's: `reopened`.
+    Reopened {
+        /// The completed attempt.
+        attempt: u32,
+        /// The completion's occurrence.
+        occurrence: u64,
+    },
+    /// A paid-twice record's: `paid_twice_reversed`.
+    PaidTwice {
+        /// The attempt.
+        attempt: u32,
+        /// The record's occurrence.
+        occurrence: u64,
+    },
+    /// A failure's: `failure_reversed`.
+    Failure {
+        /// The failure's occurrence.
+        occurrence: u64,
+    },
+}
+
+/// A completion or a paid-twice record of a withdrawal, as `watch` shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    /// Whether it is a paid-twice record, not a completion.
+    pub paid_twice: bool,
+    /// The attempt that landed.
+    pub attempt: u32,
+    /// Its occurrence.
+    pub occurrence: u64,
+    /// The attempt's transaction id.
+    pub txid: String,
+    /// The block it landed in.
+    pub block: BlockRef,
+    /// Whether it is live: not reopened or reversed.
+    pub live: bool,
+}
+
+/// One entry of a failure's proof: an attempt and the final transactions that spent its coins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Proven {
+    /// The attempt.
+    pub attempt: u32,
+    /// Its spenders, by txid rising.
+    pub spenders: Vec<Spender>,
+}
+
+/// A failure of a withdrawal, as `watch` shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    /// Its occurrence.
+    pub occurrence: u64,
+    /// The proof every send and bump can never land.
+    pub proof: Vec<Proven>,
+    /// Whether it is live: not reversed.
+    pub live: bool,
+}
+
 /// One withdrawal of the rail as `watch` shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Watched {
@@ -897,6 +958,10 @@ pub struct Watched {
     pub state: String,
     /// Its journaled attempts.
     pub attempts: Vec<Attempt>,
+    /// Its completions and paid-twice records.
+    pub outcomes: Vec<Outcome>,
+    /// Its failures.
+    pub failures: Vec<Failure>,
 }
 
 /// What `watch` answers for a rail: its deposits' dispositions and its withdrawals.
@@ -954,10 +1019,50 @@ struct RecordBody {
 }
 
 #[derive(Deserialize)]
+struct OutcomeBody {
+    paid_twice: bool,
+    attempt: u32,
+    occurrence: u64,
+    txid: String,
+    block: BlockBody,
+    live: bool,
+}
+
+#[derive(Deserialize)]
+struct SpenderBody {
+    txid: String,
+    block: BlockBody,
+}
+
+#[derive(Deserialize)]
+struct ProvenBody {
+    attempt: u32,
+    spenders: Vec<SpenderBody>,
+}
+
+#[derive(Deserialize)]
+struct FailureBody {
+    occurrence: u64,
+    proof: Vec<ProvenBody>,
+    live: bool,
+}
+
+#[derive(Deserialize)]
 struct WatchedBody {
     id: u64,
     state: String,
     attempts: Vec<AttemptBody>,
+    outcomes: Vec<OutcomeBody>,
+    failures: Vec<FailureBody>,
+}
+
+impl From<BlockBody> for BlockRef {
+    fn from(b: BlockBody) -> Self {
+        Self {
+            hash: b.hash,
+            height: b.height,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1174,6 +1279,41 @@ impl Exchange {
                         id: w.id,
                         state: w.state,
                         attempts: attempts(w.attempts)?,
+                        outcomes: w
+                            .outcomes
+                            .into_iter()
+                            .map(|o| Outcome {
+                                paid_twice: o.paid_twice,
+                                attempt: o.attempt,
+                                occurrence: o.occurrence,
+                                txid: o.txid,
+                                block: o.block.into(),
+                                live: o.live,
+                            })
+                            .collect(),
+                        failures: w
+                            .failures
+                            .into_iter()
+                            .map(|f| Failure {
+                                occurrence: f.occurrence,
+                                proof: f
+                                    .proof
+                                    .into_iter()
+                                    .map(|p| Proven {
+                                        attempt: p.attempt,
+                                        spenders: p
+                                            .spenders
+                                            .into_iter()
+                                            .map(|s| Spender {
+                                                txid: s.txid,
+                                                block: s.block.into(),
+                                            })
+                                            .collect(),
+                                    })
+                                    .collect(),
+                                live: f.live,
+                            })
+                            .collect(),
                     })
                 })
                 .collect::<Result<_, CallError>>()?,
@@ -1307,6 +1447,104 @@ impl Exchange {
         .written()
     }
 
+    /// `POST paid_twice`: a second final paying attempt `landing` of withdrawal `id`, which paid
+    /// `amount` again.
+    ///
+    /// # Errors
+    /// As [`Exchange::address`].
+    pub async fn paid_twice(
+        &self,
+        fenced: Fenced,
+        id: u64,
+        landing: &Landing<'_>,
+        amount: u64,
+        bound: Duration,
+    ) -> Result<Written, CallError> {
+        let body = serde_json::json!({
+            "id": id,
+            "attempt": landing.attempt,
+            "txid": landing.txid,
+            "block": block_json(landing.block),
+            "amount": amount.to_string(),
+            "network_fee": landing.network_fee.to_string(),
+        });
+        decode::<WrittenBody>(
+            self.write("/internal/v1/paid_twice", fenced, body, bound)
+                .await?,
+        )?
+        .written()
+    }
+
+    /// `POST failed`: withdrawal `id` can never land, with its proof and the network fee of the
+    /// journal's attempts among the spenders.
+    ///
+    /// # Errors
+    /// As [`Exchange::address`].
+    pub async fn failed(
+        &self,
+        fenced: Fenced,
+        id: u64,
+        proof: &[Proven],
+        network_fee: u64,
+        bound: Duration,
+    ) -> Result<Written, CallError> {
+        let body = serde_json::json!({
+            "id": id,
+            "proof": proof
+                .iter()
+                .map(|p| serde_json::json!({
+                    "attempt": p.attempt,
+                    "spenders": p
+                        .spenders
+                        .iter()
+                        .map(|s| serde_json::json!({"block": block_json(&s.block), "txid": s.txid}))
+                        .collect::<Vec<_>>(),
+                }))
+                .collect::<Vec<_>>(),
+            "network_fee": network_fee.to_string(),
+        });
+        decode::<WrittenBody>(
+            self.write("/internal/v1/failed", fenced, body, bound)
+                .await?,
+        )?
+        .written()
+    }
+
+    /// `POST reopened`, `POST paid_twice_reversed` or `POST failure_reversed`: a live record of
+    /// withdrawal `id` whose block left the chain.
+    ///
+    /// # Errors
+    /// As [`Exchange::address`].
+    pub async fn reversed(
+        &self,
+        fenced: Fenced,
+        id: u64,
+        reversal: Reversal,
+        bound: Duration,
+    ) -> Result<Written, CallError> {
+        let (path, body) = match reversal {
+            Reversal::Reopened {
+                attempt,
+                occurrence,
+            } => (
+                "/internal/v1/reopened",
+                serde_json::json!({"id": id, "attempt": attempt, "occurrence": occurrence}),
+            ),
+            Reversal::PaidTwice {
+                attempt,
+                occurrence,
+            } => (
+                "/internal/v1/paid_twice_reversed",
+                serde_json::json!({"id": id, "attempt": attempt, "occurrence": occurrence}),
+            ),
+            Reversal::Failure { occurrence } => (
+                "/internal/v1/failure_reversed",
+                serde_json::json!({"id": id, "occurrence": occurrence}),
+            ),
+        };
+        decode::<WrittenBody>(self.write(path, fenced, body, bound).await?)?.written()
+    }
+
     /// `GET cursors?rail=`: the deposits feed's journaled block, if any.
     ///
     /// # Errors
@@ -1411,6 +1649,7 @@ impl Exchange {
         fenced: Fenced,
         rail: &str,
         deposits: &[Pending],
+        attempts: &[(u64, u32, u64)],
         bound: Duration,
     ) -> Result<(), CallError> {
         let body = serde_json::json!({
@@ -1422,7 +1661,14 @@ impl Exchange {
                     "confirmations": p.confirmations,
                 }))
                 .collect::<Vec<_>>(),
-            "attempts": [],
+            "attempts": attempts
+                .iter()
+                .map(|(id, attempt, confirmations)| serde_json::json!({
+                    "id": id,
+                    "attempt": attempt,
+                    "confirmations": confirmations,
+                }))
+                .collect::<Vec<_>>(),
         });
         self.write("/internal/v1/pending", fenced, body, bound)
             .await
