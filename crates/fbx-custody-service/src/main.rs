@@ -60,7 +60,8 @@ async fn main() -> ExitCode {
     }
     let lease = Lease::new(Holder::random(), SystemClock::new());
     tokio::spawn(keep(lease.clone(), exchange.clone()));
-    let mut service = Service::new(exchange, lease, rails, settings.watch_blocks);
+    let mut service = Service::new(exchange, lease, rails, settings.watch_blocks)
+        .fee_cap(settings.bitcoin_fee_cap);
     loop {
         for report in service.pass().await {
             for page in report.pages {

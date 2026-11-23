@@ -14,7 +14,9 @@ use std::time::Duration;
 
 pub mod pass;
 
-use fbx_custody_api::{AccountId, Address, BlockRef, Deposit, Pending};
+use fbx_custody_api::{
+    AccountId, Address, AttemptKind, BlockRef, Broadcast, Deposit, Pending, Signed,
+};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Deserialize;
@@ -722,6 +724,19 @@ pub struct Written {
     pub first: bool,
 }
 
+/// A final attempt as `completed` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Landing<'a> {
+    /// The attempt's number.
+    pub attempt: u32,
+    /// Its transaction id.
+    pub txid: &'a str,
+    /// The final block that holds it.
+    pub block: &'a BlockRef,
+    /// The fee it paid, in satoshis.
+    pub network_fee: u64,
+}
+
 /// A `credit` answer: the record, and the disposition the writer gave the transfer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Credited {
@@ -798,6 +813,226 @@ struct DispositionBody {
 #[derive(Deserialize)]
 struct WatchBody {
     dispositions: Vec<DispositionBody>,
+    withdrawals: Vec<WatchedBody>,
+}
+
+/// What a broadcast record holds, as `watch` shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recorded {
+    /// The network has it.
+    Broadcast,
+    /// The network did not take it.
+    Refused,
+    /// The outcome was not known.
+    Unknown,
+}
+
+impl Recorded {
+    /// The record a broadcast's answer gives.
+    #[must_use]
+    pub const fn of(answer: &Broadcast) -> Self {
+        match answer {
+            Broadcast::Broadcast => Self::Broadcast,
+            Broadcast::Refused { .. } => Self::Refused,
+            Broadcast::Unknown => Self::Unknown,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Broadcast => "broadcast",
+            Self::Refused => "refused",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    fn parse(text: &str) -> Result<Self, CallError> {
+        match text {
+            "broadcast" => Ok(Self::Broadcast),
+            "refused" => Ok(Self::Refused),
+            "unknown" => Ok(Self::Unknown),
+            _ => Err(CallError::Decode(format!(
+                "{text:?} is not a broadcast result"
+            ))),
+        }
+    }
+}
+
+/// One journaled attempt of a withdrawal: its `withdrawal_prepared` fields, whether it was
+/// `sent`, and its broadcast results in journal order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attempt {
+    /// Its number within the withdrawal.
+    pub attempt: u32,
+    /// What it does.
+    pub kind: AttemptKind,
+    /// The journal's bytes, hex.
+    pub tx: String,
+    /// Its transaction id.
+    pub txid: String,
+    /// The network fee journaled, in satoshis.
+    pub network_fee: u64,
+    /// The change output's index.
+    pub change: Option<u32>,
+    /// Whether `sent` is journaled for it.
+    pub sent: bool,
+    /// Its broadcast results, oldest first.
+    pub broadcasts: Vec<Recorded>,
+}
+
+impl Attempt {
+    /// The newest broadcast result journaled, if any.
+    #[must_use]
+    pub fn newest(&self) -> Option<Recorded> {
+        self.broadcasts.last().copied()
+    }
+}
+
+/// One withdrawal of the rail as `watch` shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Watched {
+    /// Its id.
+    pub id: u64,
+    /// Its state.
+    pub state: String,
+    /// Its journaled attempts.
+    pub attempts: Vec<Attempt>,
+}
+
+/// What `watch` answers for a rail: its deposits' dispositions and its withdrawals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Watch {
+    /// Every disposition of the rail's deposits.
+    pub dispositions: Vec<Disposition>,
+    /// The rail's withdrawals with their journaled attempts.
+    pub withdrawals: Vec<Watched>,
+}
+
+impl Watch {
+    /// The journaled attempt `attempt` of withdrawal `id`.
+    #[must_use]
+    pub fn attempt(&self, id: u64, attempt: u32) -> Option<&Attempt> {
+        self.withdrawals
+            .iter()
+            .find(|w| w.id == id)
+            .and_then(|w| w.attempts.iter().find(|a| a.attempt == attempt))
+    }
+}
+
+/// A withdrawal the custody service still has work for, as `withdrawals` answers it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Withdrawal {
+    /// Its id.
+    pub id: u64,
+    /// The address it pays.
+    pub to: Address,
+    /// What it pays, in satoshis.
+    pub amount: u64,
+    /// Its state.
+    pub state: String,
+    /// Whether the writer takes a new attempt's `prepared` now.
+    pub may_prepare: bool,
+    /// Its journaled attempts.
+    pub attempts: Vec<Attempt>,
+}
+
+#[derive(Deserialize)]
+struct AttemptBody {
+    attempt: u32,
+    kind: String,
+    tx: String,
+    txid: String,
+    network_fee: String,
+    change: Option<u32>,
+    sent: bool,
+    broadcasts: Vec<RecordBody>,
+}
+
+#[derive(Deserialize)]
+struct RecordBody {
+    result: String,
+}
+
+#[derive(Deserialize)]
+struct WatchedBody {
+    id: u64,
+    state: String,
+    attempts: Vec<AttemptBody>,
+}
+
+#[derive(Deserialize)]
+struct WithdrawalBody {
+    id: u64,
+    to: String,
+    amount: String,
+    state: String,
+    may_prepare: bool,
+    attempts: Vec<AttemptBody>,
+}
+
+#[derive(Deserialize)]
+struct WithdrawalsBody {
+    withdrawals: Vec<WithdrawalBody>,
+}
+
+fn sats(what: &str, text: &str) -> Result<u64, CallError> {
+    text.parse()
+        .map_err(|_e| CallError::Decode(format!("{what} {text:?} is not a whole number")))
+}
+
+fn kind_of(text: &str) -> Result<AttemptKind, CallError> {
+    match text {
+        "send" => Ok(AttemptKind::Send),
+        "bump" => Ok(AttemptKind::Bump),
+        "cancel" => Ok(AttemptKind::Cancel),
+        _ => Err(CallError::Decode(format!(
+            "{text:?} is not an attempt kind"
+        ))),
+    }
+}
+
+const fn kind_name(kind: AttemptKind) -> &'static str {
+    match kind {
+        AttemptKind::Send => "send",
+        AttemptKind::Bump => "bump",
+        AttemptKind::Cancel => "cancel",
+    }
+}
+
+fn attempts(bodies: Vec<AttemptBody>) -> Result<Vec<Attempt>, CallError> {
+    bodies
+        .into_iter()
+        .map(|a| {
+            Ok(Attempt {
+                attempt: a.attempt,
+                kind: kind_of(&a.kind)?,
+                network_fee: sats("network_fee", &a.network_fee)?,
+                tx: a.tx,
+                txid: a.txid,
+                change: a.change,
+                sent: a.sent,
+                broadcasts: a
+                    .broadcasts
+                    .iter()
+                    .map(|b| Recorded::parse(&b.result))
+                    .collect::<Result<_, _>>()?,
+            })
+        })
+        .collect()
+}
+
+/// A refusal's reason as the journal takes it: 1 to 1,024 code points, no control character.
+fn reason(text: &str) -> String {
+    let clean: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(1_024)
+        .collect();
+    if clean.trim().is_empty() {
+        "refused".to_owned()
+    } else {
+        clean
+    }
 }
 
 #[derive(Deserialize)]
@@ -914,22 +1149,162 @@ impl Exchange {
     ///
     /// # Errors
     /// As [`Exchange::address_requests`].
-    pub async fn watch(&self, rail: &str, bound: Duration) -> Result<Vec<Disposition>, CallError> {
+    pub async fn watch(&self, rail: &str, bound: Duration) -> Result<Watch, CallError> {
         let body: WatchBody = decode(self.read_rail("/internal/v1/watch", rail, bound).await?)?;
-        Ok(body
-            .dispositions
+        Ok(Watch {
+            dispositions: body
+                .dispositions
+                .into_iter()
+                .map(|d| Disposition {
+                    identity: d.identity,
+                    occurrence: d.occurrence,
+                    kind: d.kind,
+                    block: BlockRef {
+                        hash: d.block.hash,
+                        height: d.block.height,
+                    },
+                    live: d.live,
+                })
+                .collect(),
+            withdrawals: body
+                .withdrawals
+                .into_iter()
+                .map(|w| {
+                    Ok(Watched {
+                        id: w.id,
+                        state: w.state,
+                        attempts: attempts(w.attempts)?,
+                    })
+                })
+                .collect::<Result<_, CallError>>()?,
+        })
+    }
+
+    /// `GET withdrawals?rail=`: the rail's withdrawals the service still has work for.
+    ///
+    /// # Errors
+    /// As [`Exchange::address_requests`].
+    pub async fn withdrawals(
+        &self,
+        rail: &str,
+        bound: Duration,
+    ) -> Result<Vec<Withdrawal>, CallError> {
+        let body: WithdrawalsBody = decode(
+            self.read_rail("/internal/v1/withdrawals", rail, bound)
+                .await?,
+        )?;
+        body.withdrawals
             .into_iter()
-            .map(|d| Disposition {
-                identity: d.identity,
-                occurrence: d.occurrence,
-                kind: d.kind,
-                block: BlockRef {
-                    hash: d.block.hash,
-                    height: d.block.height,
-                },
-                live: d.live,
+            .map(|w| {
+                Ok(Withdrawal {
+                    id: w.id,
+                    amount: sats("amount", &w.amount)?,
+                    to: Address::new(w.to),
+                    state: w.state,
+                    may_prepare: w.may_prepare,
+                    attempts: attempts(w.attempts)?,
+                })
             })
-            .collect())
+            .collect()
+    }
+
+    /// `POST prepared`: a signed attempt of withdrawal `id`, before any broadcast.
+    ///
+    /// # Errors
+    /// As [`Exchange::address`].
+    pub async fn prepared(
+        &self,
+        fenced: Fenced,
+        id: u64,
+        signed: &Signed,
+        bound: Duration,
+    ) -> Result<Written, CallError> {
+        let body = serde_json::json!({
+            "id": id,
+            "attempt": signed.attempt,
+            "kind": kind_name(signed.kind),
+            "tx": signed.tx,
+            "txid": signed.txid,
+            "network_fee": signed.fee.to_string(),
+            "change": signed.change,
+            "expiry": null,
+        });
+        decode::<WrittenBody>(
+            self.write("/internal/v1/prepared", fenced, body, bound)
+                .await?,
+        )?
+        .written()
+    }
+
+    /// `POST broadcast`: what the network answered for attempt `attempt` of withdrawal `id`.
+    ///
+    /// # Errors
+    /// As [`Exchange::address`].
+    pub async fn broadcast(
+        &self,
+        fenced: Fenced,
+        id: u64,
+        attempt: u32,
+        answer: &Broadcast,
+        bound: Duration,
+    ) -> Result<Written, CallError> {
+        let why = match answer {
+            Broadcast::Refused { reason: why, .. } => Some(reason(why)),
+            Broadcast::Broadcast | Broadcast::Unknown => None,
+        };
+        let body = serde_json::json!({
+            "id": id,
+            "attempt": attempt,
+            "result": Recorded::of(answer).name(),
+            "reason": why,
+        });
+        decode::<WrittenBody>(
+            self.write("/internal/v1/broadcast", fenced, body, bound)
+                .await?,
+        )?
+        .written()
+    }
+
+    /// `POST sent`: attempt `attempt` of withdrawal `id` is on the network.
+    ///
+    /// # Errors
+    /// As [`Exchange::address`].
+    pub async fn sent(
+        &self,
+        fenced: Fenced,
+        id: u64,
+        attempt: u32,
+        txid: &str,
+        bound: Duration,
+    ) -> Result<Written, CallError> {
+        let body = serde_json::json!({"id": id, "attempt": attempt, "txid": txid});
+        decode::<WrittenBody>(self.write("/internal/v1/sent", fenced, body, bound).await?)?
+            .written()
+    }
+
+    /// `POST completed`: attempt `attempt` of withdrawal `id` is final in `block`.
+    ///
+    /// # Errors
+    /// As [`Exchange::address`].
+    pub async fn completed(
+        &self,
+        fenced: Fenced,
+        id: u64,
+        landing: &Landing<'_>,
+        bound: Duration,
+    ) -> Result<Written, CallError> {
+        let body = serde_json::json!({
+            "id": id,
+            "attempt": landing.attempt,
+            "txid": landing.txid,
+            "block": block_json(landing.block),
+            "network_fee": landing.network_fee.to_string(),
+        });
+        decode::<WrittenBody>(
+            self.write("/internal/v1/completed", fenced, body, bound)
+                .await?,
+        )?
+        .written()
     }
 
     /// `GET cursors?rail=`: the deposits feed's journaled block, if any.

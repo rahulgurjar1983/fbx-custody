@@ -1,12 +1,20 @@
-//! The pass over each rail (spec 3a-3 section 6) on a test journal: removals of deposits,
-//! addresses, deposits and the cursor, and `pending`, each step under the tip rule where it
-//! writes from chain reads.
+//! The pass over each rail (spec 3a-3 section 6) on a test journal.
+//!
+//! Removals of deposits, addresses, deposits and the cursor, withdrawals through the points of
+//! 6d, and `pending`, each step under the tip rule where it writes from chain reads.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use fbx_custody_api::{BlockRef, Cursor, Custody, CustodyError};
+use fbx_custody_api::{
+    Address, BlockRef, Broadcast, Cursor, CustodyError, CustodyWrite, Identity, Outpoint, Pending,
+    Signed, Status,
+};
 
-use crate::{CallError, Clock, Disposition, Exchange, Fenced, Gate, Lease, Renewal, Verdict};
+use crate::{
+    Attempt, CallError, Clock, Disposition, Exchange, Fenced, Gate, Landing, Learned, Lease,
+    Recorded, Renewal, Verdict, Withdrawal,
+};
 
 /// Confirmations that make a block final (spec 3, "Finality").
 pub const FINAL: u64 = 6;
@@ -46,6 +54,8 @@ pub enum Step {
     Addresses,
     /// Deposits and the cursor (6c).
     Deposits,
+    /// Withdrawals (6d).
+    Withdrawals,
     /// `pending`.
     Pending,
 }
@@ -81,6 +91,8 @@ pub struct Report {
     pub end: End,
     /// The pages it raised.
     pub pages: Vec<Page>,
+    /// The deposits it sent as `pending`, own change left out.
+    pub pending: Vec<Pending>,
 }
 
 /// One rail the service runs, with its backend.
@@ -100,11 +112,13 @@ pub struct Service<C, B> {
     gate: Gate,
     rails: Vec<Rail<B>>,
     watch_blocks: u64,
+    fee_cap: Option<u64>,
+    learned: HashMap<(u64, u32), Learned>,
 }
 
-impl<C: Clock, B: Custody + Sync> Service<C, B> {
+impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
     /// A service over `rails`, with a watch window of `watch_blocks` past finality.
-    pub const fn new(
+    pub fn new(
         exchange: Exchange,
         lease: Lease<C>,
         rails: Vec<Rail<B>>,
@@ -116,7 +130,17 @@ impl<C: Clock, B: Custody + Sync> Service<C, B> {
             gate: Gate::new(),
             rails,
             watch_blocks,
+            fee_cap: None,
+            learned: HashMap::new(),
         }
+    }
+
+    /// The most one attempt may pay the network, in satoshis (`FBX_BITCOIN_FEE_CAP`). Without
+    /// it the service signs nothing.
+    #[must_use]
+    pub const fn fee_cap(mut self, cap: u64) -> Self {
+        self.fee_cap = Some(cap);
+        self
     }
 
     /// The lease.
@@ -145,10 +169,18 @@ impl<C: Clock, B: Custody + Sync> Service<C, B> {
                 gate: &mut self.gate,
                 rail,
                 watch_blocks: self.watch_blocks,
+                fee_cap: self.fee_cap,
+                learned: &mut self.learned,
                 token: 0,
+                own: HashSet::new(),
                 pages: Vec::new(),
+                pending: Vec::new(),
             };
-            reports.push(run.run().await);
+            let report = run.run().await;
+            if report.end == End::NewGeneration {
+                self.learned.clear();
+            }
+            reports.push(report);
         }
         reports
     }
@@ -160,11 +192,15 @@ struct Run<'a, C, B> {
     gate: &'a mut Gate,
     rail: &'a Rail<B>,
     watch_blocks: u64,
+    fee_cap: Option<u64>,
+    learned: &'a mut HashMap<(u64, u32), Learned>,
     token: i64,
+    own: HashSet<String>,
     pages: Vec<Page>,
+    pending: Vec<Pending>,
 }
 
-impl<C: Clock, B: Custody + Sync> Run<'_, C, B> {
+impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
     async fn run(mut self) -> Report {
         let end = match self.steps().await {
             Ok(()) => End::Clean,
@@ -174,6 +210,7 @@ impl<C: Clock, B: Custody + Sync> Run<'_, C, B> {
             rail: self.rail.id.clone(),
             end,
             pages: self.pages,
+            pending: self.pending,
         }
     }
 
@@ -234,6 +271,14 @@ impl<C: Clock, B: Custody + Sync> Run<'_, C, B> {
             Ok(watch) => watch,
             Err(e) => return Err(self.exchange_failed(Step::Reads, &e)),
         };
+        let listed = match self
+            .exchange
+            .withdrawals(&self.rail.id, self.lease.bound())
+            .await
+        {
+            Ok(listed) => listed,
+            Err(e) => return Err(self.exchange_failed(Step::Reads, &e)),
+        };
         let cursor = match self
             .exchange
             .cursors(&self.rail.id, self.lease.bound())
@@ -242,10 +287,37 @@ impl<C: Clock, B: Custody + Sync> Run<'_, C, B> {
             Ok(cursor) => cursor,
             Err(e) => return Err(self.exchange_failed(Step::Reads, &e)),
         };
-        self.removals(&watch).await?;
+        self.own = watch
+            .withdrawals
+            .iter()
+            .flat_map(|w| w.attempts.iter().map(|a| a.txid.clone()))
+            .collect();
+        self.removals(&watch.dispositions).await?;
         self.addresses().await?;
         self.deposits(cursor).await?;
+        self.withdrawals(&listed).await?;
         self.pending().await
+    }
+
+    /// Whether `identity` is the rail's own change: a receive of the house address from a
+    /// journaled attempt's transaction (6c point 2).
+    fn own_change(&self, identity: &Identity, house: Option<&Address>) -> bool {
+        self.own.contains(&identity.txid) && house == Some(&identity.to)
+    }
+
+    /// The house address, read only when one of `identities` is from a journaled attempt.
+    async fn house_for<'i>(
+        &mut self,
+        step: Step,
+        mut identities: impl Iterator<Item = &'i Identity>,
+    ) -> Result<Option<Address>, End> {
+        if !identities.any(|i| self.own.contains(&i.txid)) {
+            return Ok(None);
+        }
+        match self.rail.backend.house().await {
+            Ok(house) => Ok(Some(house)),
+            Err(e) => Err(self.node_failed(step, &e)),
+        }
     }
 
     async fn removals(&mut self, watch: &[Disposition]) -> Result<(), End> {
@@ -342,8 +414,14 @@ impl<C: Clock, B: Custody + Sync> Run<'_, C, B> {
         if !still {
             return Err(End::TipMoved(Step::Deposits));
         }
+        let house = self
+            .house_for(Step::Deposits, batch.iter().map(|d| &d.identity))
+            .await?;
         let mut learned = Vec::with_capacity(batch.len());
-        for deposit in &batch {
+        for deposit in batch
+            .iter()
+            .filter(|d| !self.own_change(&d.identity, house.as_ref()))
+        {
             let tag = self.gate.noted();
             let fenced = self.fenced()?;
             match self
@@ -388,6 +466,10 @@ impl<C: Clock, B: Custody + Sync> Run<'_, C, B> {
             Ok(pending) => pending,
             Err(e) => return Err(self.node_failed(Step::Pending, &e)),
         };
+        let house = self
+            .house_for(Step::Pending, pending.iter().map(|p| &p.identity))
+            .await?;
+        pending.retain(|p| !self.own_change(&p.identity, house.as_ref()));
         pending.sort_by_key(|p| std::cmp::Reverse(p.confirmations));
         pending.truncate(MOST_PENDING);
         let fenced = self.fenced()?;
@@ -396,8 +478,316 @@ impl<C: Clock, B: Custody + Sync> Run<'_, C, B> {
             .pending(fenced, &self.rail.id, &pending, self.lease.bound())
             .await
         {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.pending = pending;
+                Ok(())
+            }
             Err(e) => Err(self.exchange_failed(Step::Pending, &e)),
+        }
+    }
+
+    /// Withdrawals (6d) on a test journal: a new `send` through the points of 6d for a
+    /// withdrawal with no attempt, and the after-prepared table for one with attempts.
+    async fn withdrawals(&mut self, listed: &[Withdrawal]) -> Result<(), End> {
+        let mut journaled = Vec::new();
+        for withdrawal in listed {
+            for attempt in &withdrawal.attempts {
+                let signed = self.restore(withdrawal.id, attempt)?;
+                let status = match self.rail.backend.status(&signed).await {
+                    Ok(status) => status,
+                    Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
+                };
+                journaled.push((withdrawal.id, attempt, signed, status));
+            }
+        }
+        let live: Vec<Outpoint> = journaled
+            .iter()
+            .filter(|(_, _, _, status)| {
+                !matches!(status, Status::Final { .. } | Status::Dead { .. })
+            })
+            .flat_map(|(_, _, signed, _)| signed.inputs.iter().cloned())
+            .collect();
+        for withdrawal in listed {
+            let mut mine: Vec<&(u64, &Attempt, Signed, Status)> = journaled
+                .iter()
+                .filter(|(id, _, _, _)| *id == withdrawal.id)
+                .collect();
+            mine.sort_by_key(|(_, attempt, _, _)| attempt.attempt);
+            if let Some((_, attempt, signed, status)) = mine
+                .iter()
+                .find(|(_, a, _, s)| {
+                    matches!(s, Status::Final { .. })
+                        && a.kind != fbx_custody_api::AttemptKind::Cancel
+                })
+                .copied()
+            {
+                self.complete(withdrawal.id, attempt, signed, status)
+                    .await?;
+                continue;
+            }
+            match mine.last() {
+                Some((_, attempt, signed, status)) => {
+                    self.settle(withdrawal.id, attempt, signed, status.clone())
+                        .await?;
+                }
+                None if withdrawal.may_prepare => self.send(withdrawal, &live).await?,
+                None => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn restore(&mut self, id: u64, attempt: &Attempt) -> Result<Signed, End> {
+        match self.rail.backend.restore(
+            &id.to_string(),
+            attempt.attempt,
+            attempt.kind,
+            &attempt.tx,
+            attempt.network_fee,
+            attempt.change,
+        ) {
+            Ok(signed) => Ok(signed),
+            Err(e) => Err(self.node_failed(Step::Withdrawals, &e)),
+        }
+    }
+
+    fn refuse(&mut self, cause: &str, detail: String) -> End {
+        self.page(cause, detail.clone());
+        End::Failed {
+            step: Step::Withdrawals,
+            detail,
+        }
+    }
+
+    /// Points 1 to 5 of 6d for attempt 1, a `send`, then the after-prepared table at once.
+    async fn send(&mut self, withdrawal: &Withdrawal, live: &[Outpoint]) -> Result<(), End> {
+        let Some(cap) = self.fee_cap else {
+            return Err(self.refuse(
+                "fee_cap",
+                format!(
+                    "withdrawal {}: no fee cap is set, so nothing is signed",
+                    withdrawal.id
+                ),
+            ));
+        };
+        let id = withdrawal.id.to_string();
+        let rail = self.rail;
+        let backend = &rail.backend;
+        let terms = match backend
+            .plan(&id, 1, &withdrawal.to, withdrawal.amount, live)
+            .await
+        {
+            Ok(terms) => terms,
+            Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
+        };
+        self.fenced()?;
+        let signed = match backend.sign(&terms, &[], cap).await {
+            Ok(signed) => signed,
+            Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
+        };
+        if signed.fee > cap {
+            return Err(self.refuse(
+                "fee_cap",
+                format!(
+                    "withdrawal {}: a fee of {} is above the cap {cap}; nothing is journaled",
+                    withdrawal.id, signed.fee
+                ),
+            ));
+        }
+        let tag = self.gate.noted();
+        let fenced = self.fenced()?;
+        let written = match self
+            .exchange
+            .prepared(fenced, withdrawal.id, &signed, self.lease.bound())
+            .await
+        {
+            Ok(written) => written,
+            Err(e) => return Err(self.exchange_failed(Step::Withdrawals, &e)),
+        };
+        self.learned.insert(
+            (withdrawal.id, signed.attempt),
+            Gate::learned(written.position, tag),
+        );
+        let attempt = match self.exchange.watch(&self.rail.id, self.lease.bound()).await {
+            Ok(watch) => watch.attempt(withdrawal.id, signed.attempt).cloned(),
+            Err(e) => return Err(self.exchange_failed(Step::Withdrawals, &e)),
+        };
+        let Some(attempt) = attempt else {
+            return Err(self.refuse(
+                "exchange",
+                format!(
+                    "withdrawal {}: watch does not show the prepared attempt {}",
+                    withdrawal.id, signed.attempt
+                ),
+            ));
+        };
+        let journaled = self.restore(withdrawal.id, &attempt)?;
+        self.own.insert(journaled.txid.clone());
+        let status = match self.rail.backend.status(&journaled).await {
+            Ok(status) => status,
+            Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
+        };
+        self.settle(withdrawal.id, &attempt, &journaled, status)
+            .await
+    }
+
+    /// The after-prepared table of 6d for the withdrawal's newest attempt, by its newest result
+    /// and its status.
+    async fn settle(
+        &mut self,
+        id: u64,
+        attempt: &Attempt,
+        signed: &Signed,
+        status: Status,
+    ) -> Result<(), End> {
+        match status {
+            Status::Final { .. } => self.complete(id, attempt, signed, &status).await,
+            Status::Dead { spenders } => {
+                self.page(
+                    "dead",
+                    format!(
+                        "withdrawal {id}: attempt {} can never confirm: spent by {:?}",
+                        attempt.attempt,
+                        spenders.iter().map(|s| &s.txid).collect::<Vec<_>>()
+                    ),
+                );
+                Ok(())
+            }
+            Status::InFlight { .. } => {
+                if attempt.newest() != Some(Recorded::Broadcast) {
+                    self.broadcast(id, attempt, signed).await?;
+                }
+                self.sent(id, attempt, signed).await
+            }
+            Status::NotSent => {
+                if self.broadcast(id, attempt, signed).await? != Some(Broadcast::Broadcast) {
+                    return Ok(());
+                }
+                match self.rail.backend.status(signed).await {
+                    Ok(Status::InFlight { .. }) => self.sent(id, attempt, signed).await,
+                    Ok(_) => Ok(()),
+                    Err(e) => Err(self.node_failed(Step::Withdrawals, &e)),
+                }
+            }
+        }
+    }
+
+    /// Points 6 to 8: the journal's bytes, once their `prepared` record is inside the verified
+    /// run; then `watch`, and a `broadcast` record only when the result differs from the newest.
+    async fn broadcast(
+        &mut self,
+        id: u64,
+        attempt: &Attempt,
+        signed: &Signed,
+    ) -> Result<Option<Broadcast>, End> {
+        let learned = if let Some(learned) = self.learned.get(&(id, attempt.attempt)) {
+            *learned
+        } else {
+            let tag = self.gate.noted();
+            let fenced = self.fenced()?;
+            let written = match self
+                .exchange
+                .prepared(fenced, id, signed, self.lease.bound())
+                .await
+            {
+                Ok(written) => written,
+                Err(e) => return Err(self.exchange_failed(Step::Withdrawals, &e)),
+            };
+            let learned = Gate::learned(written.position, tag);
+            self.learned.insert((id, attempt.attempt), learned);
+            learned
+        };
+        match self
+            .gate
+            .check(self.exchange, &learned, self.lease.bound())
+            .await
+        {
+            Ok(Verdict::Inside) => {}
+            Ok(Verdict::Outside | Verdict::NoVerifiedRun) => return Ok(None),
+            Ok(Verdict::NewGeneration) => return Err(End::NewGeneration),
+            Err(e) => return Err(self.exchange_failed(Step::Withdrawals, &e)),
+        }
+        self.fenced()?;
+        let answer = match self.rail.backend.broadcast(signed).await {
+            Ok(answer) => answer,
+            Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
+        };
+        let newest = match self.exchange.watch(&self.rail.id, self.lease.bound()).await {
+            Ok(watch) => watch.attempt(id, attempt.attempt).and_then(Attempt::newest),
+            Err(e) => return Err(self.exchange_failed(Step::Withdrawals, &e)),
+        };
+        if newest != Some(Recorded::of(&answer)) {
+            let fenced = self.fenced()?;
+            if let Err(e) = self
+                .exchange
+                .broadcast(fenced, id, attempt.attempt, &answer, self.lease.bound())
+                .await
+            {
+                return Err(self.exchange_failed(Step::Withdrawals, &e));
+            }
+        }
+        if let Broadcast::Refused { code, reason } = &answer {
+            self.page(
+                "refused",
+                format!(
+                    "withdrawal {id}: the node refused attempt {} ({code}): {reason}",
+                    attempt.attempt
+                ),
+            );
+        }
+        Ok(Some(answer))
+    }
+
+    /// Point 9: `sent` for an attempt in flight that has none.
+    async fn sent(&mut self, id: u64, attempt: &Attempt, signed: &Signed) -> Result<(), End> {
+        if attempt.sent {
+            return Ok(());
+        }
+        let fenced = self.fenced()?;
+        match self
+            .exchange
+            .sent(
+                fenced,
+                id,
+                attempt.attempt,
+                &signed.txid,
+                self.lease.bound(),
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) => Err(self.exchange_failed(Step::Withdrawals, &e)),
+        }
+    }
+
+    /// Point 10: `completed` for a final paying attempt.
+    async fn complete(
+        &mut self,
+        id: u64,
+        attempt: &Attempt,
+        signed: &Signed,
+        status: &Status,
+    ) -> Result<(), End> {
+        let Status::Final {
+            block, network_fee, ..
+        } = status
+        else {
+            return Ok(());
+        };
+        let fenced = self.fenced()?;
+        let landing = Landing {
+            attempt: attempt.attempt,
+            txid: &signed.txid,
+            block,
+            network_fee: *network_fee,
+        };
+        match self
+            .exchange
+            .completed(fenced, id, &landing, self.lease.bound())
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) => Err(self.exchange_failed(Step::Withdrawals, &e)),
         }
     }
 }

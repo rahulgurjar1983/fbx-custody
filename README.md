@@ -71,13 +71,21 @@ dropped the lease holds nothing. Across a recovery (fbx-exchange's test fixture 
 plan 1y) a record that survived passes the verified-run gate again once its write is repeated, and
 an orphaned one never passes on its old position (row 6).
 
+A withdrawal on a test journal goes through the points of spec 3a-3 section 6d (slice 3): the
+backend plans its coins, signs exactly those terms under the fee cap (`FBX_BITCOIN_FEE_CAP`), the
+signed attempt is journaled with `prepared`, and only the journal's bytes are broadcast, once that
+record is inside the verified run; a `broadcast` result is recorded only when it differs from the
+newest in `watch`, then `sent` once the node has it and `completed` at 6 confirmations. The
+withdrawal's change to the house is neither credited nor sent as `pending`.
+
 - Verify: `check/exchange.sh fetch` (it clones fbx-exchange at its pinned commit, with
   `FBX_EXCHANGE_DEPLOY_KEY` through a short-lived `ssh-agent` when set) and
   `check/exchange_selftest.sh`: `PASS`; then `eval "$(check/exchange.sh)"` (it builds that commit
   and `fbx-recover-at` with the feature `test-util`, and starts its PostgreSQL and MinIO, with no
   deploy key) and `eval "$(check/bitcoind.sh)"`,
   `cargo test -p fbx-custody-service --locked > test.log 2>&1 && python3 check/test_inventory.py
-  test.log --require tests/service.rs tests/clock.rs tests/deposits.rs tests/recovery.rs`: `PASS`; then
+  test.log --require tests/service.rs tests/clock.rs tests/deposits.rs tests/recovery.rs
+  tests/withdrawals.rs`: `PASS`; then
   `check/exchange.sh stop`.
 
 ## URLs never print (spec 4)
