@@ -1,4 +1,4 @@
-//! The custody service's slice 3 (spec 3a-3 section 9, rows 5 (the broadcast), 11 to 15, 25 to 27):
+//! The custody service's slice 3 (spec 3a-3 section 9, rows 5 (the broadcast), 11 to 19, 25 to 27):
 //! withdrawals through the ten points of 6d on a test journal, a stop after each, against a real
 //! fbx-exchange
 //! server at the pinned commit (`check/exchange.sh`) and a real Bitcoin Core 30.2 on regtest
@@ -1819,4 +1819,349 @@ async fn two_live_attempts_apart_page_and_hold() {
         signatures,
         "nothing is signed"
     );
+}
+
+/// Ticks `service` until attempt `index` of withdrawal `id` is sent.
+async fn until_sent(world: &World, service: &mut Custodian, id: u64, index: usize) -> Vec<Report> {
+    tick_until(
+        service,
+        &format!("attempt {} of {id} sent", index + 1),
+        async || {
+            world
+                .attempts(id)
+                .await
+                .get(index)
+                .is_some_and(|a| a["sent"] == true)
+        },
+    )
+    .await
+}
+
+/// The withdrawal's outcomes or failures, as `watch` shows them.
+async fn listed_of(world: &World, id: u64, what: &str) -> Vec<Value> {
+    world
+        .watched(id)
+        .await
+        .map_or_else(Vec::new, |w| w[what].as_array().expect("a list").clone())
+}
+
+#[tokio::test]
+async fn stuck_send_is_bumped() {
+    let world = World::new().await;
+    let mut service = world.service().await;
+    let (user, _) = world.funded(&mut service).await;
+    let (id, to) = world.withdraw(&user).await;
+    until_sent(&world, &mut service, id, 0).await;
+    ticks(&mut service, 2).await;
+    for _ in 0..5 {
+        world.chain.mine_empty(1);
+        ticks(&mut service, 2).await;
+    }
+    assert_eq!(
+        world.attempts(id).await.len(),
+        1,
+        "no bump before 6 blocks unconfirmed"
+    );
+    world.chain.mine_empty(1);
+    until_attempts(&world, &mut service, id, 2).await;
+    let attempts = world.attempts(id).await;
+    assert_eq!(
+        (attempts[1]["attempt"].clone(), attempts[1]["kind"].clone()),
+        (json!(2), json!("bump"))
+    );
+    assert_eq!(
+        spent_by(&world, &attempts[1]["tx"]),
+        spent_by(&world, &attempts[0]["tx"]),
+        "the bump spends the send's coins"
+    );
+    until_sent(&world, &mut service, id, 1).await;
+    let mempool = world.chain.mempool();
+    let bump = attempts[1]["txid"].as_str().expect("a txid").to_owned();
+    assert!(mempool.contains(&bump), "the bump is on the network");
+    assert!(
+        !mempool.contains(&attempts[0]["txid"].as_str().expect("a txid").to_owned()),
+        "it replaced the send"
+    );
+    world.chain.mine(6);
+    tick_until(&mut service, "the completion", async || {
+        world.state(id).await.as_deref() == Some("completed")
+    })
+    .await;
+    let outcomes = listed_of(&world, id, "outcomes").await;
+    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+    assert_eq!(outcomes[0]["attempt"], 2, "exactly the bump is final");
+    assert_eq!(world.paid_to(&to), [AMOUNT], "paid exactly once");
+}
+
+#[tokio::test]
+async fn a_later_attempt_conflicts_with_every_live_attempt() {
+    let world = World::new().await;
+    let mut service = world.service().await;
+    let (user, _) = world.funded_coins(&mut service, 2).await;
+    let (id, _to) = world.withdraw(&user).await;
+    until_sent(&world, &mut service, id, 0).await;
+    tick_until(&mut service, "the bump", async || {
+        if world.attempts(id).await.len() >= 2 {
+            return true;
+        }
+        world.chain.mine_empty(1);
+        false
+    })
+    .await;
+    until_sent(&world, &mut service, id, 1).await;
+    let attempts = world.attempts(id).await;
+    let send = spent_by(&world, &attempts[0]["tx"]);
+    let bump = spent_by(&world, &attempts[1]["tx"]);
+    assert!(
+        bump.iter().any(|c| send.contains(c)),
+        "the bump shares a coin with the send: {send:?} {bump:?}"
+    );
+    stranger(&world, &attempts[1], 200);
+    tick_until(&mut service, "the give-up cancel", async || {
+        if world.attempts(id).await.len() >= 3 {
+            return true;
+        }
+        world.chain.mine_empty(1);
+        false
+    })
+    .await;
+    let attempts = world.attempts(id).await;
+    assert_eq!(
+        (attempts[2]["attempt"].clone(), attempts[2]["kind"].clone()),
+        (json!(3), json!("cancel")),
+        "{attempts:?}"
+    );
+    let cancel = spent_by(&world, &attempts[2]["tx"]);
+    for (n, earlier) in [send, bump].iter().enumerate() {
+        assert!(
+            earlier.iter().any(|c| cancel.contains(c)),
+            "the cancel shares a coin with attempt {}: {earlier:?} {cancel:?}",
+            n + 1
+        );
+    }
+}
+
+/// A withdrawal given up after 6 blocks of refusals ([`refused_setup`]), its cancel sent, under
+/// a service as `holder`.
+async fn given_up(world: &World, holder: Holder) -> (u64, Custodian) {
+    let (id, _) = refused_setup(world, holder).await;
+    let mut next = World::custodian(world.client(), holder, world.chain.backend().await);
+    tick_until(&mut next, "the give-up cancel", async || {
+        if world.attempts(id).await.len() >= 2 {
+            return true;
+        }
+        world.chain.mine_empty(1);
+        false
+    })
+    .await;
+    until_sent(world, &mut next, id, 1).await;
+    assert_eq!(world.attempts(id).await[1]["kind"], "cancel");
+    (id, next)
+}
+
+#[tokio::test]
+async fn fail_needs_a_final_cancel() {
+    let world = World::new().await;
+    let (id, mut next) = given_up(&world, Holder::random()).await;
+    ticks(&mut next, 3).await;
+    assert_ne!(
+        world.state(id).await.as_deref(),
+        Some("failed"),
+        "not with the cancel unconfirmed"
+    );
+    world.chain.mine(5);
+    ticks(&mut next, 3).await;
+    assert_ne!(
+        world.state(id).await.as_deref(),
+        Some("failed"),
+        "not at 5 confirmations"
+    );
+    world.chain.mine(1);
+    tick_until(&mut next, "the failure", async || {
+        world.state(id).await.as_deref() == Some("failed")
+    })
+    .await;
+    ticks(&mut next, 3).await;
+    let attempts = world.attempts(id).await;
+    let cancel = &attempts[1];
+    let failures = listed_of(&world, id, "failures").await;
+    assert_eq!(failures.len(), 1, "one failure: {failures:?}");
+    assert_eq!(failures[0]["live"], true);
+    let proof = failures[0]["proof"].as_array().expect("a proof");
+    assert_eq!(proof.len(), 1, "one entry, the send's: {proof:?}");
+    assert_eq!(proof[0]["attempt"], 1);
+    let spenders = proof[0]["spenders"].as_array().expect("spenders");
+    assert_eq!(spenders.len(), 1, "{spenders:?}");
+    assert_eq!(
+        spenders[0]["txid"], cancel["txid"],
+        "the cancel is the proof"
+    );
+    assert_eq!(
+        failures[0]["network_fee"], cancel["network_fee"],
+        "the network fee is the cancel's"
+    );
+}
+
+#[tokio::test]
+async fn a_replaced_spender_reverses_the_failure() {
+    let world = World::new().await;
+    let (id, mut next) = given_up(&world, Holder::random()).await;
+    world.chain.mine(6);
+    tick_until(&mut next, "the failure", async || {
+        world.state(id).await.as_deref() == Some("failed")
+    })
+    .await;
+    let failures = listed_of(&world, id, "failures").await;
+    let block = failures[0]["proof"][0]["spenders"][0]["block"]["hash"]
+        .as_str()
+        .expect("the proof's block")
+        .to_owned();
+    world.chain.replace(&block);
+    let reports = tick_until(&mut next, "the failure reversed", async || {
+        listed_of(&world, id, "failures")
+            .await
+            .first()
+            .is_some_and(|f| f["live"] == false)
+    })
+    .await;
+    assert!(
+        pages_of(&reports, "reversed") >= 1,
+        "a reversal pages: {reports:?}"
+    );
+    assert_eq!(world.state(id).await.as_deref(), Some("in_flight"));
+    world.chain.mine(6);
+    tick_until(&mut next, "the failure again", async || {
+        world.state(id).await.as_deref() == Some("failed")
+    })
+    .await;
+    let failures = listed_of(&world, id, "failures").await;
+    assert_eq!(failures.len(), 2, "{failures:?}");
+    assert_eq!(
+        (failures[0]["live"].clone(), failures[1]["live"].clone()),
+        (json!(false), json!(true))
+    );
+}
+
+#[tokio::test]
+async fn reorg_reopens_then_settles() {
+    let world = World::new().await;
+    let mut service = world.service().await;
+    let (user, _) = world.funded(&mut service).await;
+    let (id, to) = world.withdraw(&user).await;
+    until_sent(&world, &mut service, id, 0).await;
+    world.chain.mine(6);
+    tick_until(&mut service, "the completion", async || {
+        world.state(id).await.as_deref() == Some("completed")
+    })
+    .await;
+    let block = listed_of(&world, id, "outcomes").await[0]["block"]["hash"]
+        .as_str()
+        .expect("the completion's block")
+        .to_owned();
+    world.chain.replace(&block);
+    let reports = tick_until(&mut service, "the reopening", async || {
+        listed_of(&world, id, "outcomes")
+            .await
+            .first()
+            .is_some_and(|o| o["live"] == false)
+    })
+    .await;
+    assert!(
+        pages_of(&reports, "reversed") >= 1,
+        "a reopening pages: {reports:?}"
+    );
+    assert_eq!(world.state(id).await.as_deref(), Some("in_flight"));
+    world.chain.mine(6);
+    tick_until(&mut service, "the completion again", async || {
+        world.state(id).await.as_deref() == Some("completed")
+    })
+    .await;
+    ticks(&mut service, 3).await;
+    let outcomes = listed_of(&world, id, "outcomes").await;
+    assert_eq!(outcomes.len(), 2, "{outcomes:?}");
+    assert_eq!(
+        (outcomes[0]["live"].clone(), outcomes[1]["live"].clone()),
+        (json!(false), json!(true))
+    );
+    assert_eq!(outcomes[1]["attempt"], 1, "the same attempt settles again");
+    assert_eq!(world.attempts(id).await.len(), 1, "nothing new is planned");
+    assert_eq!(world.paid_to(&to), [AMOUNT], "paid exactly once");
+    assert_eq!(user.btc().await, (FUNDS - AMOUNT).to_string());
+}
+
+#[tokio::test]
+async fn a_second_final_attempt_is_paid_twice() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let (id, to, _user, first) = prepared_and_stopped(&world, holder, 2).await;
+    let (_, conflict) = final_stranger(&world, &first, None);
+    let mut next = World::custodian(world.client(), holder, world.chain.backend().await);
+    until_attempts(&world, &mut next, id, 2).await;
+    until_sent(&world, &mut next, id, 1).await;
+    world.chain.mine(6);
+    tick_until(&mut next, "attempt 2 completed", async || {
+        world.state(id).await.as_deref() == Some("completed")
+    })
+    .await;
+    let second = world.attempts(id).await[1].clone();
+    world.chain.replace(&conflict);
+    world.chain.mine_with(&[
+        first["tx"].as_str().expect("bytes").to_owned(),
+        second["tx"].as_str().expect("bytes").to_owned(),
+    ]);
+    world.chain.mine_empty(5);
+    let reports = tick_until(&mut next, "the paid twice", async || {
+        listed_of(&world, id, "outcomes")
+            .await
+            .iter()
+            .any(|o| o["paid_twice"] == true)
+    })
+    .await;
+    let reports = [reports, ticks(&mut next, 3).await].concat();
+    let outcomes = listed_of(&world, id, "outcomes").await;
+    let twice: Vec<&Value> = outcomes
+        .iter()
+        .filter(|o| o["paid_twice"] == true)
+        .collect();
+    assert_eq!(
+        twice.len(),
+        1,
+        "paid twice journaled exactly once: {outcomes:?}"
+    );
+    let live: Vec<&Value> = outcomes
+        .iter()
+        .filter(|o| o["live"] == true && o["paid_twice"] == false)
+        .collect();
+    assert_eq!(live.len(), 1, "one live completion: {outcomes:?}");
+    assert_ne!(
+        live[0]["attempt"], twice[0]["attempt"],
+        "the completion and the paid twice are the two attempts"
+    );
+    assert!(pages_of(&reports, "paid_twice") >= 1, "{reports:?}");
+    assert_eq!(world.paid_to(&to), [AMOUNT, AMOUNT], "the chain paid twice");
+}
+
+#[tokio::test]
+async fn pending_shows_each_attempt_in_flight() {
+    let world = World::new().await;
+    let mut service = world.service().await;
+    let (user, _) = world.funded(&mut service).await;
+    let (id, _) = world.withdraw(&user).await;
+    until_sent(&world, &mut service, id, 0).await;
+    world.chain.mine(2);
+    tick_until(
+        &mut service,
+        "the attempt's confirmations shown",
+        async || {
+            let (status, body) = user.signed("GET", "/v1/withdrawals", "").await;
+            assert_eq!(status, 200, "{body}");
+            body["withdrawals"]
+                .as_array()
+                .expect("withdrawals")
+                .iter()
+                .find(|w| w["id"] == id)
+                .is_some_and(|w| w["attempts"][0]["confirmations"] == 2)
+        },
+    )
+    .await;
 }
