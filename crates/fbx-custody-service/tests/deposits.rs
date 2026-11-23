@@ -207,15 +207,15 @@ async fn take_over(service: &mut Custodian) {
 
 /// Runs ticks until `done` holds after one, for at most `PASSES` ticks.
 async fn tick_until(service: &mut Custodian, what: &str, mut done: impl AsyncFnMut() -> bool) {
+    let mut last = Vec::new();
     for _ in 0..PASSES {
-        let reports = service.tick().await;
+        last = service.tick().await;
         if done().await {
             return;
         }
-        let _ = reports;
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    panic!("{what}: not within {PASSES} ticks");
+    panic!("{what}: not within {PASSES} ticks; the last pass: {last:?}");
 }
 
 async fn with_address(world: &World, service: &mut Custodian) -> (User, String) {
@@ -440,4 +440,149 @@ async fn pending_deposits_are_shown() {
     })
     .await;
     assert_eq!(user.btc().await, "0", "pending is shown, never credited");
+}
+
+#[tokio::test]
+async fn no_verified_position_stops_broadcasts_and_cursors() {
+    let bucket = format!("fbx-custody-nobody-{:016x}", Holder::random().0 >> 64);
+    let world = World::with(&[
+        ("FBX_BACKUP_POSITION", "verifier"),
+        ("FBX_BACKUP_BUCKET", &bucket),
+    ])
+    .await;
+    assert_eq!(
+        world.client().verified_run(TICK).await,
+        Err(fbx_custody_service::CallError::Answer {
+            status: 503,
+            code: Some("backup".to_owned()),
+        }),
+        "an exchange whose verifier never writes has no verified position"
+    );
+    let mut service = world.service().await;
+    let user = world.account().await;
+    tick_until(&mut service, "the address journaled", async || {
+        world
+            .read(&format!("/internal/v1/address_requests?rail={RAIL}"))
+            .await
+            == json!({"accounts": []})
+    })
+    .await;
+    let address = world
+        .chain
+        .backend()
+        .await
+        .address(user.id())
+        .await
+        .expect("the account's address in the wallet");
+    let txid = world.chain.pay(address.as_str(), PAID);
+    world.chain.mine(6);
+    tick_until(&mut service, "the credit", async || {
+        user.btc().await == PAID.to_string()
+    })
+    .await;
+    assert_eq!(world.cursor().await, None, "no cursor moves");
+    let (_, old) = world.block_of(&txid);
+    world.reorganise(&txid);
+    tick_until(&mut service, "the removal", async || {
+        deposits_of(&user.deposits().await)
+            .iter()
+            .any(|(state, height, _)| state == "removed" && *height == old)
+    })
+    .await;
+    for _ in 0..3 {
+        service.tick().await;
+    }
+    assert_eq!(world.cursor().await, None, "still no cursor moves");
+}
+
+#[tokio::test]
+async fn reorg_removes_and_recredits() {
+    let world = World::new().await;
+    let mut service = world.service().await;
+    let (user, address) = with_address(&world, &mut service).await;
+    let txid = world.chain.pay(&address, PAID);
+    world.chain.mine(6);
+    let (_, old) = world.block_of(&txid);
+    tick_until(
+        &mut service,
+        "the credit and the cursor past it",
+        async || world.cursor().await.is_some_and(|c| c >= old),
+    )
+    .await;
+    assert_eq!(user.btc().await, PAID.to_string());
+    let (new_hash, new) = world.reorganise(&txid);
+    tick_until(&mut service, "the removal and the new credit", async || {
+        deposits_of(&user.deposits().await).len() == 2
+    })
+    .await;
+    let mut seen = deposits_of(&user.deposits().await);
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            ("credited".to_owned(), new, txid.clone()),
+            ("removed".to_owned(), old, txid.clone()),
+        ]
+    );
+    assert_eq!(user.btc().await, PAID.to_string(), "credited once, net");
+    let mut dispositions: Vec<(u64, bool, String)> = world
+        .dispositions()
+        .await
+        .iter()
+        .map(|d| {
+            (
+                d["occurrence"].as_u64().expect("an occurrence"),
+                d["live"].as_bool().expect("live"),
+                d["block"]["hash"].as_str().expect("a hash").to_owned(),
+            )
+        })
+        .collect();
+    dispositions.sort();
+    assert_eq!(dispositions.len(), 2, "{dispositions:?}");
+    assert_eq!(
+        (dispositions[0].0, dispositions[0].1),
+        (1, false),
+        "the first occurrence is removed"
+    );
+    assert_eq!(
+        dispositions[1],
+        (2, true, new_hash),
+        "the re-mined deposit is a new occurrence"
+    );
+}
+
+#[tokio::test]
+async fn a_moving_tip_discards_the_steps_reads() {
+    let world = World::new().await;
+    let proxy = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let backend = BitcoinNode::connect(world.chain.rpc_at(&proxy.url, "fbx"))
+        .await
+        .expect("the backend connects through the proxy");
+    let mut service = world.custodian(world.client(), backend).await;
+    let (user, address) = with_address(&world, &mut service).await;
+    world.chain.pay(&address, PAID);
+    world.chain.mine(6);
+    let seen = proxy.count("listsinceblock", NodeStep::Arrived);
+    proxy.hold("listsinceblock");
+    let pass = tokio::spawn(async move {
+        let reports = service.pass().await;
+        (service, reports)
+    });
+    proxy
+        .reached("listsinceblock", NodeStep::Arrived, seen + 1)
+        .await;
+    world.chain.mine(1);
+    proxy.release("listsinceblock");
+    let (mut service, reports): (Custodian, Vec<Report>) = pass.await.expect("the pass");
+    assert_eq!(
+        reports.iter().map(|r| &r.end).collect::<Vec<_>>(),
+        [&End::TipMoved(Step::Deposits)],
+        "{reports:?}"
+    );
+    assert_eq!(user.btc().await, "0", "nothing is written from the reads");
+    assert_eq!(world.dispositions().await, Vec::<Value>::new());
+    tick_until(&mut service, "the credit on a still tip", async || {
+        user.btc().await == PAID.to_string()
+    })
+    .await;
 }
