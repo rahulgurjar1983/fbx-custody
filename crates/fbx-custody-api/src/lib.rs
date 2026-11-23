@@ -459,6 +459,24 @@ pub trait CustodyWrite: Custody {
         next: u32,
     ) -> impl Future<Output = Result<Terms, CustodyError>> + Send;
 
+    /// The terms of a bump of the live attempt `live` as attempt `next`: the same coins, `to` and
+    /// `amount`, kind `bump`. An attempt whose every coin is spent in the chain is an error: no
+    /// bump would conflict with it. Signs nothing.
+    fn plan_bump(
+        &self,
+        live: &Terms,
+        next: u32,
+    ) -> impl Future<Output = Result<Terms, CustodyError>> + Send;
+
+    /// The address and amount a send or a bump pays: its one output beside the change, read from
+    /// its own bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`CustodyError::Decode`] for a cancel, bytes that are no transaction of the network, or
+    /// outputs other than one payment beside the named change.
+    fn payment(&self, signed: &Signed) -> Result<(Address, u64), CustodyError>;
+
     /// Signs exactly `terms`: its coins and no other, `to` paid exactly `amount`, any other output
     /// to the house, and a fee at most `fee_cap` and above each of `replaces` by the BIP 125
     /// minimum. Any term it cannot meet is an error before the wallet signs. Not broadcast.

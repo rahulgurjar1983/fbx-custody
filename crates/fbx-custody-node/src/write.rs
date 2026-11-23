@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock, PoisonError};
 
 use fbx_custody_api::{
-    Address, AttemptKind, BlockRef, Broadcast, CustodyError, CustodyWrite, Outpoint, Reserved,
-    Signed, Spender, Status, Terms,
+    Address, AttemptKind, BlockRef, Broadcast, CustodyError, CustodyWrite, Network, Outpoint,
+    Reserved, Signed, Spender, Status, Terms,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1087,6 +1087,90 @@ impl BitcoinNode {
     }
 }
 
+impl BitcoinNode {
+    /// Signs a bump's terms without the wallet's funding: every reserved coin, `to` paid its
+    /// amount, the rest less the fee to the house; the fee the replaced fees' sum plus the size
+    /// estimate at [`FEE_RATE`] + 1, as a cancel's. [`Self::terms_met`] checks it before the
+    /// wallet signs.
+    async fn sign_bump(
+        &self,
+        terms: &Terms,
+        replaces: &[Signed],
+        fee_cap: u64,
+    ) -> Result<Signed, CustodyError> {
+        let refused = |detail: String| CustodyError::Decode {
+            method: "sign",
+            detail,
+        };
+        let Reserved::Outpoints(coins) = &terms.reserved;
+        if coins.is_empty() || replaces.is_empty() {
+            return Err(refused(
+                "a bump reserves coins and replaces an attempt".to_owned(),
+            ));
+        }
+        let house = self.house().await?;
+        if terms.to == house {
+            return Err(refused(
+                "a withdrawal may not pay the house's own address".to_owned(),
+            ));
+        }
+        let mut total = 0u64;
+        for coin in coins {
+            total = total
+                .checked_add(self.coin_value(coin).await?)
+                .ok_or_else(|| overflow("the coins' total"))?;
+        }
+        let (size, fee) = cancel_fee(coins.len(), replaces)?;
+        let size = size
+            .checked_add(BYTES_PER_OUTPUT)
+            .ok_or_else(|| overflow("the bump's size"))?;
+        let fee = fee
+            .checked_add(BYTES_PER_OUTPUT * (FEE_RATE + 1))
+            .ok_or_else(|| overflow("the bump's fee"))?;
+        let rest = total
+            .checked_sub(terms.amount)
+            .and_then(|r| r.checked_sub(fee))
+            .ok_or_else(|| overflow("the coins do not cover the bump's amount and fee"))?;
+        let ins: Vec<Value> = coins
+            .iter()
+            .map(|c| json!({"txid": c.txid, "vout": c.vout, "sequence": 0xffff_fffd_u32}))
+            .collect();
+        let psbt: String = self
+            .call(
+                "createpsbt",
+                json!([
+                    ins,
+                    [{terms.to.as_str(): btc(terms.amount)}, {house.as_str(): btc(rest)}]
+                ]),
+                false,
+            )
+            .await?;
+        let decoded: DecodedPsbt = self.call("decodepsbt", json!([psbt]), false).await?;
+        let unsigned = Unsigned {
+            tx: decoded.tx,
+            change: Some(1),
+            size,
+        };
+        let checked = self
+            .terms_met(terms, &unsigned, &house, replaces, fee_cap)
+            .await?;
+        if checked != fee {
+            return Err(refused(format!(
+                "the bump pays a fee of {checked}, not {fee}"
+            )));
+        }
+        let hex = self.sign_psbt(psbt).await?;
+        self.signed(
+            &terms.withdrawal,
+            terms.attempt,
+            AttemptKind::Bump,
+            hex,
+            Some(1),
+        )
+        .await
+    }
+}
+
 /// A cancel of `coins` coins replacing `replaces`: its size estimate in virtual bytes and its
 /// fee, the replaced fees' sum plus that size at [`FEE_RATE`] + 1.
 fn cancel_fee(coins: usize, replaces: &[Signed]) -> Result<(u64, u64), CustodyError> {
@@ -1382,6 +1466,66 @@ impl CustodyWrite for BitcoinNode {
         })
     }
 
+    async fn plan_bump(&self, live: &Terms, next: u32) -> Result<Terms, CustodyError> {
+        let Reserved::Outpoints(coins) = &live.reserved;
+        let mut conflicts = false;
+        for coin in coins {
+            let out: Value = self
+                .call("gettxout", json!([coin.txid, coin.vout, false]), false)
+                .await?;
+            conflicts |= !out.is_null();
+        }
+        if live.kind == AttemptKind::Cancel || !conflicts {
+            return Err(CustodyError::Decode {
+                method: "plan_bump",
+                detail: format!(
+                    "attempt {} is a cancel or has every coin spent in the chain: no bump conflicts with it",
+                    live.attempt
+                ),
+            });
+        }
+        Ok(Terms {
+            attempt: next,
+            kind: AttemptKind::Bump,
+            ..live.clone()
+        })
+    }
+
+    fn payment(&self, signed: &Signed) -> Result<(Address, u64), CustodyError> {
+        let refused = |detail: String| CustodyError::Decode {
+            method: "payment",
+            detail,
+        };
+        if signed.kind == AttemptKind::Cancel {
+            return Err(refused(format!("attempt {} is a cancel", signed.attempt)));
+        }
+        let decoded: bitcoin::Transaction = bitcoin::consensus::encode::deserialize_hex(&signed.tx)
+            .map_err(|e| refused(format!("the journal's bytes are no transaction: {e}")))?;
+        let change = signed.change.and_then(|c| usize::try_from(c).ok());
+        let paying: Vec<&bitcoin::TxOut> = decoded
+            .output
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| Some(*i) != change)
+            .map(|(_, o)| o)
+            .collect();
+        let [only] = paying[..] else {
+            return Err(refused(format!(
+                "attempt {} has {} outputs beside its change, not one",
+                signed.attempt,
+                paying.len()
+            )));
+        };
+        let params = match self.network {
+            Network::BitcoinRegtest => bitcoin::Network::Regtest,
+            Network::BitcoinTestnet4 => bitcoin::Network::Testnet,
+            Network::BitcoinMainnet => bitcoin::Network::Bitcoin,
+        };
+        let to = bitcoin::Address::from_script(&only.script_pubkey, params)
+            .map_err(|e| refused(format!("the payment has no address: {e}")))?;
+        Ok((Address::new(to.to_string()), only.value.to_sat()))
+    }
+
     async fn sign(
         &self,
         terms: &Terms,
@@ -1394,6 +1538,9 @@ impl CustodyWrite for BitcoinNode {
         };
         if terms.kind == AttemptKind::Cancel {
             return self.sign_cancel(terms, replaces, fee_cap).await;
+        }
+        if terms.kind == AttemptKind::Bump {
+            return self.sign_bump(terms, replaces, fee_cap).await;
         }
         let Reserved::Outpoints(coins) = &terms.reserved;
         if coins.is_empty() {
