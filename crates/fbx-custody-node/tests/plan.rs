@@ -4,8 +4,8 @@
 use std::collections::BTreeSet;
 
 use fbx_custody_api::{
-    Address, AttemptKind, Broadcast, Custody, CustodyWrite, Outpoint, Reserved, Signed, Status,
-    Terms,
+    Address, AttemptKind, BlockRef, Broadcast, Custody, CustodyWrite, Outpoint, Reserved, Signed,
+    Spender, Status, Terms,
 };
 use fbx_custody_node::BitcoinNode;
 use serde_json::{Value, json};
@@ -448,4 +448,48 @@ async fn a_cancel_signs_exactly_its_terms_and_replaces_the_send() {
         custody.status(&send).await,
         Ok(Status::Dead { .. })
     ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pays_is_one_exact_output() {
+    let (chain, _proxy, custody) = funded(&[COIN, COIN]).await;
+    let terms = planned(&chain, &custody).await;
+    let signed = custody.sign(&terms, &[], u64::MAX).await.expect("signed");
+    assert_eq!(custody.broadcast(&signed).await, Ok(Broadcast::Broadcast));
+    chain.mine(6);
+    let Ok(Status::Final { block, .. }) = custody.status(&signed).await else {
+        panic!("the send is final");
+    };
+    let spender = Spender {
+        txid: signed.txid.clone(),
+        block: block.clone(),
+    };
+    assert_eq!(custody.pays(&spender, &terms.to, PAID).await, Ok(true));
+    assert_eq!(
+        custody.pays(&spender, &terms.to, PAID + 1).await,
+        Ok(false),
+        "another amount is not paid"
+    );
+    assert_eq!(
+        custody.pays(&spender, &terms.to, PAID - 1).await,
+        Ok(false),
+        "less is not paid"
+    );
+    let house = custody.house().await.expect("the house");
+    assert_eq!(
+        custody.pays(&spender, &house, PAID).await,
+        Ok(false),
+        "another address is not paid"
+    );
+    let elsewhere = Spender {
+        txid: signed.txid.clone(),
+        block: BlockRef {
+            hash: chain.block_at(1),
+            height: 1,
+        },
+    };
+    assert!(
+        custody.pays(&elsewhere, &terms.to, PAID).await.is_err(),
+        "a spender not in its named block is an error, never false"
+    );
 }
