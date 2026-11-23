@@ -622,7 +622,7 @@ pilot's start, which is further blocked by the last column.
 |---|---|---|---|---|---|---|
 | 1 | the crate, settings, the mutual-TLS client, the lease task and its clock, the gate (section 5), standby | 1o: `lease`, `verified_run`; `journal` (**new**); 1z: a test journal launched with rails | `check/exchange.sh`; `rcgen`; the injected clock | 1, 2, 3, 4 (the lease) | none since fbx-exchange 7db13dcb (part b below) | |
 | 2 | removals of deposits, addresses, deposits, the cursor, `pending`, the tip rule, on a test journal | 1o: `address_requests`, `address`, `credit`, `removed`, `pending`, `watch`, `cursors`, `cursor` | as 1; the exchange proxy; a second node for reorganisations | 4 (no fenced call), 5 (the cursor), 6, 8, 9, 10 (the address), 24 (deposits), 28 (the renewal) | 19 done (fbx-exchange b4330885) | needs 17 |
-| 3 | `plan`, `sign`, `spenders`, `tip` in the interface and the node backend; withdrawals on a test journal: the ten points, the after-prepared table, spenders first, the five rules, bumps, paid twice, failure, reversals; the late-call bounds | 1o: `withdrawals`, `prepared`, `broadcast`, `sent`, `completed`, `reopened`, `paid_twice`, `paid_twice_reversed`, `failed`, `failure_reversed` | as 2; the node RPC proxy; the stop points | 5 (the broadcast), 7, 11 to 23, 25 to 27 | needs 19 (row 7), 23 | needs 17 |
+| 3 | `plan`, `sign`, `spenders`, `tip` in the interface and the node backend; withdrawals on a test journal: the ten points, the after-prepared table, spenders first, the five rules, bumps, paid twice, failure, reversals; the late-call bounds | 1o: `withdrawals`, `prepared`, `broadcast`, `sent`, `completed`, `reopened`, `paid_twice`, `paid_twice_reversed`, `failed`, `failure_reversed` | as 2; the node RPC proxy; the stop points | 5 (the broadcast), 7, 11 to 23, 25 to 27 | none since fbx-exchange b4330885: 19 done; 23 met on mainnet, and a test journal relies on the service's rule (slice 3 plan below) | needs 17 |
 | 4 | reconciliation | 1o: `cut`, `reconcile` | as 2 | 24 (reconciliation) | | |
 | 5 | the backend parts regtest can exercise: `origin`, `holdings`, `tip`, `spenders`; the wallet rules (no wallet created; a missing, unencrypted or legacy wallet refused; unlocked for one signing call) under the backend's pilot flag, the mode certification uses on testnet4 (1m Done-when 33); `chain_network`'s refusal of a test chain for a mainnet journal | nothing: it can start today | bitcoind on regtest with an encrypted descriptor wallet | 29, 30, 46 | | taking `main` itself: no CI or certification node runs on `main`, so the pilot's start check is its first run |
 | 6 | the mainnet journal: `authorize`, the `house_address` gate, `origin` on `credit`, `rail_state`, fresh flags, section 6h, the safety cancel, the mainnet spender rule, one `send`, proofs for attempts never prepared | 1o: `authorize`, `rail_state`, `credit` and `prepared` (changed), `watch` (changed); 1m's Rust (flags, authorization) | as 3; pilot rules on regtest | 10 (the flags), 13 and 26 (mainnet), 31 to 39, 44 | needs 2, 3, 7, 8, 9, 13, 16, 18 (row 38) | needs 10, 11, 12 |
@@ -1019,6 +1019,112 @@ end of the new generation is posted.
 Each is red without the code commit (`check/exchange.sh` exporting no `FBX_RECOVER_AT_EXE`).
 Row 7 stays slice 3's.
 
+### Slice 3 plan, measured 2026-11-24
+
+**The pin stays** at fbx-exchange `b43308851f279b8b2454e571bca50d306b1fc6b3`: it routes every call
+slice 3 needs (`crates/fbx-api/src/internal.rs:134-161`: `withdrawals`, `prepared`, `broadcast`,
+`sent`, `completed`, `reopened`, `paid_twice`, `paid_twice_reversed`, `failed`,
+`failure_reversed`).
+
+**What that commit answers**, spiked on 2026-11-24 with a throwaway test against the built binary
+on a regtest-rail journal and Bitcoin Core 30.2 (`custody-s3-spike.txt`, its source
+`custody-s3-spike-test.rs`; not committed):
+
+| Call | Answer |
+|---|---|
+| `fbx-exchange key create --scope withdraw` | exit 1, "--scope must be trade or read"; `GET /v1/keys` is 404 (the key routes need sessions, which the test exchange has not) |
+| `POST /v1/withdrawals` with a trade key | 403 `scope`, "this key lacks the withdraw permission" |
+| the same, after the test sets the key's `permissions` to `{read,trade,withdraw}` and `ranges` to `{127.0.0.1/32}` in the key store (`public.api_key`) | 201 `{id}`; `GET /v1/withdrawals` shows it `requested` |
+| `GET withdrawals?rail=` | `{withdrawals: [{id, account, to, amount, fee, state, may_prepare, attempts, outcomes, failures}]}`, `amount` in satoshis as a decimal string; a `completed` withdrawal is no longer listed |
+| `POST prepared {holder, token, id, attempt, kind, tx, txid, network_fee, change, expiry}` | 200 `{position, first: true}`; a repeat, also with another `network_fee`, `first: false` at the first position (a test journal checks no terms); `change` is the change output's index, as `Signed.change` |
+| `POST broadcast {holder, token, id, attempt, result, reason}`, the same result twice | two records, each `first: true` at its own position: on a test journal every call is a record (need 23 below) |
+| `GET watch?rail=`, withdrawals | `{id, state, attempts: [{attempt, kind, tx, txid, network_fee, change, expiry, sent, broadcasts: [{result, reason}]}], outcomes: [{paid_twice, attempt, occurrence, txid, block, network_fee, live}], failures}`; no attempt carries its inputs |
+| `POST completed {holder, token, id, attempt, txid, block, network_fee}` from `sending`, no `sent` | 200 `{position, first, occurrence}`; the writer reads no chain: the block is the service's word |
+| `POST sent` once completed | 409 `refused` "a sent from sending naming the newest prepared attempt not yet sent" |
+| `POST completed` again with another block | 409 `refused` "a completion while another is live" |
+| `GET rail_state?rail=` | `{closing: false, funding_stop: false, house: null, paused: [], wallets: []}` |
+| the backend's `deposits(None)` after the withdrawal is final | the deposit and the withdrawal's change to `house()` (row 11's case, measured) |
+| Core: `walletcreatefundedpsbt` with a locked coin as its only preset input, `add_inputs` false | funds; the coin stays locked (by hand, `bitcoin-cli`) |
+
+**Need 23 at the pin: met on a mainnet journal only.** The writer answers a repeat of an attempt's
+newest result with its record only when the journal is mainnet (`broadcast_retry`,
+`crates/fbx-server/src/ledgers.rs:2963`, `self.is_mainnet().then(…)`), as 1c section 4 now says
+("This holds in a mainnet journal only"). On a test journal every `POST broadcast` is a record, so
+there the service's own rule (6d: call `broadcast` only when the result in hand differs from the
+newest in `watch`) is the one guard, and the rows that count results read `watch`'s `broadcasts`.
+Slice 3 runs on a test journal, so need 23 blocks nothing here; it stays open for slice 6 only in
+that the mainnet answer is the writer's.
+
+**The withdraw key is a fixture.** At the pin nothing a test can run makes a key with the
+withdraw permission: `key create` takes `trade` and `read` only, and the key routes need a
+session. The harness makes a trade key with `key create`, then sets `permissions` and `ranges` in
+the exchange's key store with one `UPDATE`, as plan 1y's harness clears the lease row; the
+exchange then takes the withdrawal as any. Nothing the exchange decides is replaced: it still
+checks the key, the range, the balance, the minimum and the rail. Owner question: a
+`key create --scope withdraw --range <CIDR>` outside production in fbx-exchange would replace it.
+
+**The house on a test journal.** `rail_state` gives no house on a test journal (no
+`house_address` record). Change and cancels pay the backend's `house()`, the address labelled
+`house` in the wallet. Row 23's `change_pays_the_journaled_house_address` checks on a test journal
+that the change pays `house()` and no other address of the wallet; the comparison with
+`rail_state`'s `house` is slice 6's (the mainnet start check of section 3).
+
+**The interface, as built in step 2** (`fbx-custody-api`, the node backend):
+- `Terms {withdrawal, attempt, kind, to, amount, reserved}` as section 6 says.
+- `plan(withdrawal, attempt, to, amount, live)`: `relock(live)`, then `walletcreatefundedpsbt` as
+  `prepare` does (`lockUnspents`), and the PSBT's inputs as `reserved`; nothing is signed. On an
+  error the locks become `live` again.
+- `sign(terms, replaces, fee_cap)`: `walletcreatefundedpsbt` over exactly the reserved coins
+  (`add_inputs` false, `changeAddress` `house()`), or for a cancel `createrawtransaction` paying
+  all to `house()`; then, before any signature: the inputs are the reserved coins, `to` is paid
+  exactly `amount` once, any other output pays `house()`, the fee is at most `fee_cap` and above
+  each of `replaces`' by the BIP 125 minimum (1 sat/vB of the new size). Only then
+  `walletprocesspsbt` (through the backend's signing exclusion) and `finalizepsbt`.
+- `restore(withdrawal, attempt, kind, tx, network_fee, change)`: the journal's attempt as a
+  `Signed`, its inputs and `txid` decoded from `tx` with the `bitcoin` crate, which the backend
+  already uses; no RPC. **New**: `watch` gives no inputs, and `status` needs them.
+- `tip` and `spenders` are built and tested since slice 5 (`tip_is_the_best_block_and_its_header_time`,
+  `spenders_are_only_final_spends`); step 2 adds nothing to them.
+- `prepare`, `bump` and `cancel` keep their 3a-2 code: the pilot tests count their signing calls
+  (`the_wallet_locks_after_one_signature`), and the service calls `plan` and `sign` only.
+  `plan_bump` and `plan_cancel` come with step 6 (bumps and failure), with the cancel's fee rule
+  of `cancel` (the replaced fees' sum plus the new size at `FEE_RATE + 1`).
+
+**The harness, added in this slice.** The node RPC proxy of `fbx-custody-node/tests/common`
+(hold, release or drop a named call) is used as slice 2 uses it. **The stop points**: under the
+crate's `test-util` feature, `Service::stop_after(point)` ends the rail's pass right after the
+numbered point of 6d's table (1, 4, 5, 6, 7 before the node call, 7 after it, 8, 9, 10), as a
+kill there leaves it, since the service keeps nothing on disk; the next service is a new value.
+**A withdrawal** is a funded account (a credited deposit, as slice 2's tests make one), the
+fixture key above and a signed `POST /v1/withdrawals`.
+
+**The tests**, each red without its step's code:
+- step 2 (node, `fbx-custody-node/tests/plan.rs`): `plan_signs_nothing_and_locks_its_coins`;
+  row 23 `sign_spends_exactly_its_terms`, `change_pays_the_journaled_house_address` (test journal:
+  `house()`), `a_fee_above_the_cap_is_not_signed` (the proxy counts no `walletprocesspsbt`); row 22
+  `two_signatures_of_one_terms_share_every_input`; `a_replacement_pays_more_than_each_it_replaces`;
+  `restore_gives_back_the_signed_attempt`.
+- step 3 (service, `tests/withdrawals.rs`): row 12 `withdrawal_pays_once_and_completes`; row 11
+  `own_change_is_not_a_deposit`; row 5's broadcast half in `no_verified_position_stops_broadcasts_and_cursors`'s
+  withdrawal twin `no_verified_position_broadcasts_nothing`.
+- step 4: row 13 `kill_at_every_point_pays_once`; row 14 `a_killed_binary_resumes_and_pays_once`;
+  row 15's six; row 7 `a_recovery_between_check_and_act_keeps_the_record`.
+- step 5: rows 25 to 27: `a_later_attempt_conflicts_with_every_live_attempt`,
+  `no_new_send_while_an_attempt_is_live`, `no_coin_is_shared_with_another_withdrawal`,
+  `spenders_are_classified_before_any_plan`, `a_revived_coin_is_live_at_the_next_act`.
+- step 6: rows 16 to 19: `stuck_send_is_bumped`, `a_second_final_attempt_is_paid_twice`,
+  `fail_needs_a_final_cancel`, `a_replaced_spender_reverses_the_failure`,
+  `reorg_reopens_then_settles`.
+- step 7: rows 20 and 21: `no_signing_with_under_10_seconds_of_lease`,
+  `no_lock_or_send_call_with_under_rpc_bound_left`, `a_slow_signature_is_discarded`,
+  `a_held_broadcast_across_a_takeover_sends_journaled_bytes`, `a_held_relock_shares_no_coin`;
+  and `a_refusal_pages_only_when_the_next_pass_is_refused_the_same_way`.
+
+**Build or buy.** Searched on 2026-11-24, "Bitcoin Core walletcreatefundedpsbt preset inputs
+add_inputs false locked coin", "rust bitcoin crate consensus deserialize transaction txid": Core
+funds preset inputs itself (the spike above), and `bitcoin` 0.32's `consensus::deserialize` and
+`Transaction::compute_txid` decode a journaled transaction; nothing is hand-rolled.
+
 ## 9. Done when
 
 Every test runs the real service library, or the binary where the outcome is a start or an exit,
@@ -1188,4 +1294,6 @@ Items 1 to 13, 16 to 19 and 23 block the pilot's start (section 8 says which sli
     result equals the attempt's newest journaled result writes no record" (6d). Spec 3, "Records",
     changes with it: "Every broadcast and its result (…), so a restart knows what was tried"
     becomes "Every change of an attempt's broadcast result …"; a restart still knows the newest
-    result of every attempt, which is all it reads. Blocks slice 3.
+    result of every attempt, which is all it reads. **Met on a mainnet journal** at fbx-exchange
+    b4330885 (1c section 4 keeps "one record per broadcast" on a test journal); slice 3, on a test
+    journal, relies on the service's own rule ("Slice 3 plan, measured 2026-11-24").
