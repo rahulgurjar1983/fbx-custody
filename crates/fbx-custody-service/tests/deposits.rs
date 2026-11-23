@@ -17,7 +17,7 @@ use chain::proxy::{Proxy as NodeProxy, Step as NodeStep};
 use common::{Pki, Proxy, REGTEST, Server, User, owner_file};
 use fbx_custody_api::Custody;
 use fbx_custody_node::BitcoinNode;
-use fbx_custody_service::pass::{End, Rail, Report, Service, Step};
+use fbx_custody_service::pass::{End, Page, Rail, Report, Service, Step};
 use fbx_custody_service::{Exchange, Holder, Lease, Renewal, SystemClock, TICK};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt};
@@ -205,13 +205,20 @@ async fn take_over(service: &mut Custodian) {
     panic!("the service never took the lease");
 }
 
-/// Runs ticks until `done` holds after one, for at most `PASSES` ticks.
-async fn tick_until(service: &mut Custodian, what: &str, mut done: impl AsyncFnMut() -> bool) {
+/// Runs ticks until `done` holds after one, for at most `PASSES` ticks, and gives every page
+/// the passes raised.
+async fn tick_until(
+    service: &mut Custodian,
+    what: &str,
+    mut done: impl AsyncFnMut() -> bool,
+) -> Vec<Page> {
     let mut last = Vec::new();
+    let mut pages = Vec::new();
     for _ in 0..PASSES {
         last = service.tick().await;
+        pages.extend(last.iter().flat_map(|r| r.pages.iter().cloned()));
         if done().await {
-            return;
+            return pages;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
@@ -226,6 +233,20 @@ async fn with_address(world: &World, service: &mut Custodian) -> (User, String) 
     .await;
     let address = user.address().await.expect("an address");
     (user, address)
+}
+
+/// The rail's one disposition as `watch` shows it: its occurrence, whether it is live, its
+/// block's hash.
+async fn latest(world: &World) -> Option<(u64, bool, String)> {
+    let dispositions = world.dispositions().await;
+    assert!(dispositions.len() <= 1, "{dispositions:?}");
+    dispositions.first().map(|d| {
+        (
+            d["occurrence"].as_u64().expect("an occurrence"),
+            d["live"].as_bool().expect("live"),
+            d["block"]["hash"].as_str().expect("a hash").to_owned(),
+        )
+    })
 }
 
 fn deposits_of(answer: &Value) -> Vec<(String, u64, String)> {
@@ -481,14 +502,16 @@ async fn no_verified_position_stops_broadcasts_and_cursors() {
     })
     .await;
     assert_eq!(world.cursor().await, None, "no cursor moves");
-    let (_, old) = world.block_of(&txid);
-    world.reorganise(&txid);
-    tick_until(&mut service, "the removal", async || {
-        deposits_of(&user.deposits().await)
-            .iter()
-            .any(|(state, height, _)| state == "removed" && *height == old)
+    let (new_hash, _) = world.reorganise(&txid);
+    let pages = tick_until(&mut service, "the removal and the new credit", async || {
+        latest(&world).await == Some((2, true, new_hash.clone()))
     })
     .await;
+    assert_eq!(
+        pages.iter().filter(|p| p.cause == "removed").count(),
+        1,
+        "the removal is journaled once and pages: {pages:?}"
+    );
     for _ in 0..3 {
         service.tick().await;
     }
@@ -511,44 +534,22 @@ async fn reorg_removes_and_recredits() {
     .await;
     assert_eq!(user.btc().await, PAID.to_string());
     let (new_hash, new) = world.reorganise(&txid);
-    tick_until(&mut service, "the removal and the new credit", async || {
-        deposits_of(&user.deposits().await).len() == 2
+    let pages = tick_until(&mut service, "the removal and the new credit", async || {
+        latest(&world).await == Some((2, true, new_hash.clone()))
     })
     .await;
-    let mut seen = deposits_of(&user.deposits().await);
-    seen.sort();
     assert_eq!(
-        seen,
-        [
-            ("credited".to_owned(), new, txid.clone()),
-            ("removed".to_owned(), old, txid.clone()),
-        ]
+        pages.iter().filter(|p| p.cause == "removed").count(),
+        1,
+        "the replaced block's credit is removed once, and pages: {pages:?}"
     );
+    assert_eq!(
+        deposits_of(&user.deposits().await),
+        [("credited".to_owned(), new, txid.clone())],
+        "the account sees the deposit at its new block"
+    );
+    assert_ne!(new, old);
     assert_eq!(user.btc().await, PAID.to_string(), "credited once, net");
-    let mut dispositions: Vec<(u64, bool, String)> = world
-        .dispositions()
-        .await
-        .iter()
-        .map(|d| {
-            (
-                d["occurrence"].as_u64().expect("an occurrence"),
-                d["live"].as_bool().expect("live"),
-                d["block"]["hash"].as_str().expect("a hash").to_owned(),
-            )
-        })
-        .collect();
-    dispositions.sort();
-    assert_eq!(dispositions.len(), 2, "{dispositions:?}");
-    assert_eq!(
-        (dispositions[0].0, dispositions[0].1),
-        (1, false),
-        "the first occurrence is removed"
-    );
-    assert_eq!(
-        dispositions[1],
-        (2, true, new_hash),
-        "the re-mined deposit is a new occurrence"
-    );
 }
 
 #[tokio::test]
