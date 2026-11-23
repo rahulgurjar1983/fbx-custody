@@ -439,7 +439,11 @@ pub struct MarketLimits {
 }
 
 /// The journal the exchange serves (spec 1o section 3, `journal`; spec 1z section 5).
+///
+/// It decodes only an answer that carries both `limits` and `markets`, both `null` or both
+/// given.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "JournalAnswer")]
 pub struct Journal {
     /// The hash of its record at `seq` 1.
     pub launch: String,
@@ -451,6 +455,34 @@ pub struct Journal {
     pub limits: Option<BTreeMap<String, AssetLimits>>,
     /// The launch terms' market limits, by market; `None` on a journal launched with no terms.
     pub markets: Option<BTreeMap<String, MarketLimits>>,
+}
+
+#[derive(Deserialize)]
+struct JournalAnswer {
+    launch: String,
+    mainnet: bool,
+    rails: Vec<JournalRail>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    limits: Option<BTreeMap<String, AssetLimits>>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    markets: Option<BTreeMap<String, MarketLimits>>,
+}
+
+impl TryFrom<JournalAnswer> for Journal {
+    type Error = String;
+
+    fn try_from(answer: JournalAnswer) -> Result<Self, Self::Error> {
+        if answer.limits.is_some() != answer.markets.is_some() {
+            return Err("limits and markets must be both null or both given".to_owned());
+        }
+        Ok(Self {
+            launch: answer.launch,
+            mainnet: answer.mainnet,
+            rails: answer.rails,
+            limits: answer.limits,
+            markets: answer.markets,
+        })
+    }
 }
 
 /// A `lease` answer in time.
