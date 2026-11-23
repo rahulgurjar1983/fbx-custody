@@ -2605,3 +2605,58 @@ async fn a_refusal_pages_only_when_the_next_pass_is_refused_the_same_way() {
     );
     assert_eq!(twice[0].end, End::Clean, "{twice:?}");
 }
+
+#[tokio::test]
+async fn a_moving_tip_between_status_reads_fails_nothing() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let (id, given) = given_up(&world, holder).await;
+    drop(given);
+    let attempts = world.attempts(id).await;
+    let send = attempts[0]["txid"].clone();
+    let cancel = attempts[1]["txid"].clone();
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut service = world.service_through(holder, &node).await;
+    world.chain.mine(1);
+    let mut clean = false;
+    for _ in 0..PASSES {
+        if service.tick().await[0].end == End::Clean {
+            clean = true;
+            break;
+        }
+    }
+    assert!(
+        clean,
+        "the new service's first passes learn the generation, then run clean"
+    );
+    world.chain.mine(5);
+    let before = node.count("gettransaction", NodeStep::Arrived);
+    node.hold("gettransaction");
+    let (reports, ()) = tokio::join!(service.tick(), async {
+        let mut seen_send = false;
+        for n in before + 1.. {
+            let event = node.reached("gettransaction", NodeStep::Arrived, n).await;
+            seen_send |= event.params[0] == send;
+            if seen_send && event.params[0] == cancel {
+                world.chain.mine(1);
+                node.release("gettransaction");
+                return;
+            }
+            node.let_through("gettransaction");
+        }
+    });
+    assert_ne!(
+        world.state(id).await.as_deref(),
+        Some("failed"),
+        "the send read on one tip and the cancel on the next decide nothing: {reports:?}"
+    );
+    assert_eq!(
+        reports[0].end,
+        End::TipMoved(fbx_custody_service::pass::Step::Withdrawals),
+        "{reports:?}"
+    );
+    tick_until(&mut service, "the failure on one tip", async || {
+        world.state(id).await.as_deref() == Some("failed")
+    })
+    .await;
+}
