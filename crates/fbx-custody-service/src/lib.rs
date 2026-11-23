@@ -1467,13 +1467,13 @@ impl Clock for SystemClock {
 }
 
 /// A clock a test moves by hand.
-#[cfg(feature = "test-util")]
+#[cfg(all(feature = "test-util", debug_assertions))]
 #[derive(Debug, Clone, Default)]
 pub struct TestClock {
     now: Arc<std::sync::Mutex<Duration>>,
 }
 
-#[cfg(feature = "test-util")]
+#[cfg(all(feature = "test-util", debug_assertions))]
 impl TestClock {
     /// Moves the clock forward by `by`.
     ///
@@ -1485,7 +1485,7 @@ impl TestClock {
     }
 }
 
-#[cfg(feature = "test-util")]
+#[cfg(all(feature = "test-util", debug_assertions))]
 impl Clock for TestClock {
     fn now(&self) -> Duration {
         *self.now.lock().expect("the test clock")
