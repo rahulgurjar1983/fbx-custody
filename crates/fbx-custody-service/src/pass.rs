@@ -13,7 +13,7 @@ use fbx_custody_api::{
 
 use crate::{
     Attempt, CallError, Clock, Disposition, Exchange, Fenced, Gate, Landing, Learned, Lease,
-    Recorded, Renewal, Verdict, Withdrawal,
+    Recorded, Renewal, Verdict, Watch, Withdrawal,
 };
 
 /// Confirmations that make a block final (spec 3, "Finality").
@@ -570,6 +570,10 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             })
             .flat_map(|(_, _, signed, _)| signed.inputs.iter().cloned())
             .collect();
+        let watch = match self.exchange.watch(&self.rail.id, self.lease.bound()).await {
+            Ok(watch) => watch,
+            Err(e) => return Err(self.exchange_failed(Step::Withdrawals, &e)),
+        };
         for withdrawal in listed {
             let mut mine: Vec<&(u64, &Attempt, Signed, Status)> = journaled
                 .iter()
@@ -587,22 +591,237 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                     .await?;
                 continue;
             }
-            match mine.last() {
-                Some((_, attempt, signed, status)) => {
-                    self.settle(withdrawal.id, attempt, signed, status.clone())
-                        .await?;
-                    if attempt.kind != AttemptKind::Cancel
-                        && self
-                            .retries
-                            .get(&(withdrawal.id, attempt.attempt))
-                            .is_some_and(|r| r.last_refused && r.refused >= GIVE_UP_BLOCKS)
+            self.withdrawal(withdrawal, &mine, &watch, &mut live)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// One listed withdrawal with no final paying attempt: a first `send`, spenders first, after
+    /// `Dead`, one cancel over live attempts that share no coin, or the after-prepared table for
+    /// its newest attempt.
+    async fn withdrawal(
+        &mut self,
+        withdrawal: &Withdrawal,
+        mine: &[&(u64, &Attempt, Signed, Status)],
+        watch: &Watch,
+        live: &mut Vec<Outpoint>,
+    ) -> Result<(), End> {
+        let Some(newest) = mine.last().copied() else {
+            if withdrawal.may_prepare {
+                self.send(withdrawal, 1, live).await?;
+            }
+            return Ok(());
+        };
+        let (by_ours, paid_by) = self.spenders_first(withdrawal, mine, watch).await?;
+        if let Some(txid) = paid_by {
+            self.page(
+                "stranger_paid",
+                format!(
+                    "withdrawal {}: a stranger's final spend {txid} pays the destination its amount; the withdrawal is held, never failed, replaced or sent again",
+                    withdrawal.id
+                ),
+            );
+            return Ok(());
+        }
+        let open: Vec<&(u64, &Attempt, Signed, Status)> = mine
+            .iter()
+            .copied()
+            .filter(|(_, _, _, s)| !matches!(s, Status::Final { .. } | Status::Dead { .. }))
+            .collect();
+        if open.is_empty() && !by_ours {
+            self.after_dead(withdrawal, newest, mine.len(), live)
+                .await?;
+            return Ok(());
+        }
+        let apart = open.iter().enumerate().any(|(i, (_, _, a, _))| {
+            open[i + 1..]
+                .iter()
+                .any(|(_, _, b, _)| a.inputs.iter().all(|c| !b.inputs.contains(c)))
+        });
+        if apart && !withdrawal.may_prepare {
+            self.page(
+                "conflict",
+                format!(
+                    "withdrawal {}: two live attempts share no coin; 1c takes no cancel before a refusal of the newest, so nothing is sent or planned",
+                    withdrawal.id
+                ),
+            );
+            return Ok(());
+        }
+        if apart {
+            self.give_up(withdrawal, mine, live, "two live attempts share no coin")
+                .await?;
+            return Ok(());
+        }
+        let (_, attempt, signed, status) = newest;
+        self.settle(withdrawal.id, attempt, signed, status.clone())
+            .await?;
+        if attempt.kind != AttemptKind::Cancel
+            && self
+                .retries
+                .get(&(withdrawal.id, attempt.attempt))
+                .is_some_and(|r| r.last_refused && r.refused >= GIVE_UP_BLOCKS)
+        {
+            self.give_up(
+                withdrawal,
+                mine,
+                live,
+                &format!("refused at {GIVE_UP_BLOCKS} blocks"),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Spenders first (6d): each final spender of a `Dead` attempt of the withdrawal is one of its
+    /// own attempts, another withdrawal's journaled attempt (by `watch`, read after the chain), or
+    /// a stranger, which on a test journal has paid when it pays the destination its amount. Gives
+    /// whether any is its own, and a stranger that paid.
+    async fn spenders_first(
+        &mut self,
+        withdrawal: &Withdrawal,
+        mine: &[&(u64, &Attempt, Signed, Status)],
+        watch: &Watch,
+    ) -> Result<(bool, Option<String>), End> {
+        let ours: HashSet<&str> = mine.iter().map(|(_, _, s, _)| s.txid.as_str()).collect();
+        let others: HashSet<&str> = watch
+            .withdrawals
+            .iter()
+            .filter(|w| w.id != withdrawal.id)
+            .flat_map(|w| w.attempts.iter().map(|a| a.txid.as_str()))
+            .collect();
+        let mut by_ours = false;
+        for (_, _, _, status) in mine {
+            let Status::Dead { spenders } = status else {
+                continue;
+            };
+            for spender in spenders {
+                if ours.contains(spender.txid.as_str()) {
+                    by_ours = true;
+                } else if !others.contains(spender.txid.as_str()) {
+                    match self
+                        .rail
+                        .backend
+                        .pays(spender, &withdrawal.to, withdrawal.amount)
+                        .await
                     {
-                        self.give_up(withdrawal, &mine, &mut live).await?;
+                        Ok(true) => return Ok((by_ours, Some(spender.txid.clone()))),
+                        Ok(false) => {}
+                        Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
                     }
                 }
-                None if withdrawal.may_prepare => self.send(withdrawal, &mut live).await?,
-                None => {}
             }
+        }
+        Ok((by_ours, None))
+    }
+
+    /// After `Dead` (6d) on a test journal, every attempt dead by another withdrawal's attempt or
+    /// a stranger that did not pay: a new `send` once 1c takes one, else the newest dead
+    /// attempt's bytes once more, whose refusal 1c needs before a new `send` from `sending`.
+    async fn after_dead(
+        &mut self,
+        withdrawal: &Withdrawal,
+        newest: &(u64, &Attempt, Signed, Status),
+        attempts: usize,
+        live: &mut Vec<Outpoint>,
+    ) -> Result<(), End> {
+        let (_, attempt, signed, status) = newest;
+        if let Status::Dead { spenders } = status {
+            self.page(
+                "dead",
+                format!(
+                    "withdrawal {}: attempt {} can never confirm: spent by {:?}",
+                    withdrawal.id,
+                    attempt.attempt,
+                    spenders.iter().map(|s| &s.txid).collect::<Vec<_>>()
+                ),
+            );
+        }
+        if withdrawal.may_prepare {
+            let Some(next) = u32::try_from(attempts).ok().and_then(|n| n.checked_add(1)) else {
+                return Err(self.refuse(
+                    "exchange",
+                    format!("withdrawal {}: too many attempts", withdrawal.id),
+                ));
+            };
+            return self.send(withdrawal, next, live).await;
+        }
+        if attempt.newest() != Some(Recorded::Refused) {
+            self.broadcast(withdrawal.id, attempt, signed).await?;
+        }
+        Ok(())
+    }
+
+    /// One view per act (6d) on a test journal, immediately before `sign`: `tip()`, `watch`, the
+    /// `status` of every journaled attempt on the rail, then `tip()` again; and the rules: no
+    /// second send while an earlier attempt is not `Dead`, a bump or a cancel shares a coin with
+    /// every live attempt of its withdrawal, and no coin of `terms` is a live coin of another
+    /// withdrawal's attempt, by `watch`, never by the node's locks.
+    async fn one_view(&mut self, id: u64, terms: &Terms) -> Result<(), End> {
+        let before = match self.rail.backend.tip().await {
+            Ok(tip) => tip,
+            Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
+        };
+        let watch = match self.exchange.watch(&self.rail.id, self.lease.bound()).await {
+            Ok(watch) => watch,
+            Err(e) => return Err(self.exchange_failed(Step::Withdrawals, &e)),
+        };
+        let mut others = HashSet::new();
+        let mut own_live = Vec::new();
+        let mut own_undead = false;
+        for watched in &watch.withdrawals {
+            for attempt in &watched.attempts {
+                let signed = self.restore(watched.id, attempt)?;
+                let status = match self.rail.backend.status(&signed).await {
+                    Ok(status) => status,
+                    Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
+                };
+                let live = !matches!(status, Status::Final { .. } | Status::Dead { .. });
+                if watched.id == id {
+                    own_undead |= !matches!(status, Status::Dead { .. });
+                    if live {
+                        own_live.push(signed.inputs);
+                    }
+                } else if live {
+                    others.extend(signed.inputs);
+                }
+            }
+        }
+        let after = match self.rail.backend.tip().await {
+            Ok(tip) => tip,
+            Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
+        };
+        if before != after {
+            return Err(End::TipMoved(Step::Withdrawals));
+        }
+        let Reserved::Outpoints(coins) = &terms.reserved;
+        if let Some(shared) = coins.iter().find(|c| others.contains(*c)) {
+            return Err(self.refuse(
+                "shared_coin",
+                format!(
+                    "withdrawal {id}: attempt {} would spend {}:{}, a live coin of another withdrawal's attempt; nothing is signed",
+                    terms.attempt, shared.txid, shared.vout
+                ),
+            ));
+        }
+        let broken = match terms.kind {
+            AttemptKind::Send => {
+                own_undead.then_some("a new send while an earlier attempt is not dead")
+            }
+            AttemptKind::Bump | AttemptKind::Cancel => own_live
+                .iter()
+                .any(|theirs| theirs.iter().all(|c| !coins.contains(c)))
+                .then_some("it shares no coin with a live earlier attempt"),
+        };
+        if let Some(rule) = broken {
+            return Err(self.refuse(
+                "conflict",
+                format!(
+                    "withdrawal {id}: attempt {} is not signed: {rule}",
+                    terms.attempt
+                ),
+            ));
         }
         Ok(())
     }
@@ -629,9 +848,14 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         }
     }
 
-    /// Points 1 to 5 of 6d for attempt 1, a `send`, then the after-prepared table at once. The
+    /// Points 1 to 5 of 6d for attempt `number`, a `send`, then the after-prepared table at once. The
     /// journaled attempt's coins join `live` before any other withdrawal is planned.
-    async fn send(&mut self, withdrawal: &Withdrawal, live: &mut Vec<Outpoint>) -> Result<(), End> {
+    async fn send(
+        &mut self,
+        withdrawal: &Withdrawal,
+        number: u32,
+        live: &mut Vec<Outpoint>,
+    ) -> Result<(), End> {
         let Some(cap) = self.fee_cap else {
             return Err(self.refuse(
                 "fee_cap",
@@ -645,13 +869,14 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         let rail = self.rail;
         let backend = &rail.backend;
         let terms = match backend
-            .plan(&id, 1, &withdrawal.to, withdrawal.amount, live)
+            .plan(&id, number, &withdrawal.to, withdrawal.amount, live)
             .await
         {
             Ok(terms) => terms,
             Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
         };
         self.stop(Point::Planned)?;
+        self.one_view(withdrawal.id, &terms).await?;
         self.fenced()?;
         let signed = match backend.sign(&terms, &[], cap).await {
             Ok(signed) => signed,
@@ -677,6 +902,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         withdrawal: &Withdrawal,
         mine: &[&(u64, &Attempt, Signed, Status)],
         live: &mut Vec<Outpoint>,
+        why: &str,
     ) -> Result<(), End> {
         let Some(cap) = self.fee_cap else {
             return Err(self.refuse(
@@ -729,16 +955,14 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         };
         self.page(
             "give_up",
-            format!(
-                "withdrawal {}: refused at {GIVE_UP_BLOCKS} blocks; cancel attempt {next}",
-                withdrawal.id
-            ),
+            format!("withdrawal {}: {why}; cancel attempt {next}", withdrawal.id),
         );
         let planned = match backend.plan_cancel(&terms, next).await {
             Ok(planned) => planned,
             Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
         };
         self.stop(Point::Planned)?;
+        self.one_view(withdrawal.id, &planned).await?;
         self.fenced()?;
         let replaces: Vec<Signed> = open.iter().map(|(_, _, s, _)| s.clone()).collect();
         let signed = match backend.sign(&planned, &replaces, cap).await {
