@@ -1,4 +1,4 @@
-//! The custody service's slice 3 (spec 3a-3 section 9, rows 5 (the broadcast), 11 to 15):
+//! The custody service's slice 3 (spec 3a-3 section 9, rows 5 (the broadcast), 11 to 15, 25 to 27):
 //! withdrawals through the ten points of 6d on a test journal, a stop after each, against a real
 //! fbx-exchange
 //! server at the pinned commit (`check/exchange.sh`) and a real Bitcoin Core 30.2 on regtest
@@ -1409,5 +1409,346 @@ async fn refused_unknown_refused_gives_up() {
             .mempool()
             .contains(&cancel["txid"].as_str().expect("a txid").to_owned()),
         "the cancel replaced the stranger's spend"
+    );
+}
+
+/// A stranger's spend of every coin `attempt` spends, signed with the wallet's keys outside the
+/// service and mined 6 deep, so the attempt is `Dead`. With `pays`, one output pays that address
+/// that amount; the rest goes to the miner. Gives the spend's txid and its block.
+fn final_stranger(world: &World, attempt: &Value, pays: Option<(&str, u64)>) -> (String, String) {
+    let coins = spent_by(world, &attempt["tx"]);
+    let fbx = world.chain.fbx();
+    let held: u64 = coins
+        .iter()
+        .map(|c| chain::Chain::coin_value(&fbx, c))
+        .sum();
+    let fee: u64 = attempt["network_fee"]
+        .as_str()
+        .expect("a fee")
+        .parse::<u64>()
+        .expect("a whole number")
+        + 200;
+    let ins: Vec<Value> = coins
+        .iter()
+        .map(|c| json!({"txid": c.txid, "vout": c.vout}))
+        .collect();
+    let mut outs = serde_json::Map::new();
+    let mut rest = held - fee;
+    if let Some((to, amount)) = pays {
+        outs.insert(
+            to.to_owned(),
+            json!(bitcoin::Amount::from_sat(amount).to_btc()),
+        );
+        rest -= amount;
+    }
+    outs.insert(
+        world.chain.miner_address().to_string(),
+        json!(bitcoin::Amount::from_sat(rest).to_btc()),
+    );
+    let raw: String = fbx
+        .call("createrawtransaction", &[json!(ins), Value::Object(outs)])
+        .expect("an unsigned spend");
+    let signed: Value = fbx
+        .call("signrawtransactionwithwallet", &[json!(raw)])
+        .expect("signed with the wallet's keys");
+    assert_eq!(signed["complete"], true, "{signed}");
+    let hex = signed["hex"].as_str().expect("hex").to_owned();
+    let txid = world.chain.send_raw(&hex);
+    let block = world.chain.mine_with(&[hex]);
+    world.chain.mine_empty(5);
+    (txid, block)
+}
+
+/// Ticks until withdrawal `id` has `n` journaled attempts.
+async fn until_attempts(world: &World, service: &mut Custodian, id: u64, n: usize) -> Vec<Report> {
+    tick_until(service, &format!("{n} attempts of {id}"), async || {
+        world.attempts(id).await.len() >= n
+    })
+    .await
+}
+
+/// A funded account with `coins` coins and one withdrawal whose first service, as `holder`,
+/// stopped right after `prepared`: its id, its destination, the account and the attempt.
+async fn prepared_and_stopped(
+    world: &World,
+    holder: Holder,
+    coins: u64,
+) -> (u64, String, User, Value) {
+    let mut first = world
+        .service_through(holder, &NodeProxy::start(&world.chain.node.rpc_url()).await)
+        .await;
+    let (user, _) = world.funded_coins(&mut first, coins).await;
+    let (id, to) = world.withdraw(&user).await;
+    first.stop_after(Point::Prepared);
+    tick_until_stopped(&mut first, Point::Prepared).await;
+    drop(first);
+    let attempt = world.attempts(id).await[0].clone();
+    (id, to, user, attempt)
+}
+
+#[tokio::test]
+async fn no_new_send_while_an_attempt_is_live() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let (id, to, _user, first) = prepared_and_stopped(&world, holder, 2).await;
+    stranger(&world, &first, 200);
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut next = world.service_through(holder, &node).await;
+    tick_until(&mut next, "the refusal recorded", async || {
+        results(&world.attempts(id).await[0]) == ["refused"]
+    })
+    .await;
+    ticks(&mut next, 3).await;
+    let listed = world
+        .read(&format!("/internal/v1/withdrawals?rail={RAIL}"))
+        .await;
+    let entry = listed["withdrawals"]
+        .as_array()
+        .expect("withdrawals")
+        .iter()
+        .find(|w| w["id"] == id)
+        .cloned()
+        .expect("the withdrawal");
+    assert_eq!(
+        entry["may_prepare"], true,
+        "the writer would take a new attempt: {entry}"
+    );
+    assert_eq!(
+        world.attempts(id).await.len(),
+        1,
+        "no new send while attempt 1 is live"
+    );
+    world.chain.mine(6);
+    until_attempts(&world, &mut next, id, 2).await;
+    let attempts = world.attempts(id).await;
+    assert_eq!(attempts[1]["kind"], "send", "{attempts:?}");
+    assert_eq!(attempts[1]["attempt"], 2);
+    let one = spent_by(&world, &attempts[0]["tx"]);
+    let two = spent_by(&world, &attempts[1]["tx"]);
+    assert!(
+        two.iter().all(|c| !one.contains(c)),
+        "the new send takes other coins: {one:?} {two:?}"
+    );
+    to_completion_of(&world, &mut next, id, 1).await;
+    assert_eq!(world.paid_to(&to), vec![AMOUNT], "paid once");
+}
+
+/// Ticks `service` until withdrawal `id` is `completed`, mining 6 blocks once attempt `index` is
+/// sent.
+async fn to_completion_of(world: &World, service: &mut Custodian, id: u64, index: usize) {
+    tick_until(service, "the new attempt sent", async || {
+        world
+            .attempts(id)
+            .await
+            .get(index)
+            .is_some_and(|a| a["sent"] == true)
+    })
+    .await;
+    world.chain.mine(6);
+    tick_until(service, "the completion", async || {
+        world.state(id).await.as_deref() == Some("completed")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn spenders_are_classified_before_any_plan() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let (held, held_to, user, first) = prepared_and_stopped(&world, holder, 4).await;
+    final_stranger(&world, &first, Some((&held_to, AMOUNT)));
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut next = world.service_through(holder, &node).await;
+    let reports = ticks(&mut next, 5).await;
+    assert!(
+        pages(&reports)
+            .iter()
+            .any(|p| p.cause == "stranger_paid" && p.detail.contains(&format!("withdrawal {held}"))),
+        "a stranger's spend that pays the destination pages: {reports:?}"
+    );
+    assert_eq!(world.attempts(held).await.len(), 1, "it is never replaced");
+    assert_eq!(
+        broadcasts_of(&node, first["tx"].as_str().expect("bytes")),
+        0,
+        "nor re-sent"
+    );
+    assert_eq!(
+        world.state(held).await.as_deref(),
+        Some("sending"),
+        "nor failed"
+    );
+
+    let to = world.chain.miner_address().to_string();
+    let spent = user.withdraw_with(&to, AMOUNT, 2).await;
+    let other = user.withdraw_with(&to, AMOUNT, 3).await;
+    next.stop_after(Point::Prepared);
+    until_attempts(&world, &mut next, spent, 1).await;
+    drop(next);
+    let attempt = world.attempts(spent).await[0].clone();
+    let backend = world.chain.backend().await;
+    let mut terms = backend
+        .plan(
+            &other.to_string(),
+            1,
+            &Address::new(to.clone()),
+            AMOUNT,
+            &[],
+        )
+        .await
+        .expect("terms for the other withdrawal");
+    terms.reserved = fbx_custody_api::Reserved::outpoints(spent_by(&world, &attempt["tx"]));
+    let signed = backend
+        .sign(&terms, &[], FEE_CAP)
+        .await
+        .expect("the other withdrawal's attempt over the first's coin");
+    let mut journal = world.service_through(holder, &node).await;
+    journal.renew().await;
+    world
+        .client()
+        .prepared(fenced(&journal), other, &signed, TICK)
+        .await
+        .expect("the other withdrawal's prepared");
+    assert_eq!(backend.broadcast(&signed).await, Ok(Broadcast::Broadcast));
+    world.chain.mine(6);
+    let reports = until_attempts(&world, &mut journal, spent, 2).await;
+    assert!(
+        pages(&reports)
+            .iter()
+            .all(|p| !(p.cause == "stranger_paid"
+                && p.detail.contains(&format!("withdrawal {spent}")))),
+        "another withdrawal's attempt is no stranger: {reports:?}"
+    );
+    let attempts = world.attempts(spent).await;
+    assert_eq!(
+        results(&attempts[0]),
+        ["refused"],
+        "the dead bytes once more, so 1c takes a send"
+    );
+    assert_eq!(attempts[1]["kind"], "send");
+    to_completion_of(&world, &mut journal, spent, 1).await;
+    assert_eq!(world.state(other).await.as_deref(), Some("completed"));
+    assert_eq!(
+        world.paid_to(&to),
+        vec![AMOUNT, AMOUNT],
+        "each withdrawal pays once"
+    );
+}
+
+#[tokio::test]
+async fn no_coin_is_shared_with_another_withdrawal() {
+    let bucket = format!("fbx-custody-nobody-{:016x}", Holder::random().0 >> 64);
+    let world = World::with(&[
+        ("FBX_BACKUP_POSITION", "verifier"),
+        ("FBX_BACKUP_BUCKET", &bucket),
+    ])
+    .await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut service = world.service_through(Holder::random(), &node).await;
+    let user = world.server.user().await;
+    user.open().await;
+    assert_eq!(
+        user.address().await,
+        None,
+        "the first ask queues the account"
+    );
+    tick_until(&mut service, "the address journaled", async || {
+        world
+            .read(&format!("/internal/v1/address_requests?rail={RAIL}"))
+            .await
+            == json!({"accounts": []})
+    })
+    .await;
+    let address = world
+        .chain
+        .backend()
+        .await
+        .address(user.id())
+        .await
+        .expect("the account's address in the wallet");
+    world.chain.pay(address.as_str(), FUNDS);
+    world.chain.mine(6);
+    tick_until(&mut service, "the credit", async || {
+        user.btc().await == FUNDS.to_string()
+    })
+    .await;
+    world.server.may_withdraw(&user).await;
+    let one = user
+        .withdraw_with(&world.chain.miner_address().to_string(), AMOUNT, 1)
+        .await;
+    until_attempts(&world, &mut service, one, 1).await;
+    let coins = spent_by(&world, &world.attempts(one).await[0]["tx"]);
+    let two = user
+        .withdraw_with(&world.chain.miner_address().to_string(), AMOUNT / 2, 2)
+        .await;
+    let funded = node.count("walletcreatefundedpsbt", NodeStep::Arrived);
+    let signatures = node.count("walletprocesspsbt", NodeStep::Arrived);
+    node.hold("walletcreatefundedpsbt");
+    let fbx = world.chain.fbx();
+    let (reports, ()) = tokio::join!(service.tick(), async {
+        node.reached("walletcreatefundedpsbt", NodeStep::Arrived, funded + 1)
+            .await;
+        let freed: bool = fbx
+            .call(
+                "lockunspent",
+                &[
+                    json!(true),
+                    json!(
+                        coins
+                            .iter()
+                            .map(|c| json!({"txid": c.txid, "vout": c.vout}))
+                            .collect::<Vec<_>>()
+                    ),
+                ],
+            )
+            .expect("the node forgets its locks");
+        assert!(freed);
+        node.release("walletcreatefundedpsbt");
+    });
+    assert!(
+        pages(&reports).iter().any(|p| p.cause == "shared_coin"),
+        "terms over another withdrawal's live coin page: {reports:?}"
+    );
+    assert_eq!(
+        node.count("walletprocesspsbt", NodeStep::Arrived),
+        signatures,
+        "nothing is signed over another withdrawal's live coin"
+    );
+    ticks(&mut service, 3).await;
+    assert_eq!(world.attempts(two).await.len(), 0, "nothing is journaled");
+    assert_eq!(world.chain.locked(), coins, "the live coin is locked again");
+}
+
+#[tokio::test]
+async fn a_revived_coin_is_live_at_the_next_act() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let (id, _to, _user, first) = prepared_and_stopped(&world, holder, 2).await;
+    let (_, block) = final_stranger(&world, &first, None);
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut next = world.service_through(holder, &node).await;
+    next.stop_after(Point::Prepared);
+    until_attempts(&world, &mut next, id, 2).await;
+    drop(next);
+    let second = world.attempts(id).await[1].clone();
+    world.chain.replace(&block);
+    world.chain.mine_empty(1);
+    let mut last = world.service_through(holder, &node).await;
+    until_attempts(&world, &mut last, id, 3).await;
+    let attempts = world.attempts(id).await;
+    assert_eq!(attempts[2]["kind"], "cancel", "{attempts:?}");
+    let cancelled = spent_by(&world, &attempts[2]["tx"]);
+    for coin in spent_by(&world, &first["tx"])
+        .iter()
+        .chain(&spent_by(&world, &second["tx"]))
+    {
+        assert!(
+            cancelled.contains(coin),
+            "the revived coin and the new send's are both cancelled: {coin:?} {cancelled:?}"
+        );
+    }
+    assert_eq!(
+        broadcasts_of(&node, second["tx"].as_str().expect("bytes")),
+        0,
+        "the second send is not broadcast beside a revived first"
     );
 }
