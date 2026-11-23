@@ -1730,8 +1730,18 @@ async fn a_revived_coin_is_live_at_the_next_act() {
     until_attempts(&world, &mut next, id, 2).await;
     drop(next);
     let second = world.attempts(id).await[1].clone();
+    let tx = second["tx"].as_str().expect("bytes").to_owned();
+    stranger(&world, &second, 200);
+    let mut refused = world.service_through(holder, &node).await;
+    refused.stop_after(Point::Recorded);
+    tick_until(&mut refused, "attempt 2 refused", async || {
+        results(&world.attempts(id).await[1]) == ["refused"]
+    })
+    .await;
+    drop(refused);
+    let sent = broadcasts_of(&node, &tx);
     world.chain.replace(&block);
-    world.chain.mine_empty(1);
+    world.chain.mine_empty(7);
     let mut last = world.service_through(holder, &node).await;
     until_attempts(&world, &mut last, id, 3).await;
     let attempts = world.attempts(id).await;
@@ -1747,8 +1757,8 @@ async fn a_revived_coin_is_live_at_the_next_act() {
         );
     }
     assert_eq!(
-        broadcasts_of(&node, second["tx"].as_str().expect("bytes")),
-        0,
-        "the second send is not broadcast beside a revived first"
+        broadcasts_of(&node, &tx),
+        sent,
+        "attempt 2 is not broadcast again beside a revived attempt 1"
     );
 }
