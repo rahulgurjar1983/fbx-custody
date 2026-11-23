@@ -587,3 +587,85 @@ async fn a_moving_tip_discards_the_steps_reads() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_failing_pass_skips_no_watch_and_no_renewal() {
+    let world = World::new().await;
+    let launch = world
+        .client()
+        .journal(TICK)
+        .await
+        .expect("the journal")
+        .launch;
+    let dir = tempfile::tempdir().expect("a directory");
+    let ca = owner_file(dir.path(), "exchange-ca.pem", &world.pki.server_ca.pem);
+    let cert = owner_file(dir.path(), "custody.pem", &world.pki.client.pem);
+    let key = owner_file(dir.path(), "custody-key.pem", &world.pki.client.key_pem);
+    let cookie = owner_file(dir.path(), "cookie", "__cookie__:x");
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let port = closed.local_addr().expect("an address").port();
+    drop(closed);
+    let path = |p: &std::path::Path| p.display().to_string();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fbx-custody-service"))
+        .env_clear()
+        .env("FBX_CUSTODY_JOURNAL", &launch)
+        .env(
+            "FBX_CUSTODY_INTERNAL_URL",
+            format!("https://localhost:{}", world.server.custody_port),
+        )
+        .env("FBX_CUSTODY_CA", path(&ca))
+        .env("FBX_CUSTODY_CERT", path(&cert))
+        .env("FBX_CUSTODY_KEY", path(&key))
+        .env("FBX_CUSTODY_RAILS", RAIL)
+        .env("FBX_BITCOIN_RPC_URL", format!("http://127.0.0.1:{port}"))
+        .env("FBX_BITCOIN_RPC_COOKIE", path(&cookie))
+        .env("FBX_BITCOIN_WALLET", "fbx")
+        .env("FBX_BITCOIN_FEE_CAP", "100000")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("the service starts");
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().expect("stdout")).lines();
+    let first = tokio::time::timeout(Duration::from_mins(1), lines.next_line())
+        .await
+        .expect("a first word within a minute")
+        .expect("stdout");
+    assert_eq!(first.as_deref(), Some("lease held"));
+    let window = Duration::from_secs(40);
+    let mut said = Vec::new();
+    let _ = tokio::time::timeout(window, async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            said.push(line);
+        }
+    })
+    .await;
+    assert_eq!(
+        said,
+        Vec::<String>::new(),
+        "the lease stays held past its length: nothing changes"
+    );
+    let mut other = Lease::new(Holder::random(), SystemClock::new());
+    assert_eq!(
+        other.renew(&world.client()).await,
+        Renewal::Standby,
+        "after more than a lease's length another holder is still held off"
+    );
+    child.start_kill().expect("the service stops");
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut stderr)
+        .await
+        .expect("stderr");
+    let pages = stderr
+        .lines()
+        .filter(|l| l.starts_with(&format!("page rail={RAIL} cause=node ")))
+        .count();
+    assert!(
+        pages >= 6,
+        "every pass fails at its first step and pages: {pages} pages in {stderr}"
+    );
+}
