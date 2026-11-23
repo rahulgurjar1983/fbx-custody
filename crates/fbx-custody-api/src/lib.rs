@@ -313,6 +313,24 @@ pub enum AttemptKind {
     Cancel,
 }
 
+/// An unsigned attempt: what spec 1c's `attempt_authorized` names, chosen by `plan` before any
+/// signature exists (spec 3a-3 section 6).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Terms {
+    /// The withdrawal's id.
+    pub withdrawal: String,
+    /// The attempt's number within its withdrawal.
+    pub attempt: u32,
+    /// What it does.
+    pub kind: AttemptKind,
+    /// The address it pays: the withdrawal's destination, or the house for a cancel.
+    pub to: Address,
+    /// What it pays `to`, in base units; 0 for a cancel.
+    pub amount: u64,
+    /// The coins it may spend and no others.
+    pub reserved: Reserved,
+}
+
 /// A signed attempt, made before any broadcast and kept in the journal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Signed {
@@ -419,6 +437,43 @@ pub trait CustodyWrite: Custody {
         attempts: &[Signed],
         next: u32,
     ) -> impl Future<Output = Result<Signed, CustodyError>> + Send;
+
+    /// Chooses and locks the coins of one sending attempt and signs nothing. `live` is every coin
+    /// the journal's live attempts spend; the backend's coin locks become exactly that first.
+    fn plan(
+        &self,
+        withdrawal: &str,
+        attempt: u32,
+        to: &Address,
+        amount: u64,
+        live: &[Outpoint],
+    ) -> impl Future<Output = Result<Terms, CustodyError>> + Send;
+
+    /// Signs exactly `terms`: its coins and no other, `to` paid exactly `amount`, any other output
+    /// to the house, and a fee at most `fee_cap` and above each of `replaces` by the BIP 125
+    /// minimum. Any term it cannot meet is an error before the wallet signs. Not broadcast.
+    fn sign(
+        &self,
+        terms: &Terms,
+        replaces: &[Signed],
+        fee_cap: u64,
+    ) -> impl Future<Output = Result<Signed, CustodyError>> + Send;
+
+    /// A journaled attempt as a [`Signed`]: its inputs and transaction id read from `tx`, the
+    /// journal's bytes, which name no inputs otherwise.
+    ///
+    /// # Errors
+    ///
+    /// [`CustodyError::Decode`] when `tx` is not one transaction of the network.
+    fn restore(
+        &self,
+        withdrawal: &str,
+        attempt: u32,
+        kind: AttemptKind,
+        tx: &str,
+        network_fee: u64,
+        change: Option<u32>,
+    ) -> Result<Signed, CustodyError>;
 
     /// Makes the backend's coin locks exactly `live`.
     fn relock(&self, live: &[Outpoint]) -> impl Future<Output = Result<(), CustodyError>> + Send;

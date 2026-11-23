@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock, PoisonError};
 
 use fbx_custody_api::{
     Address, AttemptKind, BlockRef, Broadcast, CustodyError, CustodyWrite, Outpoint, Reserved,
-    Signed, Spender, Status,
+    Signed, Spender, Status, Terms,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -179,6 +179,23 @@ struct Bumped {
     psbt: String,
 }
 
+#[derive(Deserialize)]
+struct DecodedPsbt {
+    tx: Decoded,
+}
+
+/// A funded transaction before its signature: what `sign` checks.
+struct Unsigned {
+    tx: Decoded,
+    change: Option<u32>,
+    size: u64,
+}
+
+#[derive(Deserialize)]
+struct Analyzed {
+    estimated_vsize: Option<u64>,
+}
+
 /// What the scan lock of one node URL guards: whether a scan this process started there may still
 /// run in Bitcoin Core.
 #[derive(Debug, Default)]
@@ -298,7 +315,7 @@ impl BitcoinNode {
         self.call("decoderawtransaction", json!([hex]), false).await
     }
 
-    async fn sign(&self, psbt: String) -> Result<String, CustodyError> {
+    async fn sign_psbt(&self, psbt: String) -> Result<String, CustodyError> {
         let processed: Processed = self
             .signing("walletprocesspsbt", json!([psbt, true]))
             .await?;
@@ -825,9 +842,149 @@ impl BitcoinNode {
             )
             .await?;
         let change = u32::try_from(funded.changepos).ok();
-        let hex = self.sign(funded.psbt).await?;
+        let hex = self.sign_psbt(funded.psbt).await?;
         self.signed(withdrawal, attempt, AttemptKind::Send, hex, change)
             .await
+    }
+
+    async fn plan_locked(
+        &self,
+        withdrawal: &str,
+        attempt: u32,
+        to: &Address,
+        amount: u64,
+    ) -> Result<Terms, CustodyError> {
+        let house = self.house().await?;
+        if to == &house {
+            return Err(CustodyError::Decode {
+                method: "plan",
+                detail: "a withdrawal may not pay the house's own address".to_owned(),
+            });
+        }
+        let options = json!({
+            "minconf": FINAL_CONFIRMATIONS,
+            "include_unsafe": false,
+            "replaceable": true,
+            "changeAddress": house.as_str(),
+            "lockUnspents": true,
+            "fee_rate": FEE_RATE,
+        });
+        let funded: Funded = self
+            .call(
+                "walletcreatefundedpsbt",
+                json!([[], [{to.as_str(): btc(amount)}], 0, options]),
+                true,
+            )
+            .await?;
+        let unsigned: DecodedPsbt = self.call("decodepsbt", json!([funded.psbt]), false).await?;
+        Ok(Terms {
+            withdrawal: withdrawal.to_owned(),
+            attempt,
+            kind: AttemptKind::Send,
+            to: to.clone(),
+            amount,
+            reserved: Reserved::outpoints(inputs("decodepsbt", &unsigned.tx)?),
+        })
+    }
+
+    /// The fee rate a replacement of every attempt in `replaces` is funded at: each one's own rate
+    /// plus [`FEE_RATE`], and never below [`FEE_RATE`].
+    async fn replacing_rate(&self, replaces: &[Signed]) -> Result<u64, CustodyError> {
+        let mut rate = FEE_RATE;
+        for replaced in replaces {
+            let size = self.decode(&replaced.tx).await?.vsize;
+            if size == 0 {
+                return Err(CustodyError::Decode {
+                    method: "sign",
+                    detail: format!("{} has no size", replaced.txid),
+                });
+            }
+            let theirs = replaced
+                .fee
+                .div_ceil(size)
+                .checked_add(FEE_RATE)
+                .ok_or_else(|| overflow("a replaced fee rate"))?;
+            rate = rate.max(theirs);
+        }
+        Ok(rate)
+    }
+
+    /// Every term `sign` checks on the unsigned transaction `tx`, before any signature: the
+    /// reserved coins and no other, `to` paid exactly once with exactly `amount`, the change (if
+    /// any) at `change` and to the house, nothing else, and the fee within the cap and above each
+    /// replaced fee by the BIP 125 minimum. Gives the fee.
+    async fn terms_met(
+        &self,
+        terms: &Terms,
+        unsigned: &Unsigned,
+        house: &Address,
+        replaces: &[Signed],
+        fee_cap: u64,
+    ) -> Result<u64, CustodyError> {
+        let refused = |detail: String| CustodyError::Decode {
+            method: "sign",
+            detail,
+        };
+        let Reserved::Outpoints(coins) = &terms.reserved;
+        let tx = &unsigned.tx;
+        let mut spent = inputs("decodepsbt", tx)?;
+        spent.sort();
+        if &spent != coins {
+            return Err(refused(
+                "the transaction does not spend exactly the reserved coins".to_owned(),
+            ));
+        }
+        let change = unsigned.change.and_then(|c| usize::try_from(c).ok());
+        let mut paid = 0usize;
+        let mut paid_out = 0u64;
+        for (i, out) in tx.vout.iter().enumerate() {
+            let sats = to_sats("decodepsbt", out.value)?;
+            paid_out = paid_out
+                .checked_add(sats)
+                .ok_or_else(|| overflow("the outputs' total"))?;
+            let address = out.script.address.as_deref();
+            if Some(i) == change {
+                if address != Some(house.as_str()) {
+                    return Err(refused("the change does not pay the house".to_owned()));
+                }
+            } else if address == Some(terms.to.as_str()) && sats == terms.amount {
+                paid = paid.saturating_add(1);
+            } else {
+                return Err(refused(format!(
+                    "output {i} pays neither the terms' destination its amount nor the house"
+                )));
+            }
+        }
+        if paid != 1 {
+            return Err(refused(format!(
+                "the destination is paid {paid} times, not once"
+            )));
+        }
+        let mut paid_in = 0u64;
+        for coin in coins {
+            paid_in = paid_in
+                .checked_add(self.coin_value(coin).await?)
+                .ok_or_else(|| overflow("the inputs' total"))?;
+        }
+        let fee = paid_in
+            .checked_sub(paid_out)
+            .ok_or_else(|| overflow("the outputs pass the inputs"))?;
+        if fee > fee_cap {
+            return Err(refused(format!("the fee {fee} is above the cap {fee_cap}")));
+        }
+        for replaced in replaces {
+            let least = replaced
+                .fee
+                .checked_add(unsigned.size)
+                .ok_or_else(|| overflow("the least replacement fee"))?;
+            if fee < least {
+                return Err(refused(format!(
+                    "the fee {fee} does not pass {}'s {} by the BIP 125 minimum",
+                    replaced.txid, replaced.fee
+                )));
+            }
+        }
+        Ok(fee)
     }
 }
 
@@ -886,7 +1043,7 @@ impl CustodyWrite for BitcoinNode {
                 json!([attempt.txid, {"fee_rate": rate, "original_change_index": change}]),
             )
             .await?;
-        let hex = self.sign(bumped.psbt).await?;
+        let hex = self.sign_psbt(bumped.psbt).await?;
         let after = self.decode(&hex).await?;
         let change_script = usize::try_from(change)
             .ok()
@@ -1038,6 +1195,134 @@ impl CustodyWrite for BitcoinNode {
         };
         self.signed(&first.withdrawal, next, AttemptKind::Cancel, hex, None)
             .await
+    }
+
+    async fn plan(
+        &self,
+        withdrawal: &str,
+        attempt: u32,
+        to: &Address,
+        amount: u64,
+        live: &[Outpoint],
+    ) -> Result<Terms, CustodyError> {
+        self.relock(live).await?;
+        match self.plan_locked(withdrawal, attempt, to, amount).await {
+            Ok(terms) => Ok(terms),
+            Err(failed) => match self.relock(live).await {
+                Ok(()) => Err(failed),
+                Err(unlock) => Err(CustodyError::Decode {
+                    method: "plan",
+                    detail: format!("{failed}; and its coins could not be unlocked: {unlock}"),
+                }),
+            },
+        }
+    }
+
+    async fn sign(
+        &self,
+        terms: &Terms,
+        replaces: &[Signed],
+        fee_cap: u64,
+    ) -> Result<Signed, CustodyError> {
+        let refused = |detail: &str| CustodyError::Decode {
+            method: "sign",
+            detail: detail.to_owned(),
+        };
+        if terms.kind == AttemptKind::Cancel {
+            return Err(refused(
+                "a cancel is signed by `cancel` until `plan_cancel` gives its terms",
+            ));
+        }
+        let Reserved::Outpoints(coins) = &terms.reserved;
+        if coins.is_empty() {
+            return Err(refused("the terms reserve no coin"));
+        }
+        let house = self.house().await?;
+        if terms.to == house {
+            return Err(refused("a withdrawal may not pay the house's own address"));
+        }
+        let options = json!({
+            "add_inputs": false,
+            "replaceable": true,
+            "changeAddress": house.as_str(),
+            "lockUnspents": false,
+            "fee_rate": self.replacing_rate(replaces).await?,
+        });
+        let funded: Funded = self
+            .call(
+                "walletcreatefundedpsbt",
+                json!([
+                    outpoints(coins),
+                    [{terms.to.as_str(): btc(terms.amount)}],
+                    0,
+                    options
+                ]),
+                true,
+            )
+            .await?;
+        let decoded: DecodedPsbt = self.call("decodepsbt", json!([funded.psbt]), false).await?;
+        let analyzed: Analyzed = self
+            .call("analyzepsbt", json!([funded.psbt]), false)
+            .await?;
+        let unsigned = Unsigned {
+            tx: decoded.tx,
+            change: u32::try_from(funded.changepos).ok(),
+            size: analyzed
+                .estimated_vsize
+                .ok_or_else(|| refused("analyzepsbt gives no estimated size"))?,
+        };
+        self.terms_met(terms, &unsigned, &house, replaces, fee_cap)
+            .await?;
+        let hex = self.sign_psbt(funded.psbt).await?;
+        self.signed(
+            &terms.withdrawal,
+            terms.attempt,
+            terms.kind,
+            hex,
+            unsigned.change,
+        )
+        .await
+    }
+
+    fn restore(
+        &self,
+        withdrawal: &str,
+        attempt: u32,
+        kind: AttemptKind,
+        tx: &str,
+        network_fee: u64,
+        change: Option<u32>,
+    ) -> Result<Signed, CustodyError> {
+        let refused = |detail: String| CustodyError::Decode {
+            method: "restore",
+            detail,
+        };
+        let decoded: bitcoin::Transaction = bitcoin::consensus::encode::deserialize_hex(tx)
+            .map_err(|e| refused(format!("the journal's bytes are no transaction: {e}")))?;
+        if let Some(index) = change
+            && usize::try_from(index).map_or(true, |i| i >= decoded.output.len())
+        {
+            return Err(refused(format!(
+                "the change output {index} is not in the transaction"
+            )));
+        }
+        Ok(Signed {
+            withdrawal: withdrawal.to_owned(),
+            attempt,
+            kind,
+            tx: tx.to_owned(),
+            txid: decoded.compute_txid().to_string(),
+            inputs: decoded
+                .input
+                .iter()
+                .map(|i| Outpoint {
+                    txid: i.previous_output.txid.to_string(),
+                    vout: i.previous_output.vout,
+                })
+                .collect(),
+            fee: network_fee,
+            change,
+        })
     }
 
     async fn relock(&self, live: &[Outpoint]) -> Result<(), CustodyError> {
