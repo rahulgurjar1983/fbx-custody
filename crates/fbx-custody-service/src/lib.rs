@@ -1143,6 +1143,8 @@ pub enum Renewal {
     Late,
     /// No usable answer: the lease is dropped at once.
     Failed(CallError),
+    /// The lease was dropped while the renewal was on its way: its answer is discarded.
+    Superseded,
 }
 
 /// The caller side of the custody lease (spec 1o section 4; spec 3a-3 section 4).
@@ -1160,6 +1162,7 @@ pub struct Lease<C> {
 struct LeaseState {
     held: Option<Held>,
     length: Option<Duration>,
+    drops: u64,
 }
 
 impl<C: Clone> Clone for Lease<C> {
@@ -1211,16 +1214,24 @@ impl<C: Clock> Lease<C> {
 
     /// Drops the lease at once, as a 409 `lease` on any write does.
     pub fn drop_lease(&mut self) {
-        self.state().held = None;
+        let mut state = self.state();
+        state.held = None;
+        state.drops = state.drops.wrapping_add(1);
     }
 
     /// Sends `POST lease {holder}` and keeps the answer only if it arrived before
-    /// `t0 + lease_ms`, `t0` being the clock's time before the request was sent.
+    /// `t0 + lease_ms`, `t0` being the clock's time before the request was sent, and no drop of
+    /// the lease came while it was on its way.
     pub async fn renew(&mut self, exchange: &Exchange) -> Renewal {
         let t0 = self.clock.now();
         let bound = self.bound();
+        let drops = self.state().drops;
         let answer = exchange.lease(self.holder, bound).await;
         let mut state = self.state();
+        if state.drops != drops {
+            state.held = None;
+            return Renewal::Superseded;
+        }
         match answer {
             Ok(answer) => {
                 let lease_ms = Duration::from_millis(answer.lease_ms);

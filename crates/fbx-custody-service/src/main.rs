@@ -35,8 +35,6 @@ async fn main() -> ExitCode {
     if let Err(refused) = settings.check_journal(&journal) {
         return refuse(&refused);
     }
-    let lease = Lease::new(Holder::random(), SystemClock::new());
-    tokio::spawn(keep(lease.clone(), exchange.clone()));
     let mut rails = Vec::with_capacity(settings.rails.len());
     for id in &settings.rails {
         let backend = loop {
@@ -60,6 +58,8 @@ async fn main() -> ExitCode {
             backend,
         });
     }
+    let lease = Lease::new(Holder::random(), SystemClock::new());
+    tokio::spawn(keep(lease.clone(), exchange.clone()));
     let mut service = Service::new(exchange, lease, rails, settings.watch_blocks);
     loop {
         for report in service.pass().await {
@@ -78,7 +78,7 @@ async fn keep(mut lease: Lease<SystemClock>, exchange: Exchange) {
         let state = match lease.renew(&exchange).await {
             Renewal::Taken { .. } => "lease held",
             Renewal::Standby => "lease standby",
-            Renewal::Late | Renewal::Failed(_) => "lease lost",
+            Renewal::Late | Renewal::Failed(_) | Renewal::Superseded => "lease lost",
         };
         if state != said {
             println!("{state}");
