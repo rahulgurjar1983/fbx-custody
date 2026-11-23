@@ -448,6 +448,44 @@ async fn ticks_until(
 }
 
 impl World {
+    /// The position of the `prepared` record of `attempt`, learned by repeating it under the
+    /// service's lease: a repeat answers the first record and writes nothing.
+    async fn prepared_at(
+        &self,
+        service: &Service<SystemClock, BitcoinNode>,
+        holder: Holder,
+        id: u64,
+        attempt: &Value,
+    ) -> u64 {
+        let held = service.lease().holding().expect("the lease is held");
+        let (status, answer) = self
+            .pki
+            .post_as(
+                &self.pki.client,
+                self.server.custody_port,
+                "/internal/v1/prepared",
+                &json!({
+                    "holder": holder.to_string(),
+                    "token": held.token,
+                    "id": id,
+                    "attempt": 1,
+                    "kind": attempt["kind"],
+                    "tx": attempt["tx"],
+                    "txid": attempt["txid"],
+                    "network_fee": attempt["network_fee"],
+                    "change": attempt["change"],
+                    "expiry": attempt["expiry"],
+                }),
+            )
+            .await;
+        assert_eq!(
+            (status, &answer["first"]),
+            (200, &json!(false)),
+            "the repeat answers the prepared record: {answer}"
+        );
+        answer["position"]["seq"].as_u64().expect("a position")
+    }
+
     async fn attempts(&self, id: u64) -> Vec<Value> {
         self.pki
             .read(
@@ -479,14 +517,15 @@ impl World {
     }
 }
 
-#[tokio::test]
-async fn a_recovery_between_check_and_act_keeps_the_record() {
-    let chain = chain::Chain::start();
-    let mut world = World::new().await;
-    let holder = Holder::random();
-    let mut first = service(world.client(), holder, chain.backend().await);
-    let user = queued(&world).await;
-    ticks_until(&mut first, "the address journaled", async || {
+/// A queued account, its address journaled by `service` and taken from the wallet (no verified
+/// run shows it to the account), and a deposit of `FUNDS` credited.
+async fn funded(
+    world: &World,
+    chain: &chain::Chain,
+    first: &mut Service<SystemClock, BitcoinNode>,
+) -> User {
+    let user = queued(world).await;
+    ticks_until(first, "the address journaled", async || {
         world
             .pki
             .read(
@@ -505,10 +544,20 @@ async fn a_recovery_between_check_and_act_keeps_the_record() {
         .expect("the account's address in the wallet");
     chain.pay(address.as_str(), FUNDS);
     chain.mine(6);
-    ticks_until(&mut first, "the credit", async || {
+    ticks_until(first, "the credit", async || {
         user.btc().await == FUNDS.to_string()
     })
     .await;
+    user
+}
+
+#[tokio::test]
+async fn a_recovery_between_check_and_act_keeps_the_record() {
+    let chain = chain::Chain::start();
+    let mut world = World::new().await;
+    let holder = Holder::random();
+    let mut first = service(world.client(), holder, chain.backend().await);
+    let user = funded(&world, &chain, &mut first).await;
     world.server.may_withdraw(&user).await;
     let to = chain.miner_address().to_string();
     let id = user.withdraw(&to, AMOUNT).await;
@@ -527,33 +576,7 @@ async fn a_recovery_between_check_and_act_keeps_the_record() {
         );
     }
     let attempt = world.attempts(id).await[0].clone();
-    let held = first.lease().holding().expect("the lease is held");
-    let (status, answer) = world
-        .pki
-        .post_as(
-            &world.pki.client,
-            world.server.custody_port,
-            "/internal/v1/prepared",
-            &json!({
-                "holder": holder.to_string(),
-                "token": held.token,
-                "id": id,
-                "attempt": 1,
-                "kind": attempt["kind"],
-                "tx": attempt["tx"],
-                "txid": attempt["txid"],
-                "network_fee": attempt["network_fee"],
-                "change": attempt["change"],
-                "expiry": attempt["expiry"],
-            }),
-        )
-        .await;
-    assert_eq!(
-        (status, &answer["first"]),
-        (200, &json!(false)),
-        "the repeat answers the prepared record: {answer}"
-    );
-    let prepared = answer["position"]["seq"].as_u64().expect("a position");
+    let prepared = world.prepared_at(&first, holder, id, &attempt).await;
     let launch = world.stored_end().await.generation;
     let cut = world.stored_through(&launch, prepared).await;
     world.post_checkpoint(&cut).await;

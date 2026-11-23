@@ -503,6 +503,26 @@ async fn tick_until_stopped(service: &mut Custodian, point: Point) {
     panic!("the pass never stopped after {point:?}");
 }
 
+/// Ticks `service` until withdrawal `id` is `completed`, mining its 6 blocks once it is sent.
+async fn to_completion(world: &World, next: &mut Custodian, id: u64) {
+    if world.state(id).await.as_deref() != Some("completed") {
+        tick_until(next, "the attempt sent", async || {
+            world
+                .attempts(id)
+                .await
+                .first()
+                .is_some_and(|a| a["sent"] == true)
+                || world.state(id).await.as_deref() == Some("completed")
+        })
+        .await;
+        world.chain.mine(6);
+        tick_until(next, "the completion", async || {
+            world.state(id).await.as_deref() == Some("completed")
+        })
+        .await;
+    }
+}
+
 /// One withdrawal; the first service stops as `kill` says and is gone; the next service, a new
 /// value under the same holder (the lease's length is not waited out), takes it to `completed`.
 /// The address is paid exactly once, each result is recorded once per change, and the next
@@ -566,22 +586,7 @@ async fn killed(kill: Kill) {
     let journaled = world.attempts(id).await;
     let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
     let mut next = world.service_through(holder, &node).await;
-    if world.state(id).await.as_deref() != Some("completed") {
-        tick_until(&mut next, "the attempt sent", async || {
-            world
-                .attempts(id)
-                .await
-                .first()
-                .is_some_and(|a| a["sent"] == true)
-                || world.state(id).await.as_deref() == Some("completed")
-        })
-        .await;
-        world.chain.mine(6);
-        tick_until(&mut next, "the completion", async || {
-            world.state(id).await.as_deref() == Some("completed")
-        })
-        .await;
-    }
+    to_completion(&world, &mut next, id).await;
     for _ in 0..3 {
         next.tick().await;
     }
