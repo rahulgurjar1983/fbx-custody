@@ -2104,12 +2104,16 @@ async fn a_second_final_attempt_is_paid_twice() {
     })
     .await;
     let second = world.attempts(id).await[1].clone();
+    let old_tip = world.chain.tip();
     world.chain.replace(&conflict);
     world.chain.mine_with(&[
         first["tx"].as_str().expect("bytes").to_owned(),
         second["tx"].as_str().expect("bytes").to_owned(),
     ]);
     world.chain.mine_empty(5);
+    while world.chain.tip() <= old_tip {
+        world.chain.mine_empty(1);
+    }
     let reports = tick_until(&mut next, "the paid twice", async || {
         listed_of(&world, id, "outcomes")
             .await
