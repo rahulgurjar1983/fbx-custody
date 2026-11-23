@@ -870,7 +870,7 @@ file, not committed):
 | `GET cursors?rail=` | `{"cursors":[]}`, then `[{feed: "deposits", position: {hash, height}}]` |
 | `POST cursor {holder, token, rail, feed: "deposits", position: {hash, height}}` | 200 `{position, first}`; the repeat `first: false`; a lower block 409 `refused` "a cursor below the rail's last" |
 | `POST pending {holder, token, rail, deposits: [{identity, confirmations}], attempts: []}` | 200 `{}`; the account's `GET /v1/deposits` then lists it under `pending` with its confirmations, only for an address the account holds |
-| `POST removed {holder, token, identity, occurrence}` | 200 `{position, first}`, the repeat `first: false`; the account's deposit shows `removed` and its BTC balance goes back to 0; a credit of the identity in another block is then occurrence 2 |
+| `POST removed {holder, token, identity, occurrence}` | 200 `{position, first}`, the repeat `first: false`; the account's deposit shows `removed` and its BTC balance goes back to 0; a credit of the identity in another block is then occurrence 2, and from then on `watch` and `/v1/deposits` show only that latest occurrence (measured by the first run of `reorg_removes_and_recredits`) |
 | a write with another token, or another holder | 409 `lease` |
 | `GET verified_run`, exchange started with `FBX_BACKUP_POSITION=verifier` and an empty `FBX_BACKUP_BUCKET` | 503 `backup` |
 
@@ -926,9 +926,12 @@ writes.
   leaves the cursor; it is dropped; the next takes the lease after it runs out, its credit
   answers `first: false`, the cursor passes the deposit, and the account is credited once.
 - row 5 (the cursor), `no_verified_position_stops_broadcasts_and_cursors`: with 503 `backup` the
-  deposit is credited and, after a reorganisation, removed, and `cursors` stays empty.
+  deposit is credited and, after a reorganisation, removed and credited again at its new block,
+  and `cursors` stays empty. Such an exchange shows no address to the account (showing one waits
+  for the verified run, section 5), so the test takes the address from the wallet.
 - row 9, `reorg_removes_and_recredits`: the credited block is replaced; the next pass journals
-  `removed`, then credits the re-mined deposit as occurrence 2 at its new block.
+  `removed` (it pages) and credits the re-mined deposit as occurrence 2 at its new block, which
+  the writer takes only after the removal; the account is credited once.
 - row 24 (the tip rule), `a_moving_tip_discards_the_steps_reads`: the node RPC proxy holds
   `listsinceblock`; a block is mined; released, the pass credits nothing and moves no cursor; the
   next pass credits.
