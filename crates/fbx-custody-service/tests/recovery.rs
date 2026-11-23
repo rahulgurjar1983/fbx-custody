@@ -381,7 +381,7 @@ async fn an_orphaned_record_never_passes_on_its_old_position() {
     assert!(
         matches!(
             &repeat,
-            Err(fbx_custody_service::CallError::Answer { status: 409, code: Some(code) }) if code == "refused"
+            Err(fbx_custody_service::CallError::Answer { status: 409, code: Some(code), .. }) if code == "refused"
         ),
         "the orphaned record is gone: its repeat answers no old position: {repeat:?}"
     );

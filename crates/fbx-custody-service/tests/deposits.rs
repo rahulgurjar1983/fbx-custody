@@ -468,13 +468,13 @@ async fn no_verified_position_stops_broadcasts_and_cursors() {
         ("FBX_BACKUP_BUCKET", &bucket),
     ])
     .await;
-    assert_eq!(
-        world.client().verified_run(TICK).await,
-        Err(fbx_custody_service::CallError::Answer {
-            status: 503,
-            code: Some("backup".to_owned()),
-        }),
-        "an exchange whose verifier never writes has no verified position"
+    let answer = world.client().verified_run(TICK).await;
+    assert!(
+        matches!(
+            &answer,
+            Err(fbx_custody_service::CallError::Answer { status: 503, code: Some(code), .. }) if code == "backup"
+        ),
+        "an exchange whose verifier never writes has no verified position: {answer:?}"
     );
     let mut service = world.service().await;
     let user = world.account().await;

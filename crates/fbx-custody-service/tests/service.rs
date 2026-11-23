@@ -548,10 +548,12 @@ async fn a_redirect_to_plain_http_is_not_followed() {
         let redirector = Redirector::start(&pki, status).await;
         let client = pki.client_of(redirector.port);
         let answer = client.lease(Holder::random(), LEASE).await;
-        assert_eq!(
-            answer,
-            Err(fbx_custody_service::CallError::Answer { status, code: None }),
-            "a {status} is an answer, not a hop"
+        assert!(
+            matches!(
+                &answer,
+                Err(fbx_custody_service::CallError::Answer { status: got, code: None, .. }) if *got == status
+            ),
+            "a {status} is an answer, not a hop: {answer:?}"
         );
         assert_eq!(
             redirector.plain_connections(),
