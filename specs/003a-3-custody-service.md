@@ -222,7 +222,7 @@ tick starts from the journal. Every call below except the reads carries `holder`
 
 | Call | Request | A second call | Extra in the answer |
 |---|---|---|---|
-| `GET journal` | | read | `launch` (the launch hash), `mainnet` (bool), `rails` |
+| `GET journal` | | read | `launch` (the launch hash), `mainnet` (bool), `rails`; since fbx-exchange plan 1z, `limits` and `markets`, the launch terms' in their wire form, `null` on a journal launched with no terms |
 | `GET rail_state?rail=` | | read | `paused` (the causes of the current pause, empty when not paused: each `rail_paused`'s `cause` since the last `rail_resumed`, and `reconciliation` or `region_loss` when those set the flag), `closing`, `funding_stop` (empty and false on a test journal); `house` (`{address, position}`: the rail's one journaled house address and the position of its `house_address` record); `wallets` (`[{address, state}]`, the owner inventory of 1m section 2; empty on a test journal) |
 | `POST authorize` | `{id, attempt, kind, destination, amount, inputs_or_nonce}` | matched on those six fields, not on the call's token: answers the first record; other terms for a journaled `(id, attempt)` are 409 `refused` | `fence` (the first record's) |
 | `POST rail_pause` | `{rail, cause}` | atomic in the writer: journals `rail_paused` for a cause not live on the rail (1c takes one while paused already), and answers the live record otherwise. The service reads nothing first: each watch round calls it for every condition that holds | |
@@ -611,7 +611,7 @@ pilot's start, which is further blocked by the last column.
 
 | Slice | Builds | Needs from the exchange | Test harness | Rows | Blocks the slice | Blocks the pilot's start |
 |---|---|---|---|---|---|---|
-| 1 | the crate, settings, the mutual-TLS client, the lease task and its clock, the gate (section 5), standby | 1o: `lease`, `verified_run`; `journal` (**new**) | `check/exchange.sh`; `rcgen`; the injected clock | 1, 2, 3, 4 (the lease) | needs 1 (row 1's launch-hash case) | |
+| 1 | the crate, settings, the mutual-TLS client, the lease task and its clock, the gate (section 5), standby | 1o: `lease`, `verified_run`; `journal` (**new**); 1z: a test journal launched with rails | `check/exchange.sh`; `rcgen`; the injected clock | 1, 2, 3, 4 (the lease) | none since fbx-exchange 7db13dcb (part b below) | |
 | 2 | removals of deposits, addresses, deposits, the cursor, `pending`, the tip rule, on a test journal | 1o: `address_requests`, `address`, `credit`, `removed`, `pending`, `watch`, `cursors`, `cursor` | as 1; the exchange proxy; a second node for reorganisations | 4 (no fenced call), 5 (the cursor), 6, 8, 9, 10 (the address), 24 (deposits), 28 (the renewal) | needs 19 (row 6) | needs 17 |
 | 3 | `plan`, `sign`, `spenders`, `tip` in the interface and the node backend; withdrawals on a test journal: the ten points, the after-prepared table, spenders first, the five rules, bumps, paid twice, failure, reversals; the late-call bounds | 1o: `withdrawals`, `prepared`, `broadcast`, `sent`, `completed`, `reopened`, `paid_twice`, `paid_twice_reversed`, `failed`, `failure_reversed` | as 2; the node RPC proxy; the stop points | 5 (the broadcast), 7, 11 to 23, 25 to 27 | needs 19 (row 7), 23 | needs 17 |
 | 4 | reconciliation | 1o: `cut`, `reconcile` | as 2 | 24 (reconciliation) | | |
@@ -622,7 +622,8 @@ pilot's start, which is further blocked by the last column.
 ### Slice 1 plan, measured 2026-11-23
 
 **The pinned exchange.** `check/exchange.sh` clones fbx-exchange at
-`8a996579a59fe98aeeddbece658af4284b7ea8d7` (main on 2026-11-23) into its own cache folder,
+`8a996579a59fe98aeeddbece658af4284b7ea8d7` (main on 2026-11-23; part b moves the pin to
+`7db13dcbd93ff00cbd862b206f2dda71cef02330`) into its own cache folder,
 `~/.cache/fbx/fbx-exchange-<commit>`, with its own `CARGO_TARGET_DIR` there, builds the
 `fbx-exchange` binary, starts that clone's `check/test_env.sh` (PostgreSQL in docker, MinIO) and
 exports `FBX_EXCHANGE_EXE` with the test environment. `check/exchange.sh stop` stops it. It
@@ -721,14 +722,14 @@ service not renewing for longer than the lease, which the exchange measures on i
   renewal that reaches no exchange, well before the deadline: not holding). The binary's word for
   it is `lease lost` (round 2: accepted). The binary-level case,
   `a_lost_exchange_makes_the_binary_say_lease_lost` (taken, then the exchange unreachable: the
-  binary prints `lease lost` and never `lease held` after it), is **not written and blocked** on
-  fbx-exchange plan 1z, as the binary never reaches its lease loop against a journal with no rails.
+  binary prints `lease lost` and never `lease held` after it), was blocked on fbx-exchange plan
+  1z, as the binary never reaches its lease loop against a journal with no rails; part b writes it.
 - **The rail refusal is stated.** `another_journals_launch_hash_is_refused` asserts that the
   journal's own launch hash passes that check and then exits 2 at `FBX_CUSTODY_RAILS`, the pinned
   exchange's journal having no rails. The positive case,
   `a_matching_launch_hash_reaches_the_lease_loop` (a journal with a rail: the binary prints
-  `lease held`), is **not written and blocked** on fbx-exchange plan 1z (test journal rails); row 1
-  stays open until it runs. It is not added as an ignored test, which `check/test_inventory.py`
+  `lease held`), was blocked on fbx-exchange plan 1z (test journal rails); part b writes it, and
+  row 1 closes when it runs. It was not added as an ignored test, which `check/test_inventory.py`
   fails.
 - **The harness cleans up.** The test server drops its two databases and its writer role when it
   is dropped, also after a failed setup. Test: `a_server_leaves_no_database_or_role_behind` (its
@@ -789,6 +790,65 @@ user and time namespaces.
   with the old `FBX_CUSTODY_CLOCK_PROBE=1` preset; it must still measure the gap (it prints the
   `added_ns=` line its assertion checks).
 
+### Slice 1, part b: the exchange's rails, measured 2026-11-24
+
+**The new pin.** fbx-exchange main is `7db13dcbd93ff00cbd862b206f2dda71cef02330` (PR #186, its plan
+`specs/001z-test-journal-rails.md`): `git -C <a clone> fetch origin main && git -C <a clone>
+rev-parse origin/main`. `check/exchange.sh` and `check/exchange_selftest.sh` move to it; the new
+commit is a cold build in `check/exchange.sh`'s own cache folder, `fbx-exchange-<commit>`.
+
+**What that commit adds.** With `FBX_LAUNCH_TERMS` naming an owner-only regular file of custody
+terms, an empty journal is launched at format 2 with those rails
+(`crates/fbx-api/src/main.rs:1252`, `leased`, and `:1284`, `start_writer`, which calls
+`Writer::start_format_2_stamped`); a mainnet rail in the file is refused. The file is `{"operators": [two rising 64-hex Ed25519 keys], "rails":
+[{"minimum", "rail", "token"}]}`, with `limits` and `markets` optional together; without them the
+journal takes certification's limits (1z section 2). `GET journal` gains `limits` and `markets`,
+the generation's launch terms in their wire form, `null` for a journal launched with no terms
+(`crates/fbx-api/src/internal_protocol.rs:1726`, `journal_answer`). Spiked by hand on 2026-11-24
+against the built binary, a regtest-rail file and no limits (`custody-s1b-spike.txt`):
+
+| Start | `GET journal` |
+|---|---|
+| no `FBX_LAUNCH_TERMS` | 200 `{"launch":"<64 hex>","limits":null,"mainnet":false,"markets":null,"rails":[]}` |
+| `FBX_LAUNCH_TERMS`: the regtest rail at `10000`, no limits | 200 with `"mainnet":false`, `"rails":[{"minimum":"10000","rail":"BTC/bitcoin-regtest","token":null}]`, `limits` `BTC` `{"ceiling":"2100000000000000","day":"5000000","exchange_day":null,"net":null}`, `ETH` and `TRX` with only their ceilings (10^27 and 10^18), `USDT` ceiling 10^18 and `day` `"5000000000"`; `markets` `{"BTC-USDT":{"max_lots":10000,"max_open":200,"max_price":10000000000,"max_value":"1000000000000","min_price":1}}` |
+
+The spike used `curl --insecure` with the client certificate: rcgen's default subject name is the
+same on the test CA and its leaf, so OpenSSL takes the leaf for self-signed (curl exit 60). The
+service's own client, rustls, checks the chain and is not affected.
+
+**So row 1's blocked tests are buildable.** A journal with the regtest rail passes the service's
+start check and reaches its lease loop.
+
+**What part b builds.**
+- **The harness** gains a start of the exchange on a journal with rails: it writes the terms file
+  (two fresh Ed25519 keys from `aws-lc-rs`, already a dev dependency; the given rails at their 1c
+  minimums; no limits) owner-only and passes it as `FBX_LAUNCH_TERMS`.
+- **The parser.** `Journal` gains `limits` (by asset: `ceiling`, `day`, `exchange_day`, `net`, each a
+  decimal string or `null`) and `markets` (by market: `max_lots`, `max_open`, `max_price`,
+  `max_value`, `min_price`), each `None` when the answer gives `null`. Their inner objects refuse
+  unknown fields, as the exchange's wire form does. No rule of slice 1 reads them; the pilot's
+  deploy check (1z section 5) and later slices do. The rails check is unchanged: a rail of
+  `FBX_CUSTODY_RAILS` the journal does not have stops the start, exit 2.
+- **The binary** needs no change: the tests run it as it is.
+- **Build or buy.** Nothing new is hand-rolled: the terms file and the answer are fbx-exchange's
+  own forms (plan 1z), written with `serde_json` and decoded with serde's derive.
+
+**The tests**, each red against the old pin (its journal has no rails, so the binary exits 2 at
+`FBX_CUSTODY_RAILS`) and against a parser that drops `limits` and `markets`:
+- `a_rails_journal_answer_parses_and_another_rail_is_refused`: a journal with no terms answers no
+  rails, limits or markets; a regtest-rail journal answers that rail at `10000`, not mainnet, and
+  certification's limits and markets; `FBX_CUSTODY_RAILS=BTC/bitcoin-testnet4`, alone and beside
+  the regtest rail, exits 2 naming `BTC/bitcoin-testnet4`.
+- `a_matching_launch_hash_reaches_the_lease_loop`: the journal's own launch hash and its rail: the
+  binary's first word is `lease held`.
+- `a_lost_exchange_makes_the_binary_say_lease_lost`: held, then the exchange killed: the binary
+  says `lease lost` within three ticks, and nothing more in the three ticks after (never `lease
+  held`).
+
+The tests commit holds the new types with `limits` and `markets` skipped by the decoder (always
+`None`), so the tests build and fail at their assertions, as fbx-exchange plan 1z's stub did; the
+code commit decodes them and moves the pin.
+
 ## 9. Done when
 
 Every test runs the real service library, or the binary where the outcome is a start or an exit,
@@ -807,7 +867,7 @@ waits for (section 8) and counts as not done until then.
 
 | # | Outcome | Test | Slice |
 |---|---|---|---|
-| 1 | A missing setting, a key others can read, a plain URL and another journal's launch hash each stop the start, exit 2, naming the cause | `a_bad_setting_exits_2_naming_it`, `another_journals_launch_hash_is_refused` | 1 |
+| 1 | A missing setting, a key others can read, a plain URL, another journal's launch hash and a rail the journal does not have each stop the start, exit 2, naming the cause; the journal's own launch hash and rail reach the lease loop | `a_bad_setting_exits_2_naming_it`, `another_journals_launch_hash_is_refused`, `a_rails_journal_answer_parses_and_another_rail_is_refused`, `a_matching_launch_hash_reaches_the_lease_loop` | 1 |
 | 2 | An exchange whose certificate another CA issued is not spoken to | `an_exchange_from_another_ca_is_refused` | 1 |
 | 3 | A lease answer held past `t0 + lease_ms` is dropped, and the service writes nothing | `a_late_lease_answer_is_dropped` | 1 |
 | 4 | Two services, one exchange: the second is `held`; when the first is frozen past its lease the second takes over; the first, woken, makes no fenced call after its deadline (observed at the exchange: none arrives). The writer refusing a stale token is the exchange's own test (1o Done-when 17) | `second_service_is_fenced` | 1 (the lease), 2 (no fenced call) |
@@ -923,7 +983,8 @@ until each is signed off.
 
 Items 1 to 13, 16 to 19 and 23 block the pilot's start (section 8 says which slice each blocks).
 
-1. 1o: `GET journal` (launch hash, mainnet, rails).
+1. 1o: `GET journal` (launch hash, mainnet, rails). **Done**: fbx-exchange 7db13dcb answers it, with
+   `limits` and `markets`, and launches a test journal with rails (plan 1z); slice 1 part b.
 2. 1o and 1m's Rust: `GET rail_state` (causes, closing, funding stop, house and position, wallets).
 3. 1o: `POST authorize`, its repeat matched on the six terms, answering position and `fence`.
 4. 1o: `POST rail_pause`, atomic: journals a cause not live on the rail, else answers the live one.
