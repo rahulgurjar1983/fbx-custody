@@ -84,7 +84,11 @@ async fn planned(chain: &Chain, custody: &BitcoinNode) -> Terms {
 #[tokio::test(flavor = "multi_thread")]
 async fn plan_signs_nothing_and_locks_its_coins() {
     let (chain, proxy, custody) = funded(&[COIN, COIN, COIN]).await;
-    let terms = planned(&chain, &custody).await;
+    let to = payee(&chain);
+    let terms = custody
+        .plan("w1", 1, &to, PAID, &[])
+        .await
+        .expect("terms are planned");
     assert_eq!(
         (
             terms.withdrawal.as_str(),
@@ -93,7 +97,7 @@ async fn plan_signs_nothing_and_locks_its_coins() {
             &terms.to,
             terms.amount
         ),
-        ("w1", 1, AttemptKind::Send, &payee(&chain), PAID)
+        ("w1", 1, AttemptKind::Send, &to, PAID)
     );
     let reserved = coins(&terms);
     assert!(!reserved.is_empty(), "the terms reserve coins");
@@ -154,13 +158,21 @@ async fn sign_spends_exactly_its_terms() {
         .filter(|(to, _)| to == terms.to.as_str())
         .map(|(_, sats)| sats)
         .collect();
-    assert_eq!(paid, vec![PAID], "the payee is paid exactly the amount, once");
+    assert_eq!(
+        paid,
+        vec![PAID],
+        "the payee is paid exactly the amount, once"
+    );
     let held: u64 = coins(&terms)
         .iter()
         .map(|c| Chain::coin_value(&chain.fbx(), c))
         .sum();
     let out: u64 = outputs(&chain, &signed.tx).iter().map(|(_, s)| s).sum();
-    assert_eq!(signed.fee, held - out, "the fee is the inputs less the outputs");
+    assert_eq!(
+        signed.fee,
+        held - out,
+        "the fee is the inputs less the outputs"
+    );
     let txid = decoded(&chain, &signed.tx)["txid"]
         .as_str()
         .expect("a txid")
@@ -187,11 +199,7 @@ async fn change_pays_the_journaled_house_address() {
             .call("getaddressinfo", &[json!(to)])
             .expect("the address's info");
         if info["ismine"] == json!(true) {
-            assert_eq!(
-                to,
-                house.as_str(),
-                "no other address of the wallet is paid"
-            );
+            assert_eq!(to, house.as_str(), "no other address of the wallet is paid");
         } else {
             assert_eq!(to, terms.to.as_str());
         }
@@ -258,18 +266,18 @@ async fn a_replacement_pays_more_than_each_it_replaces() {
         kind: AttemptKind::Bump,
         ..terms.clone()
     };
-    let under = custody.sign(&next, &[first.clone()], first.fee).await;
+    let under = custody
+        .sign(&next, std::slice::from_ref(&first), first.fee)
+        .await;
     assert!(
         under.is_err(),
         "a replacement capped at the replaced fee is not signed: {under:?}"
     );
     let bump = custody
-        .sign(&next, &[first.clone()], u64::MAX)
+        .sign(&next, std::slice::from_ref(&first), u64::MAX)
         .await
         .expect("the replacement");
-    let vsize = decoded(&chain, &bump.tx)["vsize"]
-        .as_u64()
-        .expect("a size");
+    let vsize = decoded(&chain, &bump.tx)["vsize"].as_u64().expect("a size");
     assert!(
         bump.fee >= first.fee + vsize,
         "the BIP 125 minimum: {} over {} at {vsize} vB",
