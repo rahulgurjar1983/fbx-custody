@@ -122,6 +122,36 @@ impl Pki {
         self.client_trusting(port, &self.server_ca.pem)
     }
 
+    /// Reads an internal route with the service's certificate through a client of the test's
+    /// own, so that what a test observes does not pass through the library's decoding.
+    pub async fn read(&self, port: u16, path: &str) -> serde_json::Value {
+        let mut store = rustls::RootCertStore::empty();
+        for root in roots(&self.server_ca.pem) {
+            store.add(root).expect("a root");
+        }
+        let (cert, key) = self.client.der();
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .with_root_certificates(store)
+        .with_client_auth_cert(vec![cert], key)
+        .expect("a client identity");
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .tls_backend_preconfigured(tls)
+            .build()
+            .expect("a client");
+        let answer = http
+            .get(format!("https://localhost:{port}{path}"))
+            .send()
+            .await
+            .expect("the exchange answers");
+        assert_eq!(answer.status().as_u16(), 200, "GET {path}");
+        answer.json().await.expect("JSON")
+    }
+
     pub fn client_trusting(&self, port: u16, ca_pem: &str) -> Exchange {
         let (cert, key) = self.client.der();
         Exchange::connect(
@@ -139,6 +169,9 @@ impl Pki {
 pub struct Server {
     pub child: Child,
     pub custody_port: u16,
+    pub public_port: u16,
+    pub keys_url: String,
+    pub master: PathBuf,
     pub dir: tempfile::TempDir,
     _cleanup: Cleanup,
 }
@@ -286,10 +319,22 @@ impl Server {
     /// Starts the exchange as [`Server::start`] does, on a test journal it launches with `rails`
     /// through `FBX_LAUNCH_TERMS` (spec 1z).
     pub async fn start_with_rails(pki: &Pki, rails: &[(&str, &str)]) -> Self {
+        Self::start_with_rails_and(pki, rails, &[]).await
+    }
+
+    /// Starts the exchange on a test journal with `rails`, as [`Server::start_with_rails`]
+    /// does, with `overrides` replacing its settings.
+    pub async fn start_with_rails_and(
+        pki: &Pki,
+        rails: &[(&str, &str)],
+        overrides: &[(&str, &str)],
+    ) -> Self {
         let terms = tempfile::tempdir().expect("a directory");
         let path = owner_file(terms.path(), "terms.json", &launch_terms(rails));
-        let server =
-            Self::start_with(pki, &[("FBX_LAUNCH_TERMS", &path.display().to_string())]).await;
+        let path = path.display().to_string();
+        let mut settings = vec![("FBX_LAUNCH_TERMS", path.as_str())];
+        settings.extend_from_slice(overrides);
+        let server = Self::start_with(pki, &settings).await;
         drop(terms);
         server
     }
@@ -329,7 +374,7 @@ impl Server {
             .env_clear()
             .envs(s3_settings())
             .env("FBX_JOURNAL_URL", journal)
-            .env("FBX_KEYS_URL", keys)
+            .env("FBX_KEYS_URL", &keys)
             .env("FBX_MASTER_KEY_FILE", path(&master))
             .env("FBX_BUCKET", &bucket)
             .env("FBX_LISTEN", "127.0.0.1:0")
@@ -352,18 +397,30 @@ impl Server {
             .spawn()
             .expect("fbx-exchange starts");
         let mut lines = tokio::io::BufReader::new(child.stdout.take().expect("stdout")).lines();
-        let custody_port = tokio::time::timeout(Duration::from_mins(1), async {
+        let ports = tokio::time::timeout(Duration::from_mins(1), async {
+            let (mut public, mut custody) = (None, None);
             while let Some(line) = lines.next_line().await.expect("stdout") {
+                let port = |address: &str| {
+                    address
+                        .parse::<std::net::SocketAddr>()
+                        .expect("an address")
+                        .port()
+                };
+                if let Some(address) = line.strip_prefix("listening FBX_LISTEN ") {
+                    public = Some(port(address));
+                }
                 if let Some(address) = line.strip_prefix("listening FBX_CUSTODY_LISTEN ") {
-                    let address: std::net::SocketAddr = address.parse().expect("an address");
-                    return Some(address.port());
+                    custody = Some(port(address));
+                }
+                if let (Some(custody), Some(public)) = (custody, public) {
+                    return Some((custody, public));
                 }
             }
             None
         })
         .await
         .expect("fbx-exchange announces its custody listener within 60 s");
-        let Some(custody_port) = custody_port else {
+        let Some((custody_port, public_port)) = ports else {
             let mut stderr = String::new();
             child
                 .stderr
@@ -378,9 +435,181 @@ impl Server {
         Self {
             child,
             custody_port,
+            public_port,
+            keys_url: keys,
+            master,
             dir,
             _cleanup: cleanup,
         }
+    }
+
+    /// A new account with a trade key, made by `fbx-exchange key create --account new --scope
+    /// read`, as the exchange's own tests make one.
+    pub async fn user(&self) -> User {
+        let out = Command::new(env("FBX_EXCHANGE_EXE"))
+            .args(["key", "create", "--account", "new", "--scope", "trade"])
+            .env_clear()
+            .env("FBX_KEYS_URL", &self.keys_url)
+            .env("FBX_MASTER_KEY_FILE", &self.master)
+            .env("FBX_ENVIRONMENT", "certification")
+            .output()
+            .await
+            .expect("the key command runs");
+        assert!(
+            out.status.success(),
+            "fbx-exchange key create: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let line: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("one JSON line on standard output");
+        let text = |name: &str| line[name].as_str().expect(name).to_owned();
+        let secret = text("secret");
+        let mut key = [0u8; 32];
+        for (i, b) in key.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&secret[2 * i..2 * i + 2], 16).expect("hex");
+        }
+        User {
+            account: text("account"),
+            id: text("id"),
+            secret: key,
+            port: self.public_port,
+            nonce: AtomicUsize::new(0),
+        }
+    }
+}
+
+/// An account of the exchange and its API key, which signs its requests to the public API as
+/// spec 1 part 2 says ("Signing a request").
+pub struct User {
+    pub account: String,
+    pub id: String,
+    secret: [u8; 32],
+    port: u16,
+    nonce: AtomicUsize,
+}
+
+impl User {
+    /// Opens the account: a faucet claim opens it before the exchange finds the house cannot
+    /// cover the credit (409 `faucet_empty` on a journal with no house funds).
+    pub async fn open(&self) {
+        let (status, body) = self.signed("POST", "/v1/faucet", "").await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (409, Some("faucet_empty")),
+            "{body}"
+        );
+    }
+
+    /// The account's deposit address on the regtest rail: `None` while it is pending, which the
+    /// first ask queues for the custody service.
+    pub async fn address(&self) -> Option<String> {
+        let (status, body) = self
+            .signed(
+                "GET",
+                "/v1/deposit-address?asset=BTC&network=bitcoin-regtest",
+                "",
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        match body["state"].as_str() {
+            Some("pending") => None,
+            Some("ready") => Some(body["address"].as_str().expect("an address").to_owned()),
+            _ => panic!("a deposit address answer: {body}"),
+        }
+    }
+
+    /// The account's available BTC, in satoshis.
+    pub async fn btc(&self) -> String {
+        let (status, body) = self.signed("GET", "/v1/balance", "").await;
+        assert_eq!(status, 200, "{body}");
+        body["btc_available"].as_str().expect("a balance").to_owned()
+    }
+
+    /// The account's deposits answer: `deposits` and `pending`.
+    pub async fn deposits(&self) -> serde_json::Value {
+        let (status, body) = self.signed("GET", "/v1/deposits", "").await;
+        assert_eq!(status, 200, "{body}");
+        body
+    }
+
+    /// The account id as the custody interface holds it.
+    pub fn id(&self) -> fbx_custody_api::AccountId {
+        let mut bytes = [0u8; 16];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&self.account[2 * i..2 * i + 2], 16).expect("hex");
+        }
+        fbx_custody_api::AccountId::new(bytes)
+    }
+
+    async fn generation(&self, http: &reqwest::Client) -> String {
+        let markets: serde_json::Value = http
+            .get(format!("http://127.0.0.1:{}/v1/markets", self.port))
+            .send()
+            .await
+            .expect("the markets answer")
+            .json()
+            .await
+            .expect("JSON");
+        markets["watermark"]["gen"]
+            .as_str()
+            .expect("a generation")
+            .to_owned()
+    }
+
+    /// Sends `method target body` signed with the user's key, again with the next nonce while
+    /// the exchange answers 503 `resuming`, and gives the status and the body.
+    pub async fn signed(&self, method: &str, target: &str, body: &str) -> (u16, serde_json::Value) {
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("a client");
+        for _ in 0..100 {
+            let generation = self.generation(&http).await;
+            let nonce = self.nonce.fetch_add(1, Ordering::SeqCst) + 1;
+            let millis = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("after 1970")
+                .as_millis()
+                .to_string();
+            let digest = hex(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, body.as_bytes())
+                .as_ref());
+            let message = [
+                generation.as_str(),
+                &millis,
+                &nonce.to_string(),
+                method,
+                target,
+                &digest,
+            ]
+            .join("\n");
+            let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, &self.secret);
+            let signature = hex(aws_lc_rs::hmac::sign(&key, message.as_bytes()).as_ref());
+            let answer = http
+                .request(
+                    method.parse().expect("a method"),
+                    format!("http://127.0.0.1:{}{target}", self.port),
+                )
+                .header("fbx-key", &self.id)
+                .header("fbx-generation", &generation)
+                .header("fbx-timestamp", &millis)
+                .header("fbx-nonce", nonce.to_string())
+                .header("fbx-signature", signature)
+                .header("content-type", "application/json")
+                .body(body.to_owned())
+                .send()
+                .await
+                .expect("the exchange answers");
+            let status = answer.status().as_u16();
+            let value = answer
+                .json::<serde_json::Value>()
+                .await
+                .unwrap_or(serde_json::Value::Null);
+            if (status, value["code"].as_str()) != (503, Some("resuming")) {
+                return (status, value);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("{method} {target} still answered 503 resuming after 100 tries");
     }
 }
 
@@ -406,6 +635,7 @@ pub struct Proxy {
     pub port: u16,
     hold: tokio::sync::watch::Sender<bool>,
     held: Arc<AtomicUsize>,
+    sent: Arc<AtomicUsize>,
 }
 
 impl Proxy {
@@ -417,6 +647,8 @@ impl Proxy {
         let (hold, watch) = tokio::sync::watch::channel(false);
         let bytes_held = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&bytes_held);
+        let bytes_sent = Arc::new(AtomicUsize::new(0));
+        let sending = Arc::clone(&bytes_sent);
         tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
                 let Ok(server) = tokio::net::TcpStream::connect(("127.0.0.1", target)).await else {
@@ -424,8 +656,18 @@ impl Proxy {
                 };
                 let (mut client_read, mut client_write) = client.into_split();
                 let (mut server_read, mut server_write) = server.into_split();
+                let sending = Arc::clone(&sending);
                 tokio::spawn(async move {
-                    let _ = tokio::io::copy(&mut client_read, &mut server_write).await;
+                    let mut buffer = vec![0u8; 16 * 1024];
+                    while let Ok(n) = client_read.read(&mut buffer).await {
+                        if n == 0 {
+                            break;
+                        }
+                        sending.fetch_add(n, Ordering::SeqCst);
+                        if server_write.write_all(&buffer[..n]).await.is_err() {
+                            break;
+                        }
+                    }
                     let _ = server_write.shutdown().await;
                 });
                 let mut watch = watch.clone();
@@ -454,7 +696,13 @@ impl Proxy {
             port,
             hold,
             held: bytes_held,
+            sent: bytes_sent,
         }
+    }
+
+    /// The bytes clients have sent through the proxy to the server so far.
+    pub fn sent_bytes(&self) -> usize {
+        self.sent.load(Ordering::SeqCst)
     }
 
     pub fn hold(&self) {

@@ -1,6 +1,6 @@
 [package]
 name = "fbx-custody-service"
-description = "The FBX custody service: its settings, its mutual-TLS client of the exchange, the custody lease and the verified-run gate (spec 3a-3)"
+description = "The FBX custody service: its settings, its mutual-TLS client of the exchange, the custody lease, the verified-run gate and the pass over each rail (spec 3a-3)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,6 +13,8 @@ workspace = true
 test-util = []
 
 [dependencies]
+fbx-custody-api = { path = "../fbx-custody-api" }
+fbx-custody-node = { path = "../fbx-custody-node" }
 getrandom = "0.4"
 rustix = { version = "1", default-features = false, features = ["std", "time"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
@@ -24,6 +26,9 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 [dev-dependencies]
 fbx-custody-service = { path = ".", features = ["test-util"] }
 aws-lc-rs = "1"
+bitcoin = { version = "0.32", default-features = false, features = ["std", "serde"] }
+corepc-node = { version = "0.12", features = ["30_2"] }
+fbx-custody-node = { path = "../fbx-custody-node", features = ["test-util"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
 tempfile = "3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }

@@ -1,5 +1,6 @@
 //! The FBX custody service (spec 3a-3): its settings, its mutual-TLS client of the exchange's
-//! custody listener, the custody lease on an injected monotonic clock, and the verified-run gate.
+//! custody listener, the custody lease on an injected monotonic clock, the verified-run gate, and
+//! the pass over each rail ([`pass`]).
 //!
 //! The service writes no file. The exchange's journal is its only durable state; this crate holds
 //! the lease's token and deadline and the active generation in memory only.
@@ -11,6 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+pub mod pass;
+
+use fbx_custody_api::{AccountId, Address, BlockRef, Deposit, Pending};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Deserialize;
@@ -665,6 +669,158 @@ impl Exchange {
             generation: Generation::parse(&body.generation)?,
             seq: body.seq,
         })
+    }
+}
+
+/// The lease holder and token a fenced call carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fenced {
+    /// The holder.
+    pub holder: Holder,
+    /// The lease's token.
+    pub token: i64,
+}
+
+/// A write's answer: the record it answers and whether this call wrote it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Written {
+    /// The record's position.
+    pub position: Position,
+    /// Whether this call wrote it.
+    pub first: bool,
+}
+
+/// A `credit` answer: the record, and the disposition the writer gave the transfer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Credited {
+    /// The record answered.
+    pub written: Written,
+    /// The disposition's kind, such as `credited` or `suspense`.
+    pub kind: String,
+    /// The disposition's occurrence.
+    pub occurrence: u64,
+}
+
+/// One disposition of a rail's deposit, as `watch` answers it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Disposition {
+    /// The transfer's identity, in the journal's own form, sent back unchanged by `removed`.
+    pub identity: serde_json::Value,
+    /// Its occurrence.
+    pub occurrence: u64,
+    /// Its kind.
+    pub kind: String,
+    /// The block it was in.
+    pub block: BlockRef,
+    /// Whether it is live: not removed.
+    pub live: bool,
+}
+
+impl Exchange {
+    /// `GET address_requests?rail=`: the accounts waiting for an address.
+    ///
+    /// # Errors
+    /// No answer within `bound`, an answer other than 200, or one that does not decode.
+    pub async fn address_requests(
+        &self,
+        rail: &str,
+        bound: Duration,
+    ) -> Result<Vec<AccountId>, CallError> {
+        let _ = (rail, bound);
+        Err(CallError::Decode("not built".to_owned()))
+    }
+
+    /// `POST address`: the account's address on the rail.
+    ///
+    /// # Errors
+    /// As [`Exchange::address_requests`]; 409 `lease` or `refused` among the answers.
+    pub async fn address(
+        &self,
+        fenced: Fenced,
+        account: AccountId,
+        rail: &str,
+        address: &Address,
+        bound: Duration,
+    ) -> Result<Written, CallError> {
+        let _ = (fenced, account, rail, address, bound);
+        Err(CallError::Decode("not built".to_owned()))
+    }
+
+    /// `GET watch?rail=`: every disposition of the rail's deposits.
+    ///
+    /// # Errors
+    /// As [`Exchange::address_requests`].
+    pub async fn watch(&self, rail: &str, bound: Duration) -> Result<Vec<Disposition>, CallError> {
+        let _ = (rail, bound);
+        Err(CallError::Decode("not built".to_owned()))
+    }
+
+    /// `GET cursors?rail=`: the deposits feed's journaled block, if any.
+    ///
+    /// # Errors
+    /// As [`Exchange::address_requests`].
+    pub async fn cursors(&self, rail: &str, bound: Duration) -> Result<Option<BlockRef>, CallError> {
+        let _ = (rail, bound);
+        Err(CallError::Decode("not built".to_owned()))
+    }
+
+    /// `POST credit`: a final deposit.
+    ///
+    /// # Errors
+    /// As [`Exchange::address`].
+    pub async fn credit(
+        &self,
+        fenced: Fenced,
+        rail: &str,
+        deposit: &Deposit,
+        bound: Duration,
+    ) -> Result<Credited, CallError> {
+        let _ = (fenced, rail, deposit, bound);
+        Err(CallError::Decode("not built".to_owned()))
+    }
+
+    /// `POST removed`: a live disposition whose block left the chain.
+    ///
+    /// # Errors
+    /// As [`Exchange::address`].
+    pub async fn removed(
+        &self,
+        fenced: Fenced,
+        disposition: &Disposition,
+        bound: Duration,
+    ) -> Result<Written, CallError> {
+        let _ = (fenced, disposition, bound);
+        Err(CallError::Decode("not built".to_owned()))
+    }
+
+    /// `POST cursor`: the deposits feed's block.
+    ///
+    /// # Errors
+    /// As [`Exchange::address`].
+    pub async fn cursor(
+        &self,
+        fenced: Fenced,
+        rail: &str,
+        block: &BlockRef,
+        bound: Duration,
+    ) -> Result<Written, CallError> {
+        let _ = (fenced, rail, block, bound);
+        Err(CallError::Decode("not built".to_owned()))
+    }
+
+    /// `POST pending`: the rail's deposits seen and not final, for display.
+    ///
+    /// # Errors
+    /// As [`Exchange::address`].
+    pub async fn pending(
+        &self,
+        fenced: Fenced,
+        rail: &str,
+        deposits: &[Pending],
+        bound: Duration,
+    ) -> Result<(), CallError> {
+        let _ = (fenced, rail, deposits, bound);
+        Err(CallError::Decode("not built".to_owned()))
     }
 }
 

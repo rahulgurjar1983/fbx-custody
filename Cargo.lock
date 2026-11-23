@@ -540,6 +540,10 @@ name = "fbx-custody-service"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "bitcoin",
+ "corepc-node",
+ "fbx-custody-api",
+ "fbx-custody-node",
  "fbx-custody-service",
  "getrandom 0.4.3",
  "rcgen",

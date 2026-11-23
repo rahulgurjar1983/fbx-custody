@@ -1,0 +1,315 @@
+//! The custody service's slice 2 (spec 3a-3 section 9, rows 4 (no fenced call), 5 (the cursor),
+//! 8, 9, 10 (the address), 24 (the tip rule) and 28 (the renewal)): addresses, deposits, the
+//! cursor, removals and `pending` on a test journal, against a real fbx-exchange server at the
+//! pinned commit (`check/exchange.sh`) and a real Bitcoin Core 30.2 on regtest
+//! (`check/bitcoind.sh`).
+
+mod common;
+
+#[path = "../../fbx-custody-node/tests/common/mod.rs"]
+mod chain;
+
+use std::process::Stdio;
+use std::time::Duration;
+
+use chain::Chain;
+use chain::proxy::{Proxy as NodeProxy, Step as NodeStep};
+use common::{Pki, Proxy, REGTEST, Server, User, owner_file};
+use fbx_custody_api::Custody;
+use fbx_custody_node::BitcoinNode;
+use fbx_custody_service::pass::{End, Rail, Report, Service, Step};
+use fbx_custody_service::{Exchange, Holder, Lease, Renewal, SystemClock, TICK};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+use tokio::process::Command;
+
+const RAIL: &str = "BTC/bitcoin-regtest";
+const PASSES: usize = 120;
+const PAID: u64 = 50_000;
+
+type Custodian = Service<SystemClock, BitcoinNode>;
+
+struct World {
+    pki: Pki,
+    server: Server,
+    chain: Chain,
+}
+
+impl World {
+    async fn new() -> Self {
+        Self::with(&[]).await
+    }
+
+    async fn with(overrides: &[(&str, &str)]) -> Self {
+        let chain = Chain::start();
+        let pki = Pki::new();
+        let server = Server::start_with_rails_and(&pki, &[REGTEST], overrides).await;
+        let world = Self { pki, server, chain };
+        common::poll("the journal", Duration::from_secs(30), || async {
+            world.client().journal(TICK).await.ok()
+        })
+        .await;
+        world
+    }
+
+    fn client(&self) -> Exchange {
+        self.pki.client_of(self.server.custody_port)
+    }
+
+    async fn custodian(&self, exchange: Exchange, backend: BitcoinNode) -> Custodian {
+        Service::new(
+            exchange,
+            Lease::new(Holder::random(), SystemClock::new()),
+            vec![Rail {
+                id: RAIL.to_owned(),
+                backend,
+            }],
+            144,
+        )
+    }
+
+    async fn service(&self) -> Custodian {
+        self.custodian(self.client(), self.chain.backend().await)
+            .await
+    }
+
+    async fn account(&self) -> User {
+        let user = self.server.user().await;
+        user.open().await;
+        assert_eq!(user.address().await, None, "the first ask queues the account");
+        user
+    }
+
+    async fn read(&self, path: &str) -> Value {
+        self.pki.read(self.server.custody_port, path).await
+    }
+
+    async fn dispositions(&self) -> Vec<Value> {
+        self.read(&format!("/internal/v1/watch?rail={RAIL}")).await["dispositions"]
+            .as_array()
+            .expect("dispositions")
+            .clone()
+    }
+
+    async fn cursor(&self) -> Option<u64> {
+        self.read(&format!("/internal/v1/cursors?rail={RAIL}")).await["cursors"]
+            .as_array()
+            .expect("cursors")
+            .iter()
+            .find(|c| c["feed"] == "deposits")
+            .map(|c| c["position"]["height"].as_u64().expect("a height"))
+    }
+
+    fn block_of(&self, txid: &str) -> (String, u64) {
+        let tx: Value = self
+            .chain
+            .node
+            .client
+            .call("gettransaction", &[json!(txid)])
+            .expect("the payment");
+        let hash = tx["blockhash"].as_str().expect("a block").to_owned();
+        let height = self.chain.height_of(&hash);
+        (hash, height)
+    }
+
+    /// Replaces the block holding `txid` with a longer chain from a second regtest node, in which
+    /// the transaction is mined again one block higher, and hands that chain to the service's node
+    /// with `submitblock`, as a peer would. Gives the new block's hash and height.
+    fn reorganise(&self, txid: &str) -> (String, u64) {
+        let (old, height) = self.block_of(txid);
+        let fork = height - 1;
+        let mut conf = corepc_node::Conf::default();
+        conf.wallet = None;
+        conf.tmpdir = Some(
+            std::env::var_os("TEMPDIR_ROOT")
+                .map_or_else(|| std::path::PathBuf::from("/dev/shm"), Into::into),
+        );
+        let other = corepc_node::Node::with_conf(
+            std::env::var("BITCOIND_EXE")
+                .expect("BITCOIND_EXE names Bitcoin Core 30.2: eval \"$(check/bitcoind.sh)\""),
+            &conf,
+        )
+        .expect("a second bitcoind starts");
+        let submit = |to: &corepc_node::Client, from: &corepc_node::Client, hash: &str| {
+            let raw: String = from
+                .call("getblock", &[json!(hash), json!(0)])
+                .expect("a block");
+            let answer: Value = to.call("submitblock", &[json!(raw)]).expect("submitted");
+            assert!(
+                answer.is_null() || answer == "inconclusive",
+                "submitblock: {answer}"
+            );
+        };
+        for h in 1..=fork {
+            submit(&other.client, &self.chain.node.client, &self.chain.block_at(h));
+        }
+        let raw: String = self
+            .chain
+            .node
+            .client
+            .call("getrawtransaction", &[json!(txid), json!(false), json!(old)])
+            .expect("the payment's bytes");
+        let to = self.chain.miner_address().to_string();
+        let mine = |txs: Value| -> String {
+            let block: Value = other
+                .client
+                .call("generateblock", &[json!(to), txs])
+                .expect("a block on the second node");
+            block["hash"].as_str().expect("a hash").to_owned()
+        };
+        mine(json!([]));
+        let new = mine(json!([raw]));
+        let target = (self.chain.tip() + 1).max(fork + 2 + 5);
+        for _ in fork + 3..=target {
+            mine(json!([]));
+        }
+        for h in fork + 1..=target {
+            let hash: String = other
+                .client
+                .call("getblockhash", &[json!(h)])
+                .expect("a hash");
+            submit(&self.chain.node.client, &other.client, &hash);
+        }
+        self.chain.settle();
+        assert_eq!(self.chain.tip(), target, "the service's node took the longer chain");
+        assert_eq!(self.chain.block_at(fork + 2), new);
+        assert_ne!(self.chain.block_at(height), old);
+        (new, fork + 2)
+    }
+}
+
+/// Renews until the service takes the lease: once any earlier holder's lease has run out.
+async fn take_over(service: &mut Custodian) {
+    for _ in 0..PASSES {
+        if let Renewal::Taken { .. } = service.renew().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!("the service never took the lease");
+}
+
+/// Runs ticks until `done` holds after one, for at most `PASSES` ticks.
+async fn tick_until(service: &mut Custodian, what: &str, mut done: impl AsyncFnMut() -> bool) {
+    for _ in 0..PASSES {
+        let reports = service.tick().await;
+        if done().await {
+            return;
+        }
+        let _ = reports;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    panic!("{what}: not within {PASSES} ticks");
+}
+
+async fn with_address(world: &World, service: &mut Custodian) -> (User, String) {
+    let user = world.account().await;
+    tick_until(service, "the account's address", async || {
+        user.address().await.is_some()
+    })
+    .await;
+    let address = user.address().await.expect("an address");
+    (user, address)
+}
+
+fn deposits_of(answer: &Value) -> Vec<(String, u64, String)> {
+    answer["deposits"]
+        .as_array()
+        .expect("deposits")
+        .iter()
+        .map(|d| {
+            (
+                d["state"].as_str().expect("a state").to_owned(),
+                d["block"]["height"].as_u64().expect("a height"),
+                d["txid"].as_str().expect("a txid").to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn an_account_gets_one_address_across_restarts() {
+    let world = World::new().await;
+    let mut first = world.service().await;
+    let (one, address) = with_address(&world, &mut first).await;
+    let observer = world.chain.backend().await;
+    assert_eq!(
+        observer.address(one.id()).await.expect("the backend's address"),
+        fbx_custody_api::Address::new(address.clone()),
+        "the journaled address is the backend's for the account"
+    );
+    let two = world.account().await;
+    let made = observer
+        .address(two.id())
+        .await
+        .expect("the address a killed service made before its POST address");
+    drop(first);
+    let mut second = world.service().await;
+    take_over(&mut second).await;
+    tick_until(&mut second, "the second account's address", async || {
+        two.address().await.is_some()
+    })
+    .await;
+    assert_eq!(
+        two.address().await,
+        Some(made.as_str().to_owned()),
+        "a kill between the backend's address and POST address changes nothing"
+    );
+    assert_eq!(one.address().await, Some(address), "after a restart");
+    for user in [&one, &two] {
+        let labelled: Value = world
+            .chain
+            .fbx()
+            .call("getaddressesbylabel", &[json!(user.account)])
+            .expect("the account's addresses");
+        assert_eq!(
+            labelled.as_object().expect("addresses").len(),
+            1,
+            "one address in the wallet for the account: {labelled}"
+        );
+    }
+    assert_eq!(
+        world
+            .read(&format!("/internal/v1/address_requests?rail={RAIL}"))
+            .await,
+        json!({"accounts": []})
+    );
+}
+
+#[tokio::test]
+async fn a_woken_service_makes_no_fenced_call() {
+    let world = World::new().await;
+    let proxy = Proxy::start(world.server.custody_port).await;
+    let mut first = world
+        .custodian(
+            world.pki.client_of(proxy.port),
+            world.chain.backend().await,
+        )
+        .await;
+    assert!(
+        matches!(first.renew().await, Renewal::Taken { .. }),
+        "the first takes the free lease"
+    );
+    let user = world.account().await;
+    let mut second = world.service().await;
+    assert_eq!(second.renew().await, Renewal::Standby);
+    take_over(&mut second).await;
+    let before = proxy.sent_bytes();
+    let reports = first.pass().await;
+    assert_eq!(
+        reports.iter().map(|r| &r.end).collect::<Vec<_>>(),
+        [&End::NotHolding],
+        "the first, woken past its deadline, holds nothing: {reports:?}"
+    );
+    assert_eq!(
+        proxy.sent_bytes(),
+        before,
+        "no byte of the woken service's pass reaches the exchange"
+    );
+    assert_eq!(user.address().await, None, "the request still waits");
+    tick_until(&mut second, "the address", async || {
+        user.address().await.is_some()
+    })
+    .await;
+}
+
