@@ -1207,6 +1207,50 @@ fixture key above and a signed `POST /v1/withdrawals`.
   above, and `pending_shows_each_attempt_in_flight` (the account's `GET /v1/withdrawals` shows the
   attempt's confirmations).
 
+**Step 7, how it is built** (plan of 2026-11-24, part 6):
+- *The late-call bounds* (section 4). Before `plan`, `plan_bump`, `plan_cancel` and `broadcast` the
+  pass reads the lease left (`Lease::left`: the deadline less the clock, `None` when not held) and
+  starts the call only with at least `RPC_BOUND` (10 s, `fbx_custody_node::RPC_BOUND`) left; before
+  `sign`, only with at least 10 s left. With less the pass ends `End::ShortLease` naming the call,
+  with no page (the failing renewals that cause it are their own sign). Each call is bounded as a
+  whole with `tokio::time::timeout`: `sign` at 5 s, the others at `RPC_BOUND`. An abandoned call
+  pages `node` and ends the pass; the service assumes nothing about whether the node ran it. A
+  signature in time is used only while the token it began under is still held. Searched on
+  2026-11-24, "tokio::time::timeout abandon future deadline cancel rust": Tokio's `timeout`
+  abandons a future by dropping it (https://docs.rs/tokio/latest/src/tokio/time/timeout.rs.html),
+  which is the bound; nothing is hand-rolled. The node backend's own signing exclusion keeps the
+  wallet's call running to its answer after the drop (section 6), so a late signature returns to no one.
+- *A refusal pages only when the next pass is refused the same way* (failure table). In memory,
+  per rail and step, the reason of the step's last refusal. A 409 `refused` on `address`, `credit`,
+  `removed` or `cursor` ends that step only; it pages `refused` when the step's previous run was
+  refused with the same reason, else it notes the reason. A step that runs without a refusal
+  forgets it; a pass that ends before a step leaves that step's note. A start begins with none.
+- *Pages carry the exchange's reason.* `CallError::Answer` gains `reason`, the error body's
+  `reason` field (measured: `{"code": "refused", "reason": "an address another account or the
+  house holds on the network"}`, `custody-s3f-spike.txt`), and shows it, so every page from an
+  exchange answer names why.
+- *How the tests make each case.* A service on `TestClock` under the holder that funded the account
+  (the same-holder ruling) has the lease to `t0 + 30 s` of its own clock; moving that clock 21 s
+  leaves 9 s. `no_signing_with_under_10_seconds_of_lease`: the node RPC proxy holds the plan's
+  `walletcreatefundedpsbt`, the clock moves, the proxy releases it: no `walletprocesspsbt` reaches
+  the node and nothing is journaled; renewed, the next pass signs. `no_lock_or_send_call_with_under_rpc_bound_left`:
+  with 9 s left no `lockunspent` or `walletcreatefundedpsbt` reaches the node; then, for an
+  attempt stopped after point 6, no `sendrawtransaction`; renewed, each runs. `a_slow_signature_is_discarded`:
+  the proxy holds `walletprocesspsbt`; the pass ends within 8 s, nothing is journaled, the held
+  call is then released and answered at the node, and the next pass's attempt is the only one
+  journaled, broadcast and paid. `a_held_broadcast_across_a_takeover_sends_journaled_bytes`: the
+  first holder's `sendrawtransaction` is held until a new holder has the lease (once the first's
+  has run out), then lands; the new holder signs nothing and every byte string handed to the node
+  is the journal's. `a_held_relock_shares_no_coin`: on an exchange with no verified position, the
+  first holder's release of a lock (`lockunspent`, inside `plan`'s relock) is held across the
+  takeover and lands between the new holder's relock and its funding of a second withdrawal; Core
+  funds it over the first's live coin, and nothing is signed (6d, "No shared coin", by `watch`).
+  The two takeover tests check rules built in steps 4 and 5; each is proven by a wrong build.
+  `a_refusal_pages_only_when_the_next_pass_is_refused_the_same_way`: the test journals, under the
+  service's lease, the address the backend gives account B as account A's; B's address is then
+  refused every pass (the writer's `owners` check): the first pass pages nothing and runs every
+  later step, the second pages once with the reason.
+
 **Build or buy.** Searched on 2026-11-24, "Bitcoin Core walletcreatefundedpsbt preset inputs
 add_inputs false locked coin", "rust bitcoin crate consensus deserialize transaction txid": Core
 funds preset inputs itself (the spike above), and `bitcoin` 0.32's `consensus::deserialize` and
