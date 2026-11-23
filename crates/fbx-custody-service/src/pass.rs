@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use fbx_custody_api::{
     Address, AttemptKind, BlockRef, Broadcast, Cursor, CustodyError, CustodyWrite, Identity,
-    Outpoint, Pending, Reserved, Signed, Status, Terms,
+    Outpoint, Pending, Reserved, Signed, Status, Terms, Tip,
 };
 
 use crate::{
@@ -654,9 +654,27 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         }
     }
 
+    /// The tip now, which ends the step as moved unless it is `pinned`.
+    async fn unmoved(&mut self, pinned: &Tip) -> Result<(), End> {
+        let rail = self.rail;
+        match rail.backend.tip().await {
+            Ok(now) if now == *pinned => Ok(()),
+            Ok(_) => Err(End::TipMoved(Step::Withdrawals)),
+            Err(e) => Err(self.node_failed(Step::Withdrawals, &e)),
+        }
+    }
+
     /// Withdrawals (6d) on a test journal: a new `send` through the points of 6d for a
-    /// withdrawal with no attempt, and the after-prepared table for one with attempts.
+    /// withdrawal with no attempt, and the after-prepared table for one with attempts. Every
+    /// attempt's `status` is read between two reads of the tip, and each withdrawal's spenders
+    /// are classified before the tip is read again: a moved tip discards them and ends the step,
+    /// so a completion, a failure or a new attempt is decided on one chain (review round 2).
     async fn withdrawals(&mut self, listed: &[Withdrawal]) -> Result<(), End> {
+        let rail = self.rail;
+        let pinned = match rail.backend.tip().await {
+            Ok(tip) => tip,
+            Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
+        };
         let mut journaled = Vec::new();
         for withdrawal in listed {
             for attempt in &withdrawal.attempts {
@@ -672,6 +690,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                 journaled.push((withdrawal.id, attempt, signed, status));
             }
         }
+        self.unmoved(&pinned).await?;
         let mut live: Vec<Outpoint> = journaled
             .iter()
             .filter(|(_, _, _, status)| {
@@ -700,7 +719,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                     .await?;
                 continue;
             }
-            self.withdrawal(withdrawal, &mine, &watch, &mut live)
+            self.withdrawal(withdrawal, &mine, &watch, &mut live, &pinned)
                 .await?;
         }
         Ok(())
@@ -715,6 +734,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         mine: &[&(u64, &Attempt, Signed, Status)],
         watch: &Watch,
         live: &mut Vec<Outpoint>,
+        pinned: &Tip,
     ) -> Result<(), End> {
         let Some(newest) = mine.last().copied() else {
             if withdrawal.may_prepare {
@@ -723,6 +743,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             return Ok(());
         };
         let (by_ours, paid_by) = self.spenders_first(withdrawal, mine, watch).await?;
+        self.unmoved(pinned).await?;
         if let Some(txid) = paid_by {
             self.page(
                 "stranger_paid",
@@ -1048,6 +1069,12 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             let Some(done) = watched.outcomes.iter().find(|o| o.live && !o.paid_twice) else {
                 continue;
             };
+            let rail = self.rail;
+            let pinned = match rail.backend.tip().await {
+                Ok(tip) => tip,
+                Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
+            };
+            let mut twice = Vec::new();
             for attempt in &watched.attempts {
                 if attempt.kind == AttemptKind::Cancel
                     || attempt.attempt == done.attempt
@@ -1063,12 +1090,15 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                     Ok(status) => status,
                     Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
                 };
-                let Status::Final {
+                if let Status::Final {
                     block, network_fee, ..
                 } = status
-                else {
-                    continue;
-                };
+                {
+                    twice.push((attempt, signed, block, network_fee));
+                }
+            }
+            self.unmoved(&pinned).await?;
+            for (attempt, signed, block, network_fee) in twice {
                 let amount = match self.rail.backend.payment(&signed) {
                     Ok((_, amount)) => amount,
                     Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
