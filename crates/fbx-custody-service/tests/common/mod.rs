@@ -959,13 +959,17 @@ impl Redirector {
     }
 }
 
-/// A TLS server the client trusts that answers every request 200 with one fixed JSON body.
+/// A TLS server the client trusts that answers every request with one fixed status and JSON body.
 pub struct Answerer {
     pub port: u16,
 }
 
 impl Answerer {
     pub async fn start(pki: &Pki, body: String) -> Self {
+        Self::start_with_status(pki, "200 OK", body).await
+    }
+
+    pub async fn start_with_status(pki: &Pki, status: &'static str, body: String) -> Self {
         let (cert, key) = pki.server.der();
         let config = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
@@ -998,7 +1002,7 @@ impl Answerer {
                         }
                     }
                     let answer = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = tls.write_all(answer.as_bytes()).await;

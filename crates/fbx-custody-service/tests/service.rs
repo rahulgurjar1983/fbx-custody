@@ -760,3 +760,50 @@ async fn a_journal_answer_without_both_limits_and_markets_is_refused() {
         );
     }
 }
+
+#[tokio::test]
+async fn an_odd_exchange_reason_is_withheld() {
+    let pki = Pki::new();
+    let real = "an address another account or the house holds on the network";
+    let edge = format!("a{}", " .:_-9z".repeat(17));
+    assert_eq!(edge.chars().count(), 120);
+    let shown = [real.to_owned(), edge];
+    let hex = format!("bad transaction {}", "02000000000101".repeat(10));
+    let withheld = [
+        hex,
+        "token sk_live_AbC/dEf+GhI=".to_owned(),
+        "a".repeat(121),
+        "refused\nsecret on the next line".to_owned(),
+    ];
+    for (reason, keep) in shown
+        .iter()
+        .map(|r| (r, true))
+        .chain(withheld.iter().map(|r| (r, false)))
+    {
+        let body = serde_json::json!({"code": "refused", "reason": reason}).to_string();
+        let server = Answerer::start_with_status(&pki, "409 Conflict", body).await;
+        let error = pki
+            .client_of(server.port)
+            .lease(Holder::random(), LEASE)
+            .await
+            .expect_err("a 409");
+        let text = error.to_string();
+        let debug = format!("{error:?}");
+        if keep {
+            assert_eq!(
+                text,
+                format!("the exchange answered 409 refused: {reason}"),
+                "a reason in the shape shows"
+            );
+        } else {
+            assert_eq!(
+                text, "the exchange answered 409 refused: reason withheld",
+                "{reason:?} is withheld"
+            );
+            assert!(
+                !debug.contains(reason.as_str()) && !debug.contains("sk_live"),
+                "{reason:?} is not in the debug form either: {debug}"
+            );
+        }
+    }
+}
