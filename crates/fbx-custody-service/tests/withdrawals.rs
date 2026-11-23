@@ -2296,6 +2296,15 @@ async fn no_lock_or_send_call_with_under_rpc_bound_left() {
     let attempt = world.attempts(id).await[0].clone();
     let tx = attempt["tx"].as_str().expect("bytes");
     let mut sender = timed(&world, holder, &node, &clock).await;
+    world.chain.mine(1);
+    sender.renew().await;
+    let warm = sender.pass().await;
+    assert_eq!(
+        warm[0].end,
+        End::NewGeneration,
+        "a new service's first gate check, at the cursor, learns the generation and ends the pass before any broadcast"
+    );
+    assert_eq!(node.count("sendrawtransaction", NodeStep::Arrived), 0);
     sender.renew().await;
     clock.advance(TO_9_S_LEFT);
     let reports = sender.pass().await;
