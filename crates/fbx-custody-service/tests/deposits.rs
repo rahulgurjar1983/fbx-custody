@@ -20,7 +20,7 @@ use fbx_custody_node::BitcoinNode;
 use fbx_custody_service::pass::{End, Page, Rail, Report, Service, Step};
 use fbx_custody_service::{Exchange, Holder, Lease, Renewal, SystemClock, TICK};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+use tokio::io::AsyncBufReadExt;
 use tokio::process::Command;
 
 const RAIL: &str = "BTC/bitcoin-regtest";
@@ -585,84 +585,168 @@ async fn a_moving_tip_discards_the_steps_reads() {
     .await;
 }
 
+/// The binary on this world's exchange and rail, with its node at `node_url`, and its stdout and
+/// stderr lines gathered as they come.
+struct Binary {
+    child: tokio::process::Child,
+    stdout: tokio::sync::mpsc::UnboundedReceiver<String>,
+    stderr: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    _dir: tempfile::TempDir,
+}
+
+impl Binary {
+    async fn start(world: &World, node_url: &str) -> Self {
+        let launch = world
+            .client()
+            .journal(TICK)
+            .await
+            .expect("the journal")
+            .launch;
+        let dir = tempfile::tempdir().expect("a directory");
+        let ca = owner_file(dir.path(), "exchange-ca.pem", &world.pki.server_ca.pem);
+        let cert = owner_file(dir.path(), "custody.pem", &world.pki.client.pem);
+        let key = owner_file(dir.path(), "custody-key.pem", &world.pki.client.key_pem);
+        let path = |p: &std::path::Path| p.display().to_string();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_fbx-custody-service"))
+            .env_clear()
+            .env("FBX_CUSTODY_JOURNAL", &launch)
+            .env(
+                "FBX_CUSTODY_INTERNAL_URL",
+                format!("https://localhost:{}", world.server.custody_port),
+            )
+            .env("FBX_CUSTODY_CA", path(&ca))
+            .env("FBX_CUSTODY_CERT", path(&cert))
+            .env("FBX_CUSTODY_KEY", path(&key))
+            .env("FBX_CUSTODY_RAILS", RAIL)
+            .env("FBX_BITCOIN_RPC_URL", node_url)
+            .env(
+                "FBX_BITCOIN_RPC_COOKIE",
+                path(&world.chain.node.params.cookie_file),
+            )
+            .env("FBX_BITCOIN_WALLET", "fbx")
+            .env("FBX_BITCOIN_FEE_CAP", "100000")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("the service starts");
+        let (said, stdout) = tokio::sync::mpsc::unbounded_channel();
+        let mut out = tokio::io::BufReader::new(child.stdout.take().expect("stdout")).lines();
+        tokio::spawn(async move {
+            while let Ok(Some(line)) = out.next_line().await {
+                if said.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        let stderr = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut err = tokio::io::BufReader::new(child.stderr.take().expect("stderr")).lines();
+        let written = std::sync::Arc::clone(&stderr);
+        tokio::spawn(async move {
+            while let Ok(Some(line)) = err.next_line().await {
+                written.lock().expect("the stderr lines").push(line);
+            }
+        });
+        Self {
+            child,
+            stdout,
+            stderr,
+            _dir: dir,
+        }
+    }
+
+    async fn word(&mut self) -> String {
+        tokio::time::timeout(Duration::from_mins(1), self.stdout.recv())
+            .await
+            .unwrap_or_else(|_| panic!("no word within a minute; stderr: {:?}", self.errors()))
+            .unwrap_or_else(|| panic!("stdout closed; stderr: {:?}", self.errors()))
+    }
+
+    fn words(&mut self) -> Vec<String> {
+        std::iter::from_fn(|| self.stdout.try_recv().ok()).collect()
+    }
+
+    fn errors(&self) -> Vec<String> {
+        self.stderr.lock().expect("the stderr lines").clone()
+    }
+
+    fn node_pages(&self, step: &str) -> usize {
+        let start = format!("page rail={RAIL} cause=node detail={step}: ");
+        self.errors()
+            .iter()
+            .filter(|l| l.starts_with(&start))
+            .count()
+    }
+}
+
+#[tokio::test]
+async fn a_service_without_its_node_leaves_the_lease_free() {
+    let world = World::new().await;
+    let proxy = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    proxy.drop_unanswered("getblockchaininfo");
+    let mut binary = Binary::start(&world, &proxy.url).await;
+    proxy
+        .reached("getblockchaininfo", NodeStep::Dropped, 2)
+        .await;
+    let mut other = Lease::new(Holder::random(), SystemClock::new());
+    let taken = other.renew(&world.client()).await;
+    assert!(
+        matches!(taken, Renewal::Taken { .. }),
+        "a service that has not reached its node leaves the lease free: {taken:?}; it said {:?}",
+        binary.words()
+    );
+    assert_eq!(
+        binary.words(),
+        Vec::<String>::new(),
+        "it asked for no lease"
+    );
+    proxy.forward("getblockchaininfo");
+    assert_eq!(
+        binary.word().await,
+        "lease standby",
+        "once its node answers it asks for the lease, which the other holds"
+    );
+    binary.child.start_kill().expect("the service stops");
+}
+
 #[tokio::test]
 async fn a_failing_pass_skips_no_watch_and_no_renewal() {
     let world = World::new().await;
-    let launch = world
-        .client()
-        .journal(TICK)
-        .await
-        .expect("the journal")
-        .launch;
-    let dir = tempfile::tempdir().expect("a directory");
-    let ca = owner_file(dir.path(), "exchange-ca.pem", &world.pki.server_ca.pem);
-    let cert = owner_file(dir.path(), "custody.pem", &world.pki.client.pem);
-    let key = owner_file(dir.path(), "custody-key.pem", &world.pki.client.key_pem);
-    let cookie = owner_file(dir.path(), "cookie", "__cookie__:x");
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
-    let port = closed.local_addr().expect("an address").port();
-    drop(closed);
-    let path = |p: &std::path::Path| p.display().to_string();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_fbx-custody-service"))
-        .env_clear()
-        .env("FBX_CUSTODY_JOURNAL", &launch)
-        .env(
-            "FBX_CUSTODY_INTERNAL_URL",
-            format!("https://localhost:{}", world.server.custody_port),
-        )
-        .env("FBX_CUSTODY_CA", path(&ca))
-        .env("FBX_CUSTODY_CERT", path(&cert))
-        .env("FBX_CUSTODY_KEY", path(&key))
-        .env("FBX_CUSTODY_RAILS", RAIL)
-        .env("FBX_BITCOIN_RPC_URL", format!("http://127.0.0.1:{port}"))
-        .env("FBX_BITCOIN_RPC_COOKIE", path(&cookie))
-        .env("FBX_BITCOIN_WALLET", "fbx")
-        .env("FBX_BITCOIN_FEE_CAP", "100000")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("the service starts");
-    let mut lines = tokio::io::BufReader::new(child.stdout.take().expect("stdout")).lines();
-    let first = tokio::time::timeout(Duration::from_mins(1), lines.next_line())
-        .await
-        .expect("a first word within a minute")
-        .expect("stdout");
-    assert_eq!(first.as_deref(), Some("lease held"));
-    let window = Duration::from_secs(40);
-    let mut said = Vec::new();
-    let _ = tokio::time::timeout(window, async {
-        while let Ok(Some(line)) = lines.next_line().await {
-            said.push(line);
-        }
-    })
+    let proxy = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let user = world.account().await;
+    let mut binary = Binary::start(&world, &proxy.url).await;
+    assert_eq!(binary.word().await, "lease held");
+    common::poll(
+        "the address a real pass journals",
+        Duration::from_mins(2),
+        || async { user.address().await },
+    )
     .await;
+    proxy.drop_unanswered("getblockchaininfo");
+    let before = binary.node_pages("Deposits");
+    let lease_ms = Duration::from_secs(30);
+    let passes = usize::try_from(lease_ms.as_secs() / TICK.as_secs()).expect("a count") + 2;
+    common::poll(
+        "a lease's length of passes failing at the node",
+        Duration::from_mins(3),
+        || async { (binary.node_pages("Deposits") - before >= passes).then_some(()) },
+    )
+    .await;
+    let failed = binary.node_pages("Deposits") - before;
+    assert!(
+        proxy.count("getblockchaininfo", NodeStep::Dropped) >= failed,
+        "each failing pass met the dropped call"
+    );
     assert_eq!(
-        said,
+        binary.words(),
         Vec::<String>::new(),
-        "the lease stays held past its length: nothing changes"
+        "the lease stays held through {failed} failing passes, longer than {lease_ms:?}"
     );
     let mut other = Lease::new(Holder::random(), SystemClock::new());
     assert_eq!(
         other.renew(&world.client()).await,
         Renewal::Standby,
-        "after more than a lease's length another holder is still held off"
+        "after more than a lease's length of failing passes another holder is still held off"
     );
-    child.start_kill().expect("the service stops");
-    let mut stderr = String::new();
-    child
-        .stderr
-        .take()
-        .expect("stderr")
-        .read_to_string(&mut stderr)
-        .await
-        .expect("stderr");
-    let pages = stderr
-        .lines()
-        .filter(|l| l.starts_with(&format!("page rail={RAIL} cause=node ")))
-        .count();
-    assert!(
-        pages >= 6,
-        "every pass fails at its first step and pages: {pages} pages in {stderr}"
-    );
+    binary.child.start_kill().expect("the service stops");
 }

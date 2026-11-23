@@ -4,6 +4,9 @@
 
 mod common;
 
+#[path = "../../fbx-custody-node/tests/common/mod.rs"]
+mod chain;
+
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Stdio;
@@ -51,6 +54,14 @@ impl Service {
         .map(|(k, v)| (k.to_owned(), v))
         .collect();
         Self { dir, settings }
+    }
+
+    /// Points the binary at `chain`'s node, which it reaches before it asks for the lease.
+    fn node(&mut self, chain: &chain::Chain) {
+        self.set("FBX_BITCOIN_RPC_URL", &chain.node.rpc_url());
+        let cookie = chain.node.params.cookie_file.display().to_string();
+        self.set("FBX_BITCOIN_RPC_COOKIE", &cookie);
+        self.set("FBX_BITCOIN_WALLET", "fbx");
     }
 
     fn set(&mut self, name: &str, value: &str) {
@@ -386,6 +397,56 @@ async fn a_late_lease_answer_is_dropped() {
 }
 
 #[tokio::test]
+async fn a_renewal_answered_after_a_drop_holds_nothing() {
+    let pki = Pki::new();
+    let server = Server::start(&pki).await;
+    let proxy = Proxy::start(server.custody_port).await;
+    let client = pki.client_of(proxy.port);
+    poll("the journal", Duration::from_secs(30), || async {
+        client.journal(LEASE).await.ok()
+    })
+    .await;
+    let mut lease = Lease::new(Holder::random(), SystemClock::new());
+    let Renewal::Taken { token, .. } = lease.renew(&client).await else {
+        panic!("the free lease is taken");
+    };
+    let mut pass = lease.clone();
+    let held = proxy.held_bytes();
+    proxy.hold();
+    let sent = client.clone();
+    let renewal = tokio::spawn(async move {
+        let renewal = lease.renew(&sent).await;
+        (lease, renewal)
+    });
+    poll(
+        "the held renewal answer",
+        Duration::from_secs(30),
+        || async { (proxy.held_bytes() > held).then_some(()) },
+    )
+    .await;
+    pass.drop_lease();
+    proxy.release();
+    let (mut lease, renewal) = renewal.await.expect("the renewal");
+    assert!(
+        !matches!(renewal, Renewal::Taken { .. }),
+        "an answer that arrives after the lease was dropped is not taken: {renewal:?}"
+    );
+    assert_eq!(
+        lease.holding(),
+        None,
+        "an answer that arrives after the lease was dropped holds nothing"
+    );
+    assert_eq!(pass.holding(), None, "the pass sees nothing held either");
+    let renewal = lease.renew(&client).await;
+    assert_eq!(
+        renewal,
+        Renewal::Taken { token, new: true },
+        "the next renewal is taken again, under the same token"
+    );
+    assert!(pass.holding().is_some());
+}
+
+#[tokio::test]
 async fn second_service_is_fenced() {
     let pki = Pki::new();
     let server = Server::start(&pki).await;
@@ -584,8 +645,10 @@ async fn a_matching_launch_hash_reaches_the_lease_loop() {
     let pki = Pki::new();
     let server = Server::start_with_rails(&pki, &[REGTEST]).await;
     let launch = journal_of(&pki, &server).await.launch;
+    let chain = chain::Chain::bare();
     let mut service = Service::new(&pki, server.custody_port);
     service.set("FBX_CUSTODY_JOURNAL", &launch);
+    service.node(&chain);
     let mut running = Service::spawn(&service.settings);
     let said = running.until("lease held", Duration::from_mins(1)).await;
     assert_eq!(
@@ -600,8 +663,10 @@ async fn a_lost_exchange_makes_the_binary_say_lease_lost() {
     let pki = Pki::new();
     let mut server = Server::start_with_rails(&pki, &[REGTEST]).await;
     let launch = journal_of(&pki, &server).await.launch;
+    let chain = chain::Chain::bare();
     let mut service = Service::new(&pki, server.custody_port);
     service.set("FBX_CUSTODY_JOURNAL", &launch);
+    service.node(&chain);
     let mut running = Service::spawn(&service.settings);
     assert_eq!(
         running.until("lease held", Duration::from_mins(1)).await,
