@@ -522,7 +522,10 @@ impl User {
     pub async fn btc(&self) -> String {
         let (status, body) = self.signed("GET", "/v1/balance", "").await;
         assert_eq!(status, 200, "{body}");
-        body["btc_available"].as_str().expect("a balance").to_owned()
+        body["btc_available"]
+            .as_str()
+            .expect("a balance")
+            .to_owned()
     }
 
     /// The account's deposits answer: `deposits` and `pending`.
@@ -571,8 +574,10 @@ impl User {
                 .expect("after 1970")
                 .as_millis()
                 .to_string();
-            let digest = hex(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, body.as_bytes())
-                .as_ref());
+            let digest =
+                hex(
+                    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, body.as_bytes()).as_ref(),
+                );
             let message = [
                 generation.as_str(),
                 &millis,

@@ -76,7 +76,11 @@ impl World {
     async fn account(&self) -> User {
         let user = self.server.user().await;
         user.open().await;
-        assert_eq!(user.address().await, None, "the first ask queues the account");
+        assert_eq!(
+            user.address().await,
+            None,
+            "the first ask queues the account"
+        );
         user
     }
 
@@ -92,7 +96,8 @@ impl World {
     }
 
     async fn cursor(&self) -> Option<u64> {
-        self.read(&format!("/internal/v1/cursors?rail={RAIL}")).await["cursors"]
+        self.read(&format!("/internal/v1/cursors?rail={RAIL}"))
+            .await["cursors"]
             .as_array()
             .expect("cursors")
             .iter()
@@ -141,13 +146,20 @@ impl World {
             );
         };
         for h in 1..=fork {
-            submit(&other.client, &self.chain.node.client, &self.chain.block_at(h));
+            submit(
+                &other.client,
+                &self.chain.node.client,
+                &self.chain.block_at(h),
+            );
         }
         let raw: String = self
             .chain
             .node
             .client
-            .call("getrawtransaction", &[json!(txid), json!(false), json!(old)])
+            .call(
+                "getrawtransaction",
+                &[json!(txid), json!(false), json!(old)],
+            )
             .expect("the payment's bytes");
         let to = self.chain.miner_address().to_string();
         let mine = |txs: Value| -> String {
@@ -171,7 +183,11 @@ impl World {
             submit(&self.chain.node.client, &other.client, &hash);
         }
         self.chain.settle();
-        assert_eq!(self.chain.tip(), target, "the service's node took the longer chain");
+        assert_eq!(
+            self.chain.tip(),
+            target,
+            "the service's node took the longer chain"
+        );
         assert_eq!(self.chain.block_at(fork + 2), new);
         assert_ne!(self.chain.block_at(height), old);
         (new, fork + 2)
@@ -234,7 +250,10 @@ async fn an_account_gets_one_address_across_restarts() {
     let (one, address) = with_address(&world, &mut first).await;
     let observer = world.chain.backend().await;
     assert_eq!(
-        observer.address(one.id()).await.expect("the backend's address"),
+        observer
+            .address(one.id())
+            .await
+            .expect("the backend's address"),
         fbx_custody_api::Address::new(address.clone()),
         "the journaled address is the backend's for the account"
     );
@@ -281,10 +300,7 @@ async fn a_woken_service_makes_no_fenced_call() {
     let world = World::new().await;
     let proxy = Proxy::start(world.server.custody_port).await;
     let mut first = world
-        .custodian(
-            world.pki.client_of(proxy.port),
-            world.chain.backend().await,
-        )
+        .custodian(world.pki.client_of(proxy.port), world.chain.backend().await)
         .await;
     assert!(
         matches!(first.renew().await, Renewal::Taken { .. }),
@@ -312,4 +328,3 @@ async fn a_woken_service_makes_no_fenced_call() {
     })
     .await;
 }
-

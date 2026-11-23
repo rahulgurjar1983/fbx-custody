@@ -716,7 +716,128 @@ pub struct Disposition {
     pub live: bool,
 }
 
+#[derive(Deserialize)]
+struct PositionBody {
+    generation: String,
+    seq: u64,
+}
+
+#[derive(Deserialize)]
+struct WrittenBody {
+    position: PositionBody,
+    first: bool,
+}
+
+impl WrittenBody {
+    fn written(self) -> Result<Written, CallError> {
+        Ok(Written {
+            position: Position {
+                generation: Generation::parse(&self.position.generation)?,
+                seq: self.position.seq,
+            },
+            first: self.first,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct CreditBody {
+    position: PositionBody,
+    first: bool,
+    kind: String,
+    occurrence: u64,
+}
+
+#[derive(Deserialize)]
+struct BlockBody {
+    hash: String,
+    height: u64,
+}
+
+#[derive(Deserialize)]
+struct DispositionBody {
+    identity: serde_json::Value,
+    occurrence: u64,
+    kind: String,
+    block: BlockBody,
+    live: bool,
+}
+
+#[derive(Deserialize)]
+struct WatchBody {
+    dispositions: Vec<DispositionBody>,
+}
+
+#[derive(Deserialize)]
+struct CursorBody {
+    feed: String,
+    position: BlockBody,
+}
+
+#[derive(Deserialize)]
+struct CursorsBody {
+    cursors: Vec<CursorBody>,
+}
+
+#[derive(Deserialize)]
+struct AccountsBody {
+    accounts: Vec<String>,
+}
+
+fn decode<T: serde::de::DeserializeOwned>(body: serde_json::Value) -> Result<T, CallError> {
+    serde_json::from_value(body).map_err(|e| CallError::Decode(e.to_string()))
+}
+
+fn account(text: &str) -> Result<AccountId, CallError> {
+    let bad = || CallError::Decode(format!("{text:?} is not an account id"));
+    if text.len() != 32 {
+        return Err(bad());
+    }
+    u128::from_str_radix(text, 16)
+        .map(|id| AccountId::new(id.to_be_bytes()))
+        .map_err(|_e| bad())
+}
+
+fn identity_json(identity: &fbx_custody_api::Identity) -> serde_json::Value {
+    serde_json::json!({
+        "amount": identity.amount.to_string(),
+        "k": identity.k,
+        "network": identity.network.name(),
+        "to": identity.to.as_str(),
+        "token": identity.token,
+        "txid": identity.txid,
+    })
+}
+
+fn block_json(block: &BlockRef) -> serde_json::Value {
+    serde_json::json!({"hash": block.hash, "height": block.height})
+}
+
 impl Exchange {
+    async fn read_rail(
+        &self,
+        path: &str,
+        rail: &str,
+        bound: Duration,
+    ) -> Result<serde_json::Value, CallError> {
+        let mut url = self.at(path);
+        url.query_pairs_mut().append_pair("rail", rail);
+        self.call(self.http.get(url), bound).await
+    }
+
+    async fn write(
+        &self,
+        path: &str,
+        fenced: Fenced,
+        mut body: serde_json::Value,
+        bound: Duration,
+    ) -> Result<serde_json::Value, CallError> {
+        body["holder"] = serde_json::Value::String(fenced.holder.to_string());
+        body["token"] = serde_json::Value::from(fenced.token);
+        self.call(self.http.post(self.at(path)).json(&body), bound)
+            .await
+    }
+
     /// `GET address_requests?rail=`: the accounts waiting for an address.
     ///
     /// # Errors
@@ -726,8 +847,11 @@ impl Exchange {
         rail: &str,
         bound: Duration,
     ) -> Result<Vec<AccountId>, CallError> {
-        let _ = (rail, bound);
-        Err(CallError::Decode("not built".to_owned()))
+        let body: AccountsBody = decode(
+            self.read_rail("/internal/v1/address_requests", rail, bound)
+                .await?,
+        )?;
+        body.accounts.iter().map(|a| account(a)).collect()
     }
 
     /// `POST address`: the account's address on the rail.
@@ -742,8 +866,16 @@ impl Exchange {
         address: &Address,
         bound: Duration,
     ) -> Result<Written, CallError> {
-        let _ = (fenced, account, rail, address, bound);
-        Err(CallError::Decode("not built".to_owned()))
+        let body = serde_json::json!({
+            "account": account.to_hex(),
+            "rail": rail,
+            "address": address.as_str(),
+        });
+        decode::<WrittenBody>(
+            self.write("/internal/v1/address", fenced, body, bound)
+                .await?,
+        )?
+        .written()
     }
 
     /// `GET watch?rail=`: every disposition of the rail's deposits.
@@ -751,17 +883,41 @@ impl Exchange {
     /// # Errors
     /// As [`Exchange::address_requests`].
     pub async fn watch(&self, rail: &str, bound: Duration) -> Result<Vec<Disposition>, CallError> {
-        let _ = (rail, bound);
-        Err(CallError::Decode("not built".to_owned()))
+        let body: WatchBody = decode(self.read_rail("/internal/v1/watch", rail, bound).await?)?;
+        Ok(body
+            .dispositions
+            .into_iter()
+            .map(|d| Disposition {
+                identity: d.identity,
+                occurrence: d.occurrence,
+                kind: d.kind,
+                block: BlockRef {
+                    hash: d.block.hash,
+                    height: d.block.height,
+                },
+                live: d.live,
+            })
+            .collect())
     }
 
     /// `GET cursors?rail=`: the deposits feed's journaled block, if any.
     ///
     /// # Errors
     /// As [`Exchange::address_requests`].
-    pub async fn cursors(&self, rail: &str, bound: Duration) -> Result<Option<BlockRef>, CallError> {
-        let _ = (rail, bound);
-        Err(CallError::Decode("not built".to_owned()))
+    pub async fn cursors(
+        &self,
+        rail: &str,
+        bound: Duration,
+    ) -> Result<Option<BlockRef>, CallError> {
+        let body: CursorsBody = decode(self.read_rail("/internal/v1/cursors", rail, bound).await?)?;
+        Ok(body
+            .cursors
+            .into_iter()
+            .find(|c| c.feed == "deposits")
+            .map(|c| BlockRef {
+                hash: c.position.hash,
+                height: c.position.height,
+            }))
     }
 
     /// `POST credit`: a final deposit.
@@ -775,8 +931,24 @@ impl Exchange {
         deposit: &Deposit,
         bound: Duration,
     ) -> Result<Credited, CallError> {
-        let _ = (fenced, rail, deposit, bound);
-        Err(CallError::Decode("not built".to_owned()))
+        let body = serde_json::json!({
+            "rail": rail,
+            "identity": identity_json(&deposit.identity),
+            "block": block_json(&deposit.block),
+        });
+        let body: CreditBody = decode(
+            self.write("/internal/v1/credit", fenced, body, bound)
+                .await?,
+        )?;
+        Ok(Credited {
+            written: WrittenBody {
+                position: body.position,
+                first: body.first,
+            }
+            .written()?,
+            kind: body.kind,
+            occurrence: body.occurrence,
+        })
     }
 
     /// `POST removed`: a live disposition whose block left the chain.
@@ -789,8 +961,15 @@ impl Exchange {
         disposition: &Disposition,
         bound: Duration,
     ) -> Result<Written, CallError> {
-        let _ = (fenced, disposition, bound);
-        Err(CallError::Decode("not built".to_owned()))
+        let body = serde_json::json!({
+            "identity": disposition.identity,
+            "occurrence": disposition.occurrence,
+        });
+        decode::<WrittenBody>(
+            self.write("/internal/v1/removed", fenced, body, bound)
+                .await?,
+        )?
+        .written()
     }
 
     /// `POST cursor`: the deposits feed's block.
@@ -804,8 +983,16 @@ impl Exchange {
         block: &BlockRef,
         bound: Duration,
     ) -> Result<Written, CallError> {
-        let _ = (fenced, rail, block, bound);
-        Err(CallError::Decode("not built".to_owned()))
+        let body = serde_json::json!({
+            "rail": rail,
+            "feed": "deposits",
+            "position": block_json(block),
+        });
+        decode::<WrittenBody>(
+            self.write("/internal/v1/cursor", fenced, body, bound)
+                .await?,
+        )?
+        .written()
     }
 
     /// `POST pending`: the rail's deposits seen and not final, for display.
@@ -819,8 +1006,20 @@ impl Exchange {
         deposits: &[Pending],
         bound: Duration,
     ) -> Result<(), CallError> {
-        let _ = (fenced, rail, deposits, bound);
-        Err(CallError::Decode("not built".to_owned()))
+        let body = serde_json::json!({
+            "rail": rail,
+            "deposits": deposits
+                .iter()
+                .map(|p| serde_json::json!({
+                    "identity": identity_json(&p.identity),
+                    "confirmations": p.confirmations,
+                }))
+                .collect::<Vec<_>>(),
+            "attempts": [],
+        });
+        self.write("/internal/v1/pending", fenced, body, bound)
+            .await
+            .map(|_| ())
     }
 }
 
@@ -915,23 +1114,46 @@ pub enum Renewal {
 }
 
 /// The caller side of the custody lease (spec 1o section 4; spec 3a-3 section 4).
+///
+/// A clone shares the one lease: the task that renews it and each pass that reads it see the
+/// same token and deadline, and a pass that drops it drops it for all.
 #[derive(Debug)]
 pub struct Lease<C> {
     holder: Holder,
     clock: C,
+    state: Arc<std::sync::Mutex<LeaseState>>,
+}
+
+#[derive(Debug, Default)]
+struct LeaseState {
     held: Option<Held>,
     length: Option<Duration>,
 }
 
+impl<C: Clone> Clone for Lease<C> {
+    fn clone(&self) -> Self {
+        Self {
+            holder: self.holder,
+            clock: self.clock.clone(),
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
 impl<C: Clock> Lease<C> {
     /// A lease not yet held, for `holder`, on `clock`.
-    pub const fn new(holder: Holder, clock: C) -> Self {
+    pub fn new(holder: Holder, clock: C) -> Self {
         Self {
             holder,
             clock,
-            held: None,
-            length: None,
+            state: Arc::default(),
         }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, LeaseState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The holder id it sends.
@@ -942,7 +1164,7 @@ impl<C: Clock> Lease<C> {
     /// The lease while the clock is before its deadline; `None` otherwise.
     pub fn holding(&self) -> Option<Held> {
         let now = self.clock.now();
-        self.held.filter(|held| now < held.deadline)
+        self.state().held.filter(|held| now < held.deadline)
     }
 
     /// The bound of an internal call sent now: the deadline held, or `lease_ms` (the custody
@@ -951,13 +1173,13 @@ impl<C: Clock> Lease<C> {
         let now = self.clock.now();
         match self.holding() {
             Some(held) => held.deadline.saturating_sub(now),
-            None => self.length.unwrap_or(FIRST_CALL_BOUND),
+            None => self.state().length.unwrap_or(FIRST_CALL_BOUND),
         }
     }
 
     /// Drops the lease at once, as a 409 `lease` on any write does.
-    pub const fn drop_lease(&mut self) {
-        self.held = None;
+    pub fn drop_lease(&mut self) {
+        self.state().held = None;
     }
 
     /// Sends `POST lease {holder}` and keeps the answer only if it arrived before
@@ -965,31 +1187,33 @@ impl<C: Clock> Lease<C> {
     pub async fn renew(&mut self, exchange: &Exchange) -> Renewal {
         let t0 = self.clock.now();
         let bound = self.bound();
-        match exchange.lease(self.holder, bound).await {
+        let answer = exchange.lease(self.holder, bound).await;
+        let mut state = self.state();
+        match answer {
             Ok(answer) => {
                 let lease_ms = Duration::from_millis(answer.lease_ms);
                 let deadline = t0.saturating_add(lease_ms);
                 if self.clock.now() >= deadline {
-                    self.held = None;
+                    state.held = None;
                     return Renewal::Late;
                 }
-                let new = self.held.is_none_or(|held| held.token != answer.token);
-                self.held = Some(Held {
+                let new = state.held.is_none_or(|held| held.token != answer.token);
+                state.held = Some(Held {
                     token: answer.token,
                     deadline,
                 });
-                self.length = Some(lease_ms);
+                state.length = Some(lease_ms);
                 Renewal::Taken {
                     token: answer.token,
                     new,
                 }
             }
             Err(error) if error.is(409, "held") => {
-                self.held = None;
+                state.held = None;
                 Renewal::Standby
             }
             Err(error) => {
-                self.held = None;
+                state.held = None;
                 Renewal::Failed(error)
             }
         }
@@ -1055,6 +1279,21 @@ impl Gate {
         learned: &Learned,
         bound: Duration,
     ) -> Result<Verdict, CallError> {
+        self.check_all(exchange, std::slice::from_ref(learned), bound)
+            .await
+    }
+
+    /// As [`Gate::check`], for an act that waits for every one of `learned`: they are inside
+    /// only if each is. With none, the act needs only a verified run of the noted generation.
+    ///
+    /// # Errors
+    /// The call failed in any way other than 503 `backup`.
+    pub async fn check_all(
+        &mut self,
+        exchange: &Exchange,
+        learned: &[Learned],
+        bound: Duration,
+    ) -> Result<Verdict, CallError> {
         let run = match exchange.verified_run(bound).await {
             Ok(run) => run,
             Err(error) if error.is(503, "backup") => return Ok(Verdict::NoVerifiedRun),
@@ -1064,7 +1303,10 @@ impl Gate {
             self.noted = Some(run.generation);
             return Ok(Verdict::NewGeneration);
         }
-        if learned.tag == Some(run.generation) && learned.position.seq <= run.seq {
+        if learned
+            .iter()
+            .all(|l| l.tag == Some(run.generation) && l.position.seq <= run.seq)
+        {
             Ok(Verdict::Inside)
         } else {
             Ok(Verdict::Outside)

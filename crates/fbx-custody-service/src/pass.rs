@@ -4,9 +4,15 @@
 
 use std::fmt;
 
-use fbx_custody_api::Custody;
+use fbx_custody_api::{BlockRef, Cursor, Custody, CustodyError};
 
-use crate::{Clock, Exchange, Gate, Lease, Renewal};
+use crate::{CallError, Clock, Disposition, Exchange, Fenced, Gate, Lease, Renewal, Verdict};
+
+/// Confirmations that make a block final (spec 3, "Finality").
+pub const FINAL: u64 = 6;
+
+/// The most entries of each list one `pending` report carries.
+pub const MOST_PENDING: usize = 1_000;
 
 /// A page: one line on standard error for a person (spec 3a-3 section 3).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,14 +137,138 @@ impl<C: Clock, B: Custody + Sync> Service<C, B> {
 
     /// One pass per rail, in order.
     pub async fn pass(&mut self) -> Vec<Report> {
-        let _ = (&self.gate, self.watch_blocks);
-        self.rails
-            .iter()
-            .map(|rail| Report {
-                rail: rail.id.clone(),
-                end: End::Clean,
+        let mut reports = Vec::with_capacity(self.rails.len());
+        for rail in &self.rails {
+            let run = Run {
+                exchange: &self.exchange,
+                lease: &mut self.lease,
+                gate: &mut self.gate,
+                rail,
+                watch_blocks: self.watch_blocks,
+                token: 0,
                 pages: Vec::new(),
-            })
-            .collect()
+            };
+            reports.push(run.run().await);
+        }
+        reports
+    }
+}
+
+struct Run<'a, C, B> {
+    exchange: &'a Exchange,
+    lease: &'a mut Lease<C>,
+    gate: &'a mut Gate,
+    rail: &'a Rail<B>,
+    watch_blocks: u64,
+    token: i64,
+    pages: Vec<Page>,
+}
+
+impl<C: Clock, B: Custody + Sync> Run<'_, C, B> {
+    async fn run(mut self) -> Report {
+        let end = match self.steps().await {
+            Ok(()) => End::Clean,
+            Err(end) => end,
+        };
+        Report {
+            rail: self.rail.id.clone(),
+            end,
+            pages: self.pages,
+        }
+    }
+
+    fn page(&mut self, cause: &str, detail: impl Into<String>) {
+        self.pages.push(Page {
+            rail: self.rail.id.clone(),
+            cause: cause.to_owned(),
+            detail: detail.into(),
+        });
+    }
+
+    fn fenced(&self) -> Result<Fenced, End> {
+        match self.lease.holding() {
+            Some(held) if held.token == self.token => Ok(Fenced {
+                holder: self.lease.holder(),
+                token: self.token,
+            }),
+            _ => Err(End::NotHolding),
+        }
+    }
+
+    fn exchange_failed(&mut self, step: Step, error: &CallError) -> End {
+        if error.is(409, "lease") {
+            self.lease.drop_lease();
+            return End::LeaseLost;
+        }
+        let cause = if error.is(409, "refused") {
+            "refused"
+        } else {
+            "exchange"
+        };
+        let detail = format!("{step:?}: {error}");
+        self.page(cause, detail.clone());
+        End::Failed { step, detail }
+    }
+
+    fn node_failed(&mut self, step: Step, error: &CustodyError) -> End {
+        let detail = format!("{step:?}: {error}");
+        self.page("node", detail.clone());
+        End::Failed { step, detail }
+    }
+
+    async fn steps(&mut self) -> Result<(), End> {
+        self.token = self.lease.holding().ok_or(End::NotHolding)?.token;
+        let network = self.rail.backend.network();
+        if self.rail.id.split_once('/').map(|(_, n)| n) != Some(network.name()) {
+            let detail = format!(
+                "the backend serves {network}, not the rail {}",
+                self.rail.id
+            );
+            self.page("node", detail.clone());
+            return Err(End::Failed {
+                step: Step::Reads,
+                detail,
+            });
+        }
+        let watch = match self.exchange.watch(&self.rail.id, self.lease.bound()).await {
+            Ok(watch) => watch,
+            Err(e) => return Err(self.exchange_failed(Step::Reads, &e)),
+        };
+        let cursor = match self
+            .exchange
+            .cursors(&self.rail.id, self.lease.bound())
+            .await
+        {
+            Ok(cursor) => cursor,
+            Err(e) => return Err(self.exchange_failed(Step::Reads, &e)),
+        };
+        let _ = (watch, cursor);
+        self.addresses().await
+    }
+
+    async fn addresses(&mut self) -> Result<(), End> {
+        let accounts = match self
+            .exchange
+            .address_requests(&self.rail.id, self.lease.bound())
+            .await
+        {
+            Ok(accounts) => accounts,
+            Err(e) => return Err(self.exchange_failed(Step::Addresses, &e)),
+        };
+        for account in accounts {
+            let address = match self.rail.backend.address(account).await {
+                Ok(address) => address,
+                Err(e) => return Err(self.node_failed(Step::Addresses, &e)),
+            };
+            let fenced = self.fenced()?;
+            if let Err(e) = self
+                .exchange
+                .address(fenced, account, &self.rail.id, &address, self.lease.bound())
+                .await
+            {
+                return Err(self.exchange_failed(Step::Addresses, &e));
+            }
+        }
+        Ok(())
     }
 }
