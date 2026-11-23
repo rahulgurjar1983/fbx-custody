@@ -91,6 +91,9 @@ once `prepared` is journaled; across a recovery between the gate check and the b
   test.log --require tests/service.rs tests/clock.rs tests/deposits.rs tests/recovery.rs
   tests/withdrawals.rs`: `PASS`; then
   `check/exchange.sh stop`.
+- Verify: `python3 check/test_hooks.py`: `PASS`. The stop point the tests end a pass with
+  (`Service::stop_after`) builds only in the dev profile with the feature `test-util`; a release
+  build with that feature has no such function.
 
 ## URLs never print (spec 4)
 
