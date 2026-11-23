@@ -85,7 +85,12 @@ acts by the newest journaled result and the node's status (row 15): bytes not on
 again each pass while the newest result is none or `unknown`, and once at each new block after
 `broadcast` or `refused`; after 6 blocks of refusals, with `refused` newest, the withdrawal is
 given up with a cancel over the live attempts' coins to the house; an older attempt that is final
-completes the withdrawal with no `sent`.
+completes the withdrawal with no `sent`. Spenders first (rows 25 to 27): a dead attempt's final
+spender is named as one of the withdrawal's own attempts, another withdrawal's journaled attempt,
+or a stranger; a stranger that pays the destination its amount (`pays`) holds the withdrawal with
+a page; otherwise, once every attempt is dead, the dead bytes go once more and a new `send`
+follows. No new `send` while an attempt is live; two live attempts that share no coin get one
+cancel over both; and terms over another withdrawal's live coin, by `watch`, are never signed.
 
 - Verify: `check/exchange.sh fetch` (it clones fbx-exchange at its pinned commit, with
   `FBX_EXCHANGE_DEPLOY_KEY` through a short-lived `ssh-agent` when set) and
