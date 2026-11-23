@@ -80,7 +80,12 @@ withdrawal's change to the house is neither credited nor sent as `pending`. A se
 after any point of 6d, or inside a signing or broadcast call, or a binary killed with SIGKILL once
 `prepared` is journaled, is followed by one that pays the address exactly once and signs nothing
 once `prepared` is journaled; across a recovery between the gate check and the broadcast the
-`prepared` record the broadcast relied on survives (rows 7, 13, 14).
+`prepared` record the broadcast relied on survives (rows 7, 13, 14). After `prepared` each pass
+acts by the newest journaled result and the node's status (row 15): bytes not on the network go
+again each pass while the newest result is none or `unknown`, and once at each new block after
+`broadcast` or `refused`; after 6 blocks of refusals, with `refused` newest, the withdrawal is
+given up with a cancel over the live attempts' coins to the house; an older attempt that is final
+completes the withdrawal with no `sent`.
 
 - Verify: `check/exchange.sh fetch` (it clones fbx-exchange at its pinned commit, with
   `FBX_EXCHANGE_DEPLOY_KEY` through a short-lived `ssh-agent` when set) and
