@@ -1155,6 +1155,18 @@ fixture key above and a signed `POST /v1/withdrawals`.
   `tip()`, the `status` of every journaled attempt on the rail, `watch`, checks the rules, and
   reads `tip()` again; a moved tip ends the step.
 
+**Rulings of 2026-11-24, part 5:**
+- *Two live attempts apart while 1c takes no cancel.* On a test journal two live attempts that
+  share no coin (a `Dead` verdict undone by a reorganisation) get one cancel over both only once
+  `withdrawals` says `may_prepare`. Until then (the newest attempt `sending` with no `refused`,
+  need 13) the service pages `conflict` each pass and holds: nothing is planned, signed or
+  broadcast for the withdrawal. Test: `two_live_attempts_apart_page_and_hold`.
+- *The pre-signature check order.* One view per act reads `tip()`, `watch`, the `status` of every
+  journaled attempt, then `tip()` again. That order stays while the service is the only writer of
+  custody records under its lease: nothing it reads in `watch` can change between the read and
+  the statuses but by its own writes. Slice 6 adds a second `watch` read with `authorize`, after
+  the statuses, so that 6d's order (chain first, then a fresh `watch`) holds on a mainnet journal.
+
 **Build or buy.** Searched on 2026-11-24, "Bitcoin Core walletcreatefundedpsbt preset inputs
 add_inputs false locked coin", "rust bitcoin crate consensus deserialize transaction txid": Core
 funds preset inputs itself (the spike above), and `bitcoin` 0.32's `consensus::deserialize` and
@@ -1313,6 +1325,8 @@ Items 1 to 13, 16 to 19 and 23 block the pilot's start (section 8 says which sli
     then the hold stays, the service pages and calls nothing for it.
 13. 1c: take a cancel's `withdrawal_prepared` wherever its `attempt_authorized` is taken (from
     `requested`; from `sending` before any `refused`); today 6e's cancel cannot be journaled there.
+    On a test journal it also holds two live attempts that share no coin while the newest has no
+    `refused`: the service pages `conflict` and holds (ruling of 2026-11-24, "Slice 3 plan").
 14. 1c: refuse a `credit` for a receive whose `txid` is a journaled attempt's, to the house.
 15. 1c "Origin": a marker for an input with no address, always `unknown_origin`.
 16. 1m's Rust: pilot rules on a test journal, regtest and testnet4 (1m Done-when 33): slices 6, 7.
