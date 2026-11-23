@@ -25,11 +25,14 @@ journal it makes its wallet on first use. Under the pilot's rules (`connect_pilo
 journal, and certification on testnet4) it makes no wallet and no house address, refuses a
 missing, unencrypted or legacy wallet, and opens the wallet for one signing call at a time. It
 also gives the custody service a deposit's `origin`, the wallet's `holdings`, the `tip` and the
-final `spenders` of a set of coins.
+final `spenders` of a set of coins. For the custody service's withdrawals (spec 3a-3 slice 3) it
+`plan`s an attempt's coins without signing, `sign`s exactly those terms (the destination paid its
+amount once, change to the house, a fee at most the cap and above each attempt it replaces) or
+signs nothing, and `restore`s a journaled attempt from its bytes.
 
 - Verify: `eval "$(check/bitcoind.sh)"`, then `cargo test -p fbx-custody-node --locked > test.log
-  2>&1 && python3 check/test_inventory.py test.log`: `PASS`, with the `read`, `write`, `pilot`
-  and `service` test binaries in the inventory.
+  2>&1 && python3 check/test_inventory.py test.log --require tests/read.rs tests/write.rs
+  tests/pilot.rs tests/service.rs tests/plan.rs`: `PASS`.
 
 ## The custody drill (spec 3a-D, certification only)
 
