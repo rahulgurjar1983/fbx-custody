@@ -496,6 +496,27 @@ impl Server {
         self.verifier_port = ports.verifier;
     }
 
+    /// Gives `user`'s key the withdraw permission from 127.0.0.1 in the exchange's key store, the
+    /// one fixture slice 3's plan names: at the pinned exchange nothing a test can run makes such
+    /// a key.
+    pub async fn may_withdraw(&self, user: &User) {
+        let (client, connection) = tokio_postgres::connect(&self.keys_url, tokio_postgres::NoTls)
+            .await
+            .expect("the key store");
+        tokio::spawn(connection);
+        let id: Vec<u8> = (0..16)
+            .map(|i| u8::from_str_radix(&user.id[2 * i..2 * i + 2], 16).expect("hex"))
+            .collect();
+        let updated = client
+            .execute(
+                "UPDATE public.api_key SET permissions = ARRAY['read','trade','withdraw'], ranges = ARRAY['127.0.0.1/32'] WHERE id = $1",
+                &[&id],
+            )
+            .await
+            .expect("the key store takes the update");
+        assert_eq!(updated, 1, "one key");
+    }
+
     /// A new account with a trade key, made by `fbx-exchange key create --account new --scope
     /// read`, as the exchange's own tests make one.
     pub async fn user(&self) -> User {
@@ -586,6 +607,23 @@ impl User {
         let (status, body) = self.signed("GET", "/v1/deposits", "").await;
         assert_eq!(status, 200, "{body}");
         body
+    }
+
+    /// Asks for a withdrawal of `sats` to `to` on the regtest rail, with a key that may withdraw
+    /// ([`Server::may_withdraw`]), and gives its id.
+    pub async fn withdraw(&self, to: &str, sats: u64) -> u64 {
+        let amount = format!("{}.{:08}", sats / 100_000_000, sats % 100_000_000);
+        let body = serde_json::json!({
+            "asset": "BTC",
+            "network": "bitcoin-regtest",
+            "to": to,
+            "amount": amount.trim_end_matches('0').trim_end_matches('.'),
+            "client_id": 1,
+        })
+        .to_string();
+        let (status, answer) = self.signed("POST", "/v1/withdrawals", &body).await;
+        assert_eq!(status, 201, "the withdrawal is taken: {answer}");
+        answer["id"].as_u64().expect("an id")
     }
 
     /// The account id as the custody interface holds it.

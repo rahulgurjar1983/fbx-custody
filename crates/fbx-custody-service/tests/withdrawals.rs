@@ -1,5 +1,6 @@
-//! The custody service's slice 3 (spec 3a-3 section 9, rows 5 (the broadcast), 11 and 12):
-//! withdrawals through the ten points of 6d on a test journal, against a real fbx-exchange
+//! The custody service's slice 3 (spec 3a-3 section 9, rows 5 (the broadcast), 11 to 14):
+//! withdrawals through the ten points of 6d on a test journal, a stop after each, against a real
+//! fbx-exchange
 //! server at the pinned commit (`check/exchange.sh`) and a real Bitcoin Core 30.2 on regtest
 //! (`check/bitcoind.sh`).
 
@@ -11,10 +12,11 @@ mod chain;
 use std::time::Duration;
 
 use chain::Chain;
-use common::{Pki, REGTEST, Server, User};
+use chain::proxy::{Proxy as NodeProxy, Step as NodeStep};
+use common::{Pki, REGTEST, Server, User, owner_file};
 use fbx_custody_api::{Custody, CustodyWrite};
 use fbx_custody_node::BitcoinNode;
-use fbx_custody_service::pass::{Page, Rail, Report, Service};
+use fbx_custody_service::pass::{End, Page, Point, Rail, Report, Service};
 use fbx_custody_service::{Exchange, Holder, Lease, SystemClock, TICK};
 use serde_json::{Value, json};
 
@@ -55,16 +57,35 @@ impl World {
     }
 
     async fn service(&self) -> Custodian {
+        Self::custodian(self.client(), Holder::random(), self.chain.backend().await)
+    }
+
+    fn custodian(exchange: Exchange, holder: Holder, backend: BitcoinNode) -> Custodian {
         Service::new(
-            self.client(),
-            Lease::new(Holder::random(), SystemClock::new()),
+            exchange,
+            Lease::new(holder, SystemClock::new()),
             vec![Rail {
                 id: RAIL.to_owned(),
-                backend: self.chain.backend().await,
+                backend,
             }],
             144,
         )
         .fee_cap(FEE_CAP)
+    }
+
+    /// A service as `holder`, its backend through the node RPC proxy `proxy`.
+    async fn service_through(&self, holder: Holder, proxy: &NodeProxy) -> Custodian {
+        let backend = BitcoinNode::connect(self.chain.rpc_at(&proxy.url, "fbx"))
+            .await
+            .expect("the backend connects through the proxy");
+        Self::custodian(self.client(), holder, backend)
+    }
+
+    /// The withdrawal's state in the journal, as `watch` shows it.
+    async fn state(&self, id: u64) -> Option<String> {
+        self.watched(id)
+            .await
+            .map(|w| w["state"].as_str().expect("a state").to_owned())
     }
 
     async fn read(&self, path: &str) -> Value {
@@ -163,45 +184,12 @@ impl World {
         (user, address)
     }
 
-    /// Gives `user`'s key the withdraw permission from 127.0.0.1 in the exchange's key store, the
-    /// one fixture slice 3's plan names: at the pinned exchange nothing a test can run makes such
-    /// a key.
-    async fn may_withdraw(&self, user: &User) {
-        let (client, connection) =
-            tokio_postgres::connect(&self.server.keys_url, tokio_postgres::NoTls)
-                .await
-                .expect("the key store");
-        tokio::spawn(connection);
-        let id: Vec<u8> = (0..16)
-            .map(|i| u8::from_str_radix(&user.id[2 * i..2 * i + 2], 16).expect("hex"))
-            .collect();
-        let updated = client
-            .execute(
-                "UPDATE public.api_key SET permissions = ARRAY['read','trade','withdraw'], ranges = ARRAY['127.0.0.1/32'] WHERE id = $1",
-                &[&id],
-            )
-            .await
-            .expect("the key store takes the update");
-        assert_eq!(updated, 1, "one key");
-    }
-
     /// Asks the exchange for a withdrawal of `AMOUNT` to a fresh address of the miner's wallet,
     /// signed by `user`, and gives its id and the address.
     async fn withdraw(&self, user: &User) -> (u64, String) {
-        self.may_withdraw(user).await;
+        self.server.may_withdraw(user).await;
         let to = self.chain.miner_address().to_string();
-        let amount = bitcoin::Amount::from_sat(AMOUNT).to_btc().to_string();
-        let body = json!({
-            "asset": "BTC",
-            "network": "bitcoin-regtest",
-            "to": to,
-            "amount": amount,
-            "client_id": 1,
-        })
-        .to_string();
-        let (status, answer) = user.signed("POST", "/v1/withdrawals", &body).await;
-        assert_eq!(status, 201, "the withdrawal is taken: {answer}");
-        (answer["id"].as_u64().expect("an id"), to)
+        (user.withdraw(&to, AMOUNT).await, to)
     }
 }
 
@@ -489,4 +477,254 @@ async fn no_verified_position_broadcasts_nothing() {
     assert_eq!(world.paid_to(&to), Vec::<u64>::new(), "nothing is paid");
     let found: Result<Value, _> = world.chain.fbx().call("gettransaction", &[json!(txid)]);
     assert!(found.is_err(), "the wallet never saw it: {found:?}");
+}
+
+/// Where the first service of [`killed`] stops: after a numbered point of 6d, or inside a node
+/// call, held at the node RPC proxy and released only once the service is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kill {
+    After(Point),
+    Inside(&'static str),
+}
+
+/// Ticks until a pass ends at the stop point `point`.
+async fn tick_until_stopped(service: &mut Custodian, point: Point) {
+    for _ in 0..PASSES {
+        let reports = service.tick().await;
+        if reports.iter().any(|r| r.end == End::Stopped(point)) {
+            return;
+        }
+        assert!(
+            pages(&reports).is_empty(),
+            "no page before the stop {point:?}: {reports:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    panic!("the pass never stopped after {point:?}");
+}
+
+/// One withdrawal; the first service stops as `kill` says and is gone; the next service, a new
+/// value under the same holder (the lease's length is not waited out), takes it to `completed`.
+/// The address is paid exactly once, each result is recorded once per change, and the next
+/// service signs nothing once `prepared` is journaled.
+async fn killed(kill: Kill) {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let first_node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut first = world.service_through(holder, &first_node).await;
+    let (user, _) = world.funded(&mut first).await;
+    let (id, to) = world.withdraw(&user).await;
+    match kill {
+        Kill::After(point) => {
+            first.stop_after(point);
+            if point == Point::Completed {
+                tick_until(&mut first, "the attempt sent", async || {
+                    world
+                        .attempts(id)
+                        .await
+                        .first()
+                        .is_some_and(|a| a["sent"] == true)
+                })
+                .await;
+                world.chain.mine(6);
+            }
+            tick_until_stopped(&mut first, point).await;
+            drop(first);
+        }
+        Kill::Inside(method) => {
+            let before = first_node.count(method, NodeStep::Arrived);
+            first_node.hold(method);
+            let pass = tokio::spawn(async move {
+                loop {
+                    first.tick().await;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            });
+            first_node
+                .reached(method, NodeStep::Arrived, before + 1)
+                .await;
+            pass.abort();
+            assert!(
+                pass.await.is_err_and(|e| e.is_cancelled()),
+                "the service is gone"
+            );
+            first_node.release(method);
+            if method == "sendrawtransaction" {
+                let txid = world.attempts(id).await[0]["txid"]
+                    .as_str()
+                    .expect("a txid")
+                    .to_owned();
+                common::poll(
+                    "the held broadcast lands",
+                    Duration::from_secs(30),
+                    || async { world.chain.mempool().contains(&txid).then_some(()) },
+                )
+                .await;
+            }
+        }
+    }
+    let journaled = world.attempts(id).await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut next = world.service_through(holder, &node).await;
+    if world.state(id).await.as_deref() != Some("completed") {
+        tick_until(&mut next, "the attempt sent", async || {
+            world
+                .attempts(id)
+                .await
+                .first()
+                .is_some_and(|a| a["sent"] == true)
+                || world.state(id).await.as_deref() == Some("completed")
+        })
+        .await;
+        world.chain.mine(6);
+        tick_until(&mut next, "the completion", async || {
+            world.state(id).await.as_deref() == Some("completed")
+        })
+        .await;
+    }
+    for _ in 0..3 {
+        next.tick().await;
+    }
+    let attempts = world.attempts(id).await;
+    assert_eq!(attempts.len(), 1, "{kill:?}: one attempt: {attempts:?}");
+    if !journaled.is_empty() {
+        assert_eq!(
+            attempts[0]["txid"], journaled[0]["txid"],
+            "{kill:?}: the journaled attempt is the one paid"
+        );
+        assert_eq!(
+            node.count("walletprocesspsbt", NodeStep::Arrived),
+            0,
+            "{kill:?}: nothing is signed once prepared is journaled"
+        );
+    }
+    assert_eq!(
+        results(&attempts[0]),
+        ["broadcast"],
+        "{kill:?}: one result record per result change"
+    );
+    assert_eq!(world.paid_to(&to), [AMOUNT], "{kill:?}: paid exactly once");
+    let watched = world.watched(id).await.expect("the withdrawal");
+    assert_eq!(
+        watched["outcomes"].as_array().expect("outcomes").len(),
+        1,
+        "{kill:?}: one completion: {watched}"
+    );
+    assert_eq!(user.btc().await, (FUNDS - AMOUNT).to_string(), "{kill:?}");
+}
+
+#[tokio::test]
+async fn kill_at_every_point_pays_once() {
+    for kill in [
+        Kill::After(Point::Planned),
+        Kill::Inside("walletprocesspsbt"),
+        Kill::After(Point::Signed),
+        Kill::After(Point::Prepared),
+        Kill::After(Point::Verified),
+        Kill::After(Point::BeforeBroadcast),
+        Kill::Inside("sendrawtransaction"),
+        Kill::After(Point::Broadcast),
+        Kill::After(Point::Recorded),
+        Kill::After(Point::Sent),
+        Kill::After(Point::Completed),
+    ] {
+        killed(kill).await;
+    }
+}
+
+/// The binary on `world`'s exchange and rail, its node at `node_url`.
+async fn binary(world: &World, node_url: &str, dir: &std::path::Path) -> tokio::process::Child {
+    let launch = world
+        .client()
+        .journal(TICK)
+        .await
+        .expect("the journal")
+        .launch;
+    let ca = owner_file(dir, "exchange-ca.pem", &world.pki.server_ca.pem);
+    let cert = owner_file(dir, "custody.pem", &world.pki.client.pem);
+    let key = owner_file(dir, "custody-key.pem", &world.pki.client.key_pem);
+    let path = |p: &std::path::Path| p.display().to_string();
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_fbx-custody-service"))
+        .env_clear()
+        .env("FBX_CUSTODY_JOURNAL", &launch)
+        .env(
+            "FBX_CUSTODY_INTERNAL_URL",
+            format!("https://localhost:{}", world.server.custody_port),
+        )
+        .env("FBX_CUSTODY_CA", path(&ca))
+        .env("FBX_CUSTODY_CERT", path(&cert))
+        .env("FBX_CUSTODY_KEY", path(&key))
+        .env("FBX_CUSTODY_RAILS", RAIL)
+        .env("FBX_BITCOIN_RPC_URL", node_url)
+        .env(
+            "FBX_BITCOIN_RPC_COOKIE",
+            path(&world.chain.node.params.cookie_file),
+        )
+        .env("FBX_BITCOIN_WALLET", "fbx")
+        .env("FBX_BITCOIN_FEE_CAP", FEE_CAP.to_string())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("the service starts")
+}
+
+#[tokio::test]
+async fn a_killed_binary_resumes_and_pays_once() {
+    let world = World::new().await;
+    let mut service = world.service().await;
+    let (user, _) = world.funded(&mut service).await;
+    drop(service);
+    let (id, to) = world.withdraw(&user).await;
+    let dir = tempfile::tempdir().expect("a directory");
+    let first_node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    first_node.hold("sendrawtransaction");
+    let mut first = binary(&world, &first_node.url, dir.path()).await;
+    common::poll(
+        "withdrawal_prepared journaled by the binary",
+        Duration::from_mins(3),
+        || async { (!world.attempts(id).await.is_empty()).then_some(()) },
+    )
+    .await;
+    let journaled = world.attempts(id).await[0].clone();
+    first.start_kill().expect("SIGKILL");
+    first.wait().await.expect("the binary is gone");
+    first_node.release("sendrawtransaction");
+    assert_eq!(
+        results(&journaled),
+        Vec::<String>::new(),
+        "killed before any broadcast result"
+    );
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut next = binary(&world, &node.url, dir.path()).await;
+    common::poll("the attempt sent", Duration::from_mins(3), || async {
+        world
+            .attempts(id)
+            .await
+            .first()
+            .is_some_and(|a| a["sent"] == true)
+            .then_some(())
+    })
+    .await;
+    world.chain.mine(6);
+    common::poll("the completion", Duration::from_mins(2), || async {
+        (world.state(id).await.as_deref() == Some("completed")).then_some(())
+    })
+    .await;
+    next.start_kill().expect("SIGKILL");
+    next.wait().await.expect("the binary is gone");
+    let attempts = world.attempts(id).await;
+    assert_eq!(attempts.len(), 1, "{attempts:?}");
+    assert_eq!(
+        attempts[0]["txid"], journaled["txid"],
+        "the journaled bytes"
+    );
+    assert_eq!(
+        node.count("walletprocesspsbt", NodeStep::Arrived),
+        0,
+        "the binary started again signs nothing"
+    );
+    assert_eq!(results(&attempts[0]), ["broadcast"]);
+    assert_eq!(world.paid_to(&to), [AMOUNT], "paid exactly once");
+    assert_eq!(user.btc().await, (FUNDS - AMOUNT).to_string());
 }
