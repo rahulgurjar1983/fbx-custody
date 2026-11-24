@@ -1463,6 +1463,25 @@ request body anyway. So neither is used: the dump bar covers every copy, and `Pa
 its owner); `the_pilot_flag_signs_with_the_operators_wallet` reads the argv only, the environment
 being the test's own.
 
+**R3, a reconciliation cannot hold the payment passes.** The passes and the reconciliation run one
+after the other in one task, so that no custody write comes between a reconciliation's first read
+and its last; a reconciliation that waits on many slow node calls would keep the next pass
+waiting. So one call of `Service::reconcile`, every asset in it, has a total bound on the
+service's injected clock, `RECONCILE_BOUND` in `pass.rs`, two node RPC bounds (`2 × RPC_BOUND`,
+20 s): long enough for two slow node calls, and shorter than the 30 s lease, so a pass waits at
+most that long after its tick. Past the bound the reconciliation in hand is dropped where it is
+(its `cut` is replaced by the next minute's, and a `reconcile` in flight is a lost answer, never
+repeated), the assets not yet reached are not started, each ends `OverBound`, and nothing more is
+sent for that minute. The first such minute does not page; the next reconciliation of the asset
+that is also dropped pages (`cause=reconciliation`), as the failure table's "a refusal pages only
+when the next pass is refused the same way"; one that ends any other way forgets it. The clock
+gives the wait (`Clock::until`): the system clock sleeps, the test clock wakes its waiters when a
+test moves it. Build or buy: `tokio::select!` on the reads and the clock's wait, nothing
+hand-rolled. Test (`tests/reconciliation.rs`): `a_reconciliation_over_its_bound_is_dropped`
+(the node RPC proxy holds `listsinceblock`; the test clock moves by `RECONCILE_BOUND`: the call
+returns `OverBound` with no page and no `reconciliation` record while the node call is still held;
+a second such call pages once; released, the next one answers `"0"` with one record).
+
 ## 9. Done when
 
 Every test runs the real service library, or the binary where the outcome is a start or an exit,
@@ -1504,7 +1523,7 @@ waits for (section 8) and counts as not done until then.
 | 21 | A `broadcast` held at the node proxy across a takeover sends only journaled bytes; a `relock` held across a takeover and then the new holder's plan: no shared coin is authorized or signed | `a_held_broadcast_across_a_takeover_sends_journaled_bytes`, `a_held_relock_shares_no_coin` | 3 |
 | 22 | Two signatures over the same terms share every input; a `prepared` that loses the race (the test journals a second signature of the same terms first, under the service's lease, at a stop point after point 4) is answered with the first record, and the service broadcasts the first bytes | `two_signatures_of_one_terms_share_every_input`, `a_lost_prepared_race_broadcasts_the_journaled_bytes` | 3 |
 | 23 | `sign` spends exactly its terms; change pays the rail's journaled house address and no other address of the wallet; a fee above the cap is refused before the wallet signs, and nothing is journaled or broadcast | `sign_spends_exactly_its_terms`, `change_pays_the_journaled_house_address`, `a_fee_above_the_cap_is_not_signed` | 3 |
-| 24 | A tip that moves during a step's reads discards them and writes nothing; reconciliation answers `"0"` after deposits (a coin to an address of no account among them, which goes to suspense), a send and a bump, and a coin that leaves outside the journal gives a difference (measured, slice 4 plan) | `a_moving_tip_discards_the_steps_reads`, `reconciliation_differences`, `reconciliation_is_zero_through_a_send_and_a_bump`, `a_credited_deposit_past_the_cursor_is_not_listed` | 2, 4 |
+| 24 | A tip that moves during a step's reads discards them and writes nothing; reconciliation answers `"0"` after deposits (a coin to an address of no account among them, which goes to suspense), a send and a bump, and a coin that leaves outside the journal gives a difference (measured, slice 4 plan); a reconciliation past `RECONCILE_BOUND` is dropped, paging the second time in a row | `a_moving_tip_discards_the_steps_reads`, `reconciliation_differences`, `reconciliation_is_zero_through_a_send_and_a_bump`, `a_credited_deposit_past_the_cursor_is_not_listed`, `a_reconciliation_over_its_bound_is_dropped` | 2, 4 |
 | 25 | A bump and a cancel each share a coin with every live earlier attempt; no new `send` is planned while an earlier attempt is live; on a test journal a reorganisation that leaves two live attempts with no shared coin gets one cancel over both | `a_later_attempt_conflicts_with_every_live_attempt`, `no_new_send_while_an_attempt_is_live` | 3 |
 | 26 | Terms that share an outpoint with another withdrawal's live attempt are not signed | `no_coin_is_shared_with_another_withdrawal` | 3, 6 |
 | 27 | An attempt spent by another withdrawal's journaled attempt is `Dead`; on a test journal a stranger's spend that pays the destination is never failed and pages; a coin revived by a reorganisation between two acts is live at the next act | `spenders_are_classified_before_any_plan`, `a_revived_coin_is_live_at_the_next_act` | 3 |
