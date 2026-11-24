@@ -162,9 +162,10 @@ fn read_file(name: &str, path: &Path, owner_only: bool) -> Result<Vec<u8>, Refus
     std::fs::read(path).map_err(|e| Refused::new(name, format!("{}: {e}", path.display())))
 }
 
-/// Makes the process not dumpable and its core size limit 0, soft and hard, so that no core dump
-/// holds the passphrase, the client key or any other secret it reads (spec 3a-3, review round 1
-/// R2). The binary calls it before it reads any setting.
+/// Makes the process not dumpable and its core size limit 0, soft and hard.
+///
+/// So no core dump holds the passphrase, the client key or any other secret it reads (spec 3a-3,
+/// review round 1 R2). The binary calls it before it reads any setting.
 ///
 /// # Errors
 /// Either call refused, named.
@@ -1918,6 +1919,9 @@ impl Exchange {
 pub trait Clock: Send + Sync {
     /// The time since the clock's own origin.
     fn now(&self) -> Duration;
+
+    /// Ends once the clock reads `at` or later.
+    fn until(&self, at: Duration) -> impl Future<Output = ()> + Send + use<Self>;
 }
 
 /// The system's monotonic clock, counting suspended time: Linux `CLOCK_BOOTTIME`.
@@ -1948,31 +1952,55 @@ impl Clock for SystemClock {
     fn now(&self) -> Duration {
         since_boot()
     }
+
+    fn until(&self, at: Duration) -> impl Future<Output = ()> + Send + use<> {
+        async move {
+            loop {
+                let now = since_boot();
+                if now >= at {
+                    return;
+                }
+                tokio::time::sleep(at.saturating_sub(now)).await;
+            }
+        }
+    }
 }
 
 /// A clock a test moves by hand.
 #[cfg(all(feature = "test-util", debug_assertions))]
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct TestClock {
-    now: Arc<std::sync::Mutex<Duration>>,
+    now: Arc<tokio::sync::watch::Sender<Duration>>,
+}
+
+#[cfg(all(feature = "test-util", debug_assertions))]
+impl Default for TestClock {
+    fn default() -> Self {
+        Self {
+            now: Arc::new(tokio::sync::watch::Sender::new(Duration::ZERO)),
+        }
+    }
 }
 
 #[cfg(all(feature = "test-util", debug_assertions))]
 impl TestClock {
-    /// Moves the clock forward by `by`.
-    ///
-    /// # Panics
-    /// If another thread panicked while it held the clock.
+    /// Moves the clock forward by `by`, waking each wait it reaches.
     pub fn advance(&self, by: Duration) {
-        let mut now = self.now.lock().expect("the test clock");
-        *now = now.saturating_add(by);
+        self.now.send_modify(|now| *now = now.saturating_add(by));
     }
 }
 
 #[cfg(all(feature = "test-util", debug_assertions))]
 impl Clock for TestClock {
     fn now(&self) -> Duration {
-        *self.now.lock().expect("the test clock")
+        *self.now.borrow()
+    }
+
+    fn until(&self, at: Duration) -> impl Future<Output = ()> + Send + use<> {
+        let mut seen = self.now.subscribe();
+        async move {
+            let _ = seen.wait_for(|now| *now >= at).await;
+        }
     }
 }
 
@@ -2104,6 +2132,11 @@ impl<C: Clock> Lease<C> {
     /// The service's clock now.
     pub fn now(&self) -> Duration {
         self.clock.now()
+    }
+
+    /// Ends once the service's clock reads `at` or later.
+    pub fn until(&self, at: Duration) -> impl Future<Output = ()> + Send + use<C> {
+        self.clock.until(at)
     }
 
     /// The lease left now: the deadline held less the clock; `None` while none is held.

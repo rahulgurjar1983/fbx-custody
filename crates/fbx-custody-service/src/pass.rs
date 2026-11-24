@@ -48,6 +48,12 @@ pub const RECONCILE_EVERY: Duration = Duration::from_mins(1);
 /// The tries of a reconciliation's reads on a moving tip before the minute is skipped (6f).
 pub const RECONCILE_TRIES: u32 = 3;
 
+/// The most one call of [`Service::reconcile`], every asset in it, may take on the service's clock.
+///
+/// Two node RPC bounds: long enough for two slow node calls and shorter than the 30 s lease, so
+/// the next pass waits at most this long (spec 3a-3, review round 1 R3).
+pub const RECONCILE_BOUND: Duration = RPC_BOUND.saturating_mul(2);
+
 /// What the service remembers of a journaled attempt's broadcasts, in memory only: a start
 /// begins again at nothing (6d, "Giving up after refusals").
 #[derive(Debug, Clone, Default)]
@@ -137,6 +143,9 @@ pub enum End {
     TipMoved(Step),
     /// The pass reached the stop point a test set.
     Stopped(Point),
+    /// The reconciliation passed [`RECONCILE_BOUND`]: it was dropped where it was, and nothing
+    /// more was sent.
+    OverBound,
     /// Too little lease was left to start the named backend call (section 4): it was not started.
     ShortLease {
         /// The call: `plan`, `plan_bump`, `plan_cancel`, `sign` or `broadcast`.
@@ -203,6 +212,7 @@ pub struct Service<C, B> {
     refusals: HashMap<(String, Step), String>,
     stop: Option<Point>,
     reconciled_at: Option<Duration>,
+    overran: HashSet<String>,
 }
 
 impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
@@ -226,6 +236,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
             refusals: HashMap::new(),
             stop: None,
             reconciled_at: None,
+            overran: HashSet::new(),
         }
     }
 
@@ -312,8 +323,13 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
         self.reconcile().await
     }
 
-    /// One reconciliation per asset of the rails, now (6f).
+    /// One reconciliation per asset of the rails, now (6f), all of them within
+    /// [`RECONCILE_BOUND`]: past it the one in hand is dropped and the rest are not started, each
+    /// ending [`End::OverBound`]; an asset dropped so twice in a row pages.
     pub async fn reconcile(&mut self) -> Vec<Reconciliation> {
+        let deadline = self.lease.now().saturating_add(RECONCILE_BOUND);
+        let mut bound = std::pin::pin!(self.lease.until(deadline));
+        let mut passed = false;
         let mut assets: BTreeMap<String, Vec<&Rail<B>>> = BTreeMap::new();
         for rail in &self.rails {
             let asset = rail.id.split('/').next().unwrap_or_default().to_owned();
@@ -337,10 +353,35 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
                 reading: None,
                 difference: None,
             };
-            let end = match one.steps().await {
-                Ok(()) => End::Clean,
-                Err(end) => end,
+            let end = if passed {
+                End::OverBound
+            } else {
+                tokio::select! {
+                    biased;
+                    done = one.steps() => match done {
+                        Ok(()) => End::Clean,
+                        Err(end) => end,
+                    },
+                    () = &mut bound => {
+                        passed = true;
+                        End::OverBound
+                    }
+                }
             };
+            if end == End::OverBound {
+                if !self.overran.insert(one.asset.clone()) {
+                    one.page(
+                        "reconciliation",
+                        format!(
+                            "{}: over its bound of {} s twice in a row; this minute is skipped",
+                            one.asset,
+                            RECONCILE_BOUND.as_secs()
+                        ),
+                    );
+                }
+            } else {
+                self.overran.remove(&one.asset);
+            }
             out.push(Reconciliation {
                 asset: one.asset,
                 end,
