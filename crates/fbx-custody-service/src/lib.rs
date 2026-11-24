@@ -343,7 +343,7 @@ impl Settings {
     ///
     /// # Errors
     /// Another journal's launch hash, a rail the journal does not have, or a mainnet journal
-    /// without the settings it needs, named.
+    /// without the settings it needs or under `FBX_BITCOIN_PILOT`, named.
     pub fn check_journal(&self, journal: &Journal) -> Result<(), Refused> {
         if journal.launch != self.journal {
             return Err(Refused::new(
@@ -371,6 +371,12 @@ impl Settings {
             ));
         }
         if journal.mainnet {
+            if self.bitcoin_pilot {
+                return Err(Refused::new(
+                    "FBX_BITCOIN_PILOT",
+                    "is refused on a mainnet journal: the pilot runs on a test chain only",
+                ));
+            }
             if self.bitcoin_passphrase_file.is_none() {
                 return Err(Refused::new(
                     "FBX_BITCOIN_PASSPHRASE_FILE",
