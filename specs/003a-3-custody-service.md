@@ -1408,6 +1408,31 @@ exchange: `lease held` at 0, 60 and 120 s and at no other renewal; a second hold
 `the_binary_says_lease_held_each_minute` (the real binary prints a second `lease held` within 75 s
 of its first, nothing between).
 
+**B3, the image.** A `Dockerfile` at the root, on fbx-exchange's pinned base images
+(`Dockerfile:1`, `:10` at the pin: `rust:1.96.0-slim-trixie@sha256:c37af730…` to build,
+`debian:trixie-slim@sha256:a72b4433…` to run), builds `fbx-custody-service --release --locked` and
+copies the binary alone into the run stage, which runs as `USER 65532:65532` with the binary as
+its entrypoint. Unlike the exchange's it installs no Debian package: the service trusts only
+`FBX_CUSTODY_CA`, so it needs no system CA store, and aws-lc-sys builds with the image's own C
+compiler. `.dockerignore` keeps out `target`, `.git` and every file named like a secret. No secret is
+a build argument: the image takes its settings, files and passphrase at `docker run` (plan 1zb's
+unit). Spiked on 2026-11-24 with Docker 29.10.0 (`custody-s4-b3-spike.txt`): the build exits 0 in
+3 min 22 s of cargo at 2 jobs; the image's user is `65532:65532`; run with no settings,
+`--network none --read-only --cap-drop ALL`, it exits 2 with `FBX_CUSTODY_JOURNAL: must be set`;
+its 3,277 files hold none named like a secret; its history holds the base, the one `COPY`, `USER`
+and `ENTRYPOINT`. Checks: `check/ci_jobs.py` (the repo's pinned-image rule) also reads the root
+`Dockerfile`: every `FROM` and `COPY --from` that names an image, not an earlier stage, is pinned
+by digest; the last stage sets a `USER` other than root or 0; no `ARG` or `ENV` is named like a
+secret (passphrase, password, secret, token, key); its selftest plants each. `check/docker_build.sh`,
+a CI step, builds the image and fails, never skips, when `docker` or its daemon is missing or the
+build fails; then it checks the built image's user, the exit 2 with no settings, the file names
+and the history as the spike did. `check/docker_build_selftest.sh` proves the hard failure with no
+`docker` on the path and with a daemon that does not answer. CI's runner already runs Docker for
+the exchange's test PostgreSQL, so the image builds there. Build or buy: searched on 2026-11-24,
+"hadolint pin base image digest rule Dockerfile FROM sha256": hadolint's rules (DL3006, DL3007)
+want a tag, not a digest, so the pin rule stays in `ci_jobs.py`, which already enforces digests on
+workflow images; `docker build` itself is the build check.
+
 ## 9. Done when
 
 Every test runs the real service library, or the binary where the outcome is a start or an exit,
@@ -1474,6 +1499,7 @@ waits for (section 8) and counts as not done until then.
 | 46 | Every node test runs on a pruned node with `-blockfilterindex` and no `-txindex`. The backend refuses a node without the filter index, and a wallet born before the pruned blocks. Once a block they need is pruned, `origin` and `spenders` are errors naming the call and Core's "Block not available", never an empty answer (pruned while the read waits at the node RPC proxy, after the birth check passed). `origin` refuses a deposit whose block left the chain, also when it leaves while `origin` reads (the node RPC proxy holds `getrawtransaction`) | `a_node_without_a_block_filter_index_is_refused`, `a_wallet_born_before_the_pruned_blocks_is_refused`, `a_pruned_block_is_an_error_for_origin_and_spenders`, `origin_refuses_a_deposit_block_that_left_the_chain` | 5 |
 | 47 | Under `FBX_BITCOIN_PILOT` the binary opens the operator's encrypted wallet, creates none, signs with the passphrase file's text unlocked for one call, and keeps that text out of every output, argv and environment; a wrong passphrase pages and sends nothing; a bad flag or passphrase file exits 2 naming it | `the_pilot_settings_are_refused_naming_them`, `the_pilot_flag_signs_with_the_operators_wallet`, `a_wrong_passphrase_pages_and_sends_nothing`, `the_pilot_flag_makes_no_wallet` | deployment needs (B1) |
 | 48 | While the lease is held the binary says `lease held` at least once a minute of its clock, beside each change of state | `a_held_lease_is_said_once_a_minute`, `the_binary_says_lease_held_each_minute` | deployment needs (B2) |
+| 49 | The service's image builds in CI on digest-pinned bases, runs as a user other than root, holds no file named like a secret and no secret argument, and its binary answers; the check fails hard without Docker | `check/ci_jobs.py` and `check/ci_jobs_selftest.py` (the Dockerfile rules), `check/docker_build.sh`, `check/docker_build_selftest.sh` | deployment needs (B3) |
 
 Verify: `eval "$(check/bitcoind.sh)" && eval "$(check/exchange.sh)"`, then `cargo test --workspace
 --locked > test.log 2>&1 && python3 check/test_inventory.py test.log`: `PASS`, with the service's
