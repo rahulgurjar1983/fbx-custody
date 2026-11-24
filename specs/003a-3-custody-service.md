@@ -1361,6 +1361,39 @@ processed block only, https://bitcoincore.org/en/doc/29.0.0/rpc/wallet/getbalanc
 (3a-D), and the equation and the cut are the exchange's (1c section 4). Nothing new is
 hand-rolled.
 
+### Deployment needs, planned 2026-11-24
+
+fbx-exchange plan 1zb (`specs/001zb-pilot-custody-deploy.md` section 5, "Dependencies") runs this
+binary on the certification host on testnet4 and needs three things of it. Each is planned here,
+then tested, then built.
+
+**B1, the pilot flag.** A new setting `FBX_BITCOIN_PILOT`, exactly `1` or unset (any other value
+exits 2 naming it), puts a test rail's backend under the pilot's wallet rules: the binary connects
+with `BitcoinNode::connect_pilot` (slice 5) on the test journal instead of `connect`, so it opens the
+operator's encrypted descriptor wallet, makes no wallet and no house address, and unlocks the
+wallet for one signing call at a time, locking it again whatever the call answers (the node
+crate's rule, row 29). `FBX_BITCOIN_PASSPHRASE_FILE` follows section 3's table: under the flag it
+must be set (exit 2 naming it), owner-only (exit 2, "readable by others"), and not empty; on a test
+journal without the flag it is refused, exit 2. The file is read once, at the start, before any
+call to the exchange or the node: one trailing newline is dropped, and the text is kept in memory
+as the node crate's `Passphrase`, whose `Debug` shows `Passphrase(..)`. It never reaches argv, the
+environment (which holds only the path), standard output or standard error. A wrong passphrase
+fails the signing call: the pass pages its `page rail=… cause=node detail=…` line, nothing is
+journaled `prepared`, nothing is broadcast, and the wallet stays locked. A mainnet journal is
+unchanged here: it still connects with `connect`, which refuses the main chain, so the binary does
+not run on mainnet until slices 6 and 7 build its watches (fail closed). Build or buy: searched on
+2026-11-24, "docker secrets _FILE environment variable convention read password from file": the
+published pattern is a setting that names a file the runtime mounts
+(https://docs.docker.com/compose/how-tos/use-secrets/, the official images' `*_FILE` settings);
+plan 1zb already mounts `/run/fbx-custody/passphrase` so, and no library is needed to read one
+file. Tests (`tests/pilot_wallet.rs`, required in CI), with a real encrypted descriptor wallet the
+test makes as the operator would (`createwallet` with a passphrase, one address labelled `house`):
+`the_pilot_settings_are_refused_naming_them`, `the_pilot_flag_signs_with_the_operators_wallet`
+(a withdrawal through the binary pays once; the wallet is locked after; the passphrase is in no
+output line, no argv and no environment of the process), `a_wrong_passphrase_pages_and_sends_nothing`,
+`the_pilot_flag_makes_no_wallet` (a missing wallet pages and stays missing; an unencrypted one is
+refused).
+
 ## 9. Done when
 
 Every test runs the real service library, or the binary where the outcome is a start or an exit,
@@ -1425,6 +1458,7 @@ waits for (section 8) and counts as not done until then.
 | 44 | A `broadcast` held at the node proxy past a pause lands; the next pass journals it (`sent`), and nothing else is broadcast on the paused rail | `a_broadcast_held_past_a_pause_is_journaled_and_alone` | 6, blocked |
 | 45 | With 3b's backend in place of the node's: a bump or a cancel reuses a live attempt's nonce, and a `send` at a new nonce is asked for only after a live `not_paid` resolution | `a_new_nonce_waits_for_not_paid` | none here: it runs when 3b's backend and 1m's Rust land |
 | 46 | Every node test runs on a pruned node with `-blockfilterindex` and no `-txindex`. The backend refuses a node without the filter index, and a wallet born before the pruned blocks. Once a block they need is pruned, `origin` and `spenders` are errors naming the call and Core's "Block not available", never an empty answer (pruned while the read waits at the node RPC proxy, after the birth check passed). `origin` refuses a deposit whose block left the chain, also when it leaves while `origin` reads (the node RPC proxy holds `getrawtransaction`) | `a_node_without_a_block_filter_index_is_refused`, `a_wallet_born_before_the_pruned_blocks_is_refused`, `a_pruned_block_is_an_error_for_origin_and_spenders`, `origin_refuses_a_deposit_block_that_left_the_chain` | 5 |
+| 47 | Under `FBX_BITCOIN_PILOT` the binary opens the operator's encrypted wallet, creates none, signs with the passphrase file's text unlocked for one call, and keeps that text out of every output, argv and environment; a wrong passphrase pages and sends nothing; a bad flag or passphrase file exits 2 naming it | `the_pilot_settings_are_refused_naming_them`, `the_pilot_flag_signs_with_the_operators_wallet`, `a_wrong_passphrase_pages_and_sends_nothing`, `the_pilot_flag_makes_no_wallet` | deployment needs (B1) |
 
 Verify: `eval "$(check/bitcoind.sh)" && eval "$(check/exchange.sh)"`, then `cargo test --workspace
 --locked > test.log 2>&1 && python3 check/test_inventory.py test.log`: `PASS`, with the service's
