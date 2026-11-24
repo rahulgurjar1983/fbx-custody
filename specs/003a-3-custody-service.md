@@ -1433,6 +1433,19 @@ the exchange's test PostgreSQL, so the image builds there. Build or buy: searche
 want a tag, not a digest, so the pin rule stays in `ci_jobs.py`, which already enforces digests on
 workflow images; `docker build` itself is the build check.
 
+### Code review round 1, planned 2026-11-24
+
+The five findings of the first code review of slice 4 and the deployment needs, as the owner
+ruled them (all accepted).
+
+**R1, the pilot flag on a mainnet journal.** The pilot runs on a test chain only, and the binary
+opens its node as a test-chain node under the flag. So `FBX_BITCOIN_PILOT=1` on a mainnet journal
+is refused: after `GET journal`, before any node connection and before any lease call, the
+binary exits 2 naming `FBX_BITCOIN_PILOT`, even with every other setting a mainnet journal needs
+present. Test (`tests/service.rs`): `the_pilot_flag_is_refused_on_a_mainnet_journal` (a mainnet
+journal answer: exit 2 naming the flag; the node's port gets no connection; the exchange gets no
+request but `journal`).
+
 ## 9. Done when
 
 Every test runs the real service library, or the binary where the outcome is a start or an exit,
@@ -1497,7 +1510,7 @@ waits for (section 8) and counts as not done until then.
 | 44 | A `broadcast` held at the node proxy past a pause lands; the next pass journals it (`sent`), and nothing else is broadcast on the paused rail | `a_broadcast_held_past_a_pause_is_journaled_and_alone` | 6, blocked |
 | 45 | With 3b's backend in place of the node's: a bump or a cancel reuses a live attempt's nonce, and a `send` at a new nonce is asked for only after a live `not_paid` resolution | `a_new_nonce_waits_for_not_paid` | none here: it runs when 3b's backend and 1m's Rust land |
 | 46 | Every node test runs on a pruned node with `-blockfilterindex` and no `-txindex`. The backend refuses a node without the filter index, and a wallet born before the pruned blocks. Once a block they need is pruned, `origin` and `spenders` are errors naming the call and Core's "Block not available", never an empty answer (pruned while the read waits at the node RPC proxy, after the birth check passed). `origin` refuses a deposit whose block left the chain, also when it leaves while `origin` reads (the node RPC proxy holds `getrawtransaction`) | `a_node_without_a_block_filter_index_is_refused`, `a_wallet_born_before_the_pruned_blocks_is_refused`, `a_pruned_block_is_an_error_for_origin_and_spenders`, `origin_refuses_a_deposit_block_that_left_the_chain` | 5 |
-| 47 | Under `FBX_BITCOIN_PILOT` the binary opens the operator's encrypted wallet, creates none, signs with the passphrase file's text unlocked for one call, and keeps that text out of every output, argv and environment; a wrong passphrase pages and sends nothing; a bad flag or passphrase file exits 2 naming it | `the_pilot_settings_are_refused_naming_them`, `the_pilot_flag_signs_with_the_operators_wallet`, `a_wrong_passphrase_pages_and_sends_nothing`, `the_pilot_flag_makes_no_wallet` | deployment needs (B1) |
+| 47 | Under `FBX_BITCOIN_PILOT` the binary opens the operator's encrypted wallet, creates none, signs with the passphrase file's text unlocked for one call, and keeps that text out of every output, argv and environment; a wrong passphrase pages and sends nothing; a bad flag or passphrase file exits 2 naming it, and so does the flag on a mainnet journal, before any node or lease call | `the_pilot_settings_are_refused_naming_them`, `the_pilot_flag_is_refused_on_a_mainnet_journal`, `the_pilot_flag_signs_with_the_operators_wallet`, `a_wrong_passphrase_pages_and_sends_nothing`, `the_pilot_flag_makes_no_wallet` | deployment needs (B1) |
 | 48 | While the lease is held the binary says `lease held` at least once a minute of its clock, beside each change of state | `a_held_lease_is_said_once_a_minute`, `the_binary_says_lease_held_each_minute` | deployment needs (B2) |
 | 49 | The service's image builds in CI on digest-pinned bases, runs as a user other than root, holds no file named like a secret and no secret argument, and its binary answers; the check fails hard without Docker | `check/ci_jobs.py` and `check/ci_jobs_selftest.py` (the Dockerfile rules), `check/docker_build.sh`, `check/docker_build_selftest.sh` | deployment needs (B3) |
 
