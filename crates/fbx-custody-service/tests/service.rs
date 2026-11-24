@@ -997,3 +997,16 @@ async fn the_binary_says_lease_held_each_minute() {
         first.elapsed()
     );
 }
+
+#[tokio::test]
+async fn an_https_node_url_is_refused() {
+    let pki = Pki::new();
+    let mut service = Service::new(&pki, 1);
+    service.set("FBX_BITCOIN_RPC_URL", "https://127.0.0.1:18443");
+    let (exit, stderr) = Service::run_for(&service.settings, Duration::from_secs(10)).await;
+    assert_eq!(exit, Some(2), "an https node URL: {stderr}");
+    assert!(
+        stderr.contains("FBX_BITCOIN_RPC_URL: must be an http URL"),
+        "{stderr}"
+    );
+}

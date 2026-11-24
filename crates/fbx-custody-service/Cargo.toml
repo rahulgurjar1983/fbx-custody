@@ -11,6 +11,11 @@ workspace = true
 
 [features]
 test-util = []
+image-run = []
+
+[[test]]
+name = "image"
+required-features = ["image-run"]
 
 [dependencies]
 fbx-custody-api = { path = "../fbx-custody-api" }

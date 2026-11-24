@@ -51,7 +51,7 @@ jobs:
           python3 check/test_inventory_selftest.py
       - name: the cleanup touches only this run's regtest nodes (spec 1)
         run: check/ci_cleanup_selftest.sh
-      - name: the image check fails, never skips, without Docker (spec 3a-3, deployment need B3)
+      - name: the image checks fail, never skip, without Docker (spec 3a-3, deployment need B3, row 50)
         run: check/docker_build_selftest.sh
       - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2
         with:
@@ -106,6 +106,8 @@ jobs:
         run: cargo deny check
       - name: the service image builds on pinned bases, runs as a user other than root and holds no secret (spec 3a-3, deployment need B3)
         run: check/docker_build.sh
+      - name: the image as built, with no system CA store, holds the lease and passes against a real regtest node and the test exchange (spec 3a-3, the image's trust, row 50)
+        run: check/image_run.sh
       - name: stop the exchange's PostgreSQL and MinIO, even when the run failed (spec 3a-3 slice 1)
         if: always()
         run: check/exchange.sh stop

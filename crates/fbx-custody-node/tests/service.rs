@@ -485,3 +485,37 @@ async fn origin_refuses_a_deposit_block_that_left_the_chain() {
         "the deposit's block left the chain while origin read it: {origin:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_https_node_url_is_refused() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
+    listener
+        .set_nonblocking(true)
+        .expect("a non-blocking listener");
+    let port = listener.local_addr().expect("its address").port();
+    let rpc = || fbx_custody_node::Rpc {
+        url: format!("https://127.0.0.1:{port}"),
+        user: "__cookie__".to_owned(),
+        password: "x".to_owned(),
+        wallet: "fbx".to_owned(),
+    };
+    let plain = fbx_custody_node::BitcoinNode::connect(rpc()).await;
+    let pilot = fbx_custody_node::BitcoinNode::connect_pilot(
+        rpc(),
+        fbx_custody_node::Journal::Test,
+        fbx_custody_node::Passphrase::new("p".to_owned()),
+    )
+    .await;
+    for (how, connected) in [("connect", plain), ("connect_pilot", pilot)] {
+        assert!(
+            matches!(&connected, Err(CustodyError::Transport { method: "connect", detail }) if detail.contains("scheme https, not http")),
+            "{how} to an https node URL: {:?}",
+            connected.err()
+        );
+    }
+    let pending = listener.accept();
+    assert!(
+        matches!(&pending, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "no connection reached the https URL: {pending:?}"
+    );
+}
