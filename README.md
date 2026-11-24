@@ -127,7 +127,10 @@ with `connect_pilot`, makes no wallet and no house address, and unlocks the wall
 call at a time. `FBX_BITCOIN_PASSPHRASE_FILE` must then be set, owner-only and not empty; it is
 read once at the start (one trailing newline dropped) and its text is kept in memory only, never in
 argv, the environment or any output line. A wrong passphrase pages and sends nothing. The flag is
-`1` or unset; a passphrase file on a test journal without it exits 2 (row 47).
+`1` or unset; a passphrase file on a test journal without it exits 2 (row 47). While it holds the
+lease the binary says `lease held` again at the first renewal a minute or more of its clock after
+its last line, so a health check can read a line at most 65 s old; `lease standby` and `lease lost`
+are said on change only (row 48).
 
 - Verify: `check/exchange.sh fetch` (it clones fbx-exchange at its pinned commit, with
   `FBX_EXCHANGE_DEPLOY_KEY` through a short-lived `ssh-agent` when set) and
