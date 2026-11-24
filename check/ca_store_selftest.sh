@@ -46,5 +46,9 @@ for place in "${places[@]}"; do
     fails=$((fails + 1))
   fi
 done
+if found="$(ca_store_files "$work/absent" 2>/dev/null)"; then
+  echo "FAIL a listing that cannot be read passed as clean"
+  fails=$((fails + 1))
+fi
 [ "$fails" = 0 ] || exit 1
-echo "PASS: the CA store matcher names a file at each of ${#places[@]} places and none in a clean listing"
+echo "PASS: the CA store matcher names a file at each of ${#places[@]} places and none in a clean listing, and fails on a listing it cannot read"
