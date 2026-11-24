@@ -25,7 +25,8 @@ with no `setup-*` or cache action, its own Cargo and rustup homes under
   50): the exchange client only `FBX_CUSTODY_CA`; the node client none, as it speaks plain HTTP to
   the node on its own host, so a node URL other than `http` is refused, and it follows no
   redirect, so no RPC body reaches another host (row 51). `check/image_run.sh` also fails when the
-  image's file list holds a CA store file. Verify:
+  image's file list holds a CA store file at any standard place (`check/ca_store.sh`; its
+  selftest `check/ca_store_selftest.sh`: `PASS`). Verify:
   `eval "$(check/bitcoind.sh)" && eval "$(check/exchange.sh)"`, then `check/image_run.sh` (it
   builds the image and runs it against a real regtest node and the test exchange; it needs Docker
   and fails without it): `PASS`, the image says `lease held` and completes a pass with no node page.
