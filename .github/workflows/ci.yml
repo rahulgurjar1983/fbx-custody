@@ -53,6 +53,8 @@ jobs:
         run: check/ci_cleanup_selftest.sh
       - name: the image checks fail, never skip, without Docker (spec 3a-3, deployment need B3, row 50)
         run: check/docker_build_selftest.sh
+      - name: the CA store matcher names a file at every standard place and none in a clean image (spec 3a-3, the image's trust, review round 2)
+        run: check/ca_store_selftest.sh
       - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2
         with:
           tool: cargo-audit@0.22.2,cargo-deny@0.20.2,cargo-hack@0.6.46,cargo-udeps@0.1.61
