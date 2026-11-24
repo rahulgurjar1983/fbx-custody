@@ -16,7 +16,7 @@ test-util = []
 fbx-custody-api = { path = "../fbx-custody-api" }
 fbx-custody-node = { path = "../fbx-custody-node" }
 getrandom = "0.4"
-rustix = { version = "1", default-features = false, features = ["std", "time"] }
+rustix = { version = "1", default-features = false, features = ["process", "std", "time"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }

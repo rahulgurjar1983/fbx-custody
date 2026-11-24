@@ -162,6 +162,25 @@ fn read_file(name: &str, path: &Path, owner_only: bool) -> Result<Vec<u8>, Refus
     std::fs::read(path).map_err(|e| Refused::new(name, format!("{}: {e}", path.display())))
 }
 
+/// Makes the process not dumpable and its core size limit 0, soft and hard, so that no core dump
+/// holds the passphrase, the client key or any other secret it reads (spec 3a-3, review round 1
+/// R2). The binary calls it before it reads any setting.
+///
+/// # Errors
+/// Either call refused, named.
+pub fn no_core_dumps() -> Result<(), Refused> {
+    rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+        .map_err(|e| Refused::new("PR_SET_DUMPABLE", format!("is refused: {e}")))?;
+    rustix::process::setrlimit(
+        rustix::process::Resource::Core,
+        rustix::process::Rlimit {
+            current: Some(0),
+            maximum: Some(0),
+        },
+    )
+    .map_err(|e| Refused::new("RLIMIT_CORE", format!("is refused: {e}")))
+}
+
 /// `FBX_BITCOIN_PILOT`, exactly `1` or unset, and the passphrase file it needs, with its text.
 fn pilot_wallet() -> Result<(bool, Option<PathBuf>, Option<fbx_custody_node::Passphrase>), Refused>
 {

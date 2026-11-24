@@ -11,6 +11,9 @@ use fbx_custody_service::{
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    if let Err(refused) = fbx_custody_service::no_core_dumps() {
+        return refuse(&refused);
+    }
     let settings = match Settings::from_env() {
         Ok(settings) => settings,
         Err(refused) => return refuse(&refused),
