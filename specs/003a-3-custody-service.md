@@ -1617,6 +1617,30 @@ RPC proxy records, with each event, the connection it came on. Wrong build: with
 `pool_idle_timeout(POOL_IDLE)` the call after the quiet reuses an older connection and the test
 is red. Proof: 30 runs in a row green with rustls on.
 
+### The image's trust, review round 2, planned 2026-11-24
+
+Three findings, all accepted by the owner (round 1's redirect fix confirmed).
+
+**U1, every standard CA store place.** The image's file list is matched by one function,
+`ca_store_files` in `check/ca_store.sh`, which `check/image_run.sh` sources. It names any file
+under `etc/ssl/certs/`, `etc/pki/`, `etc/ca-certificates/`, `usr/share/ca-certificates/`,
+`usr/local/share/ca-certificates/`, `usr/share/pki/`, `var/lib/ca-certificates/` or
+`etc/openssl/certs/`, and the files `etc/ssl/cert.pem`, `etc/ssl/ca-bundle.pem`, any
+`etc/ssl/*.pem` and `etc/ca-certificates.conf`. `check/ca_store_selftest.sh` (a CI step beside
+the image checks) feeds it, from a table, a listing with one file at each place and expects each
+named, and a clean listing (directories alone, the binary, `etc/ssl/openssl.cnf`) expecting none.
+
+**U2, the pool test proves a reusable connection first.** Before the quiet,
+`a_connection_idle_past_the_pool_bound_is_not_reused` makes calls, each after a `yield_now`, until
+one goes out on a connection an earlier call used (at most 20 calls; none fails the test), so the
+new connection after the quiet can only be the eviction. `pool_idle_is_below_cores_keep_alive`
+asserts `POOL_IDLE` under Bitcoin Core's 30 s `-rpcservertimeout`. Wrong builds: no
+`pool_idle_timeout` and `POOL_IDLE` of 30 s each turn a test red.
+
+**U3, a stderr read error fails the image test.** The test reads the container's stderr as raw
+bytes to its end, decodes them lossily to look for pages, and fails on a read error instead of
+taking it as the end.
+
 ## 9. Done when
 
 Every test runs the real service library, or the binary where the outcome is a start or an exit,
