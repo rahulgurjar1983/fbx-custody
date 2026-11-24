@@ -105,7 +105,7 @@ DOCKERFILE_PLANTS = {
 }
 
 
-def run_tree(workflow, composite, yaml_suffix, tmp, dockerfile=None):
+def run_tree(workflow, composite, yaml_suffix, tmp, dockerfile=DOCKERFILE_GOOD):
     root = Path(tmp) / "tree"
     if root.exists():
         import shutil
@@ -163,6 +163,10 @@ def main():
             if r.returncode == 0:
                 fails += 1
                 print(f"FAIL {what} is taken")
+        missing = run_tree(GOOD, None, "yml", tmp, None)
+        if missing.returncode == 0 or "Dockerfile" not in missing.stdout + missing.stderr:
+            fails += 1
+            print(f"FAIL a tree with no Dockerfile is taken or not named: {missing.stdout}{missing.stderr}")
         for what, text in DOCKERFILE_PLANTS.items():
             r = run_tree(GOOD, None, "yml", tmp, text)
             if r.returncode == 0:
@@ -170,7 +174,7 @@ def main():
                 print(f"FAIL {what} is taken")
     if fails:
         sys.exit(f"{fails} failed")
-    total = len(PLANTS) + len(COMPOSITE_PLANTS) + len(DOCKERFILE_PLANTS) + 1
+    total = len(PLANTS) + len(COMPOSITE_PLANTS) + len(DOCKERFILE_PLANTS) + 2
     print(f"PASS: the CI job check refuses {total} planted workflows, actions and Dockerfiles and passes two fleet trees and a fetch step with its secret")
 
 
