@@ -1394,6 +1394,20 @@ output line, no argv and no environment of the process), `a_wrong_passphrase_pag
 `the_pilot_flag_makes_no_wallet` (a missing wallet pages and stays missing; an unencrypted one is
 refused).
 
+**B2, a fresh lease line.** Plan 1zb's health check needs a `lease held` line at most 90 s old
+while the lease is held. The lease task prints each change of state as now (`lease held`,
+`lease standby`, `lease lost`), and also `lease held` again at the first renewal held 60 s or more
+of the service's injected clock after the last line it printed; `lease standby` and `lease lost`
+print on change only. With the 5 s tick the line is at most 65 s old while held. The rule is a
+library type, `LeaseLines`, fed each renewal and the lease's clock, so a test drives it with
+`TestClock` and the real exchange, with no sleep. Build or buy: nothing to buy; it is one
+comparison of two clock readings beside the existing change rule. Tests (`tests/service.rs`):
+`a_held_lease_is_said_once_a_minute` (renewals every 5 s of a `TestClock` against the real
+exchange: `lease held` at 0, 60 and 120 s and at no other renewal; a second holder's
+`lease standby` is said once, not again a minute later), and
+`the_binary_says_lease_held_each_minute` (the real binary prints a second `lease held` within 75 s
+of its first, nothing between).
+
 ## 9. Done when
 
 Every test runs the real service library, or the binary where the outcome is a start or an exit,
@@ -1459,6 +1473,7 @@ waits for (section 8) and counts as not done until then.
 | 45 | With 3b's backend in place of the node's: a bump or a cancel reuses a live attempt's nonce, and a `send` at a new nonce is asked for only after a live `not_paid` resolution | `a_new_nonce_waits_for_not_paid` | none here: it runs when 3b's backend and 1m's Rust land |
 | 46 | Every node test runs on a pruned node with `-blockfilterindex` and no `-txindex`. The backend refuses a node without the filter index, and a wallet born before the pruned blocks. Once a block they need is pruned, `origin` and `spenders` are errors naming the call and Core's "Block not available", never an empty answer (pruned while the read waits at the node RPC proxy, after the birth check passed). `origin` refuses a deposit whose block left the chain, also when it leaves while `origin` reads (the node RPC proxy holds `getrawtransaction`) | `a_node_without_a_block_filter_index_is_refused`, `a_wallet_born_before_the_pruned_blocks_is_refused`, `a_pruned_block_is_an_error_for_origin_and_spenders`, `origin_refuses_a_deposit_block_that_left_the_chain` | 5 |
 | 47 | Under `FBX_BITCOIN_PILOT` the binary opens the operator's encrypted wallet, creates none, signs with the passphrase file's text unlocked for one call, and keeps that text out of every output, argv and environment; a wrong passphrase pages and sends nothing; a bad flag or passphrase file exits 2 naming it | `the_pilot_settings_are_refused_naming_them`, `the_pilot_flag_signs_with_the_operators_wallet`, `a_wrong_passphrase_pages_and_sends_nothing`, `the_pilot_flag_makes_no_wallet` | deployment needs (B1) |
+| 48 | While the lease is held the binary says `lease held` at least once a minute of its clock, beside each change of state | `a_held_lease_is_said_once_a_minute`, `the_binary_says_lease_held_each_minute` | deployment needs (B2) |
 
 Verify: `eval "$(check/bitcoind.sh)" && eval "$(check/exchange.sh)"`, then `cargo test --workspace
 --locked > test.log 2>&1 && python3 check/test_inventory.py test.log`: `PASS`, with the service's
