@@ -15,6 +15,12 @@ with no `setup-*` or cache action, its own Cargo and rustup homes under
   four `PASS` lines.
 - Verify: `eval "$(check/anvil.sh)"`, then `check/token_artifact.sh` and
   `cargo test -p fbx-custody-ethereum`.
+- The service's image (`Dockerfile`, spec 3a-3 deployment need B3, row 49) builds on
+  fbx-exchange's digest-pinned Rust and Debian bases, copies only the binary into the run stage
+  and runs as `65532:65532`; it takes every setting and secret at `docker run`. `check/ci_jobs.py`
+  refuses a base or `COPY --from` image without a digest, a last stage running as root, and an
+  `ARG` or `ENV` named like a secret. Verify: `check/docker_build_selftest.sh` and
+  `check/docker_build.sh` (it needs Docker and fails without it): two `PASS` lines.
 - Tests make their regtest nodes under `TEMPDIR_ROOT` (default `/dev/shm`); CI sets it to
   `/dev/shm/fbx-custody-ci`.
 
