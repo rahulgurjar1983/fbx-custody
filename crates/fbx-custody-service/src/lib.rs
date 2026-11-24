@@ -91,6 +91,10 @@ pub struct Settings {
     pub bitcoin_wallet: String,
     /// The wallet's passphrase file, owner-only.
     pub bitcoin_passphrase_file: Option<PathBuf>,
+    /// The passphrase file's text, read once at the start, its one trailing newline dropped.
+    pub bitcoin_passphrase: Option<fbx_custody_node::Passphrase>,
+    /// `FBX_BITCOIN_PILOT`: a test rail's backend runs under the pilot's wallet rules.
+    pub bitcoin_pilot: bool,
     /// The most one attempt may pay the network, in satoshis.
     pub bitcoin_fee_cap: u64,
     /// The Esplora base URLs (mainnet).
@@ -156,6 +160,40 @@ fn read_file(name: &str, path: &Path, owner_only: bool) -> Result<Vec<u8>, Refus
         ));
     }
     std::fs::read(path).map_err(|e| Refused::new(name, format!("{}: {e}", path.display())))
+}
+
+/// `FBX_BITCOIN_PILOT`, exactly `1` or unset, and the passphrase file it needs, with its text.
+fn pilot_wallet() -> Result<(bool, Option<PathBuf>, Option<fbx_custody_node::Passphrase>), Refused>
+{
+    let pilot = match setting("FBX_BITCOIN_PILOT")?.as_deref() {
+        None => false,
+        Some("1") => true,
+        Some(_) => return Err(Refused::new("FBX_BITCOIN_PILOT", "must be 1 or unset")),
+    };
+    let file = setting("FBX_BITCOIN_PASSPHRASE_FILE")?.map(PathBuf::from);
+    let text = match &file {
+        Some(path) => Some(passphrase(path)?),
+        None if pilot => {
+            return Err(Refused::new(
+                "FBX_BITCOIN_PASSPHRASE_FILE",
+                "must be set under FBX_BITCOIN_PILOT",
+            ));
+        }
+        None => None,
+    };
+    Ok((pilot, file, text))
+}
+
+/// The passphrase file's text: owner-only, UTF-8, its one trailing newline dropped, not empty.
+fn passphrase(path: &Path) -> Result<fbx_custody_node::Passphrase, Refused> {
+    let name = "FBX_BITCOIN_PASSPHRASE_FILE";
+    let text = String::from_utf8(read_file(name, path, true)?)
+        .map_err(|_e| Refused::new(name, format!("{} is not UTF-8", path.display())))?;
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+    if text.is_empty() {
+        return Err(Refused::new(name, format!("{} is empty", path.display())));
+    }
+    Ok(fbx_custody_node::Passphrase::new(text.to_owned()))
 }
 
 fn certificates(name: &str, bytes: &[u8]) -> Result<Vec<CertificateDer<'static>>, Refused> {
@@ -272,10 +310,7 @@ impl Settings {
         }
         let bitcoin_rpc_cookie = PathBuf::from(required("FBX_BITCOIN_RPC_COOKIE")?);
         let bitcoin_wallet = required("FBX_BITCOIN_WALLET")?;
-        let bitcoin_passphrase_file = setting("FBX_BITCOIN_PASSPHRASE_FILE")?.map(PathBuf::from);
-        if let Some(path) = &bitcoin_passphrase_file {
-            read_file("FBX_BITCOIN_PASSPHRASE_FILE", path, true)?;
-        }
+        let (bitcoin_pilot, bitcoin_passphrase_file, bitcoin_passphrase) = pilot_wallet()?;
         let bitcoin_fee_cap = whole("FBX_BITCOIN_FEE_CAP", &required("FBX_BITCOIN_FEE_CAP")?)?;
         let explorers = urls("FBX_CUSTODY_EXPLORERS", setting("FBX_CUSTODY_EXPLORERS")?)?;
         let prices = urls("FBX_CUSTODY_PRICES", setting("FBX_CUSTODY_PRICES")?)?;
@@ -294,6 +329,8 @@ impl Settings {
             bitcoin_rpc_cookie,
             bitcoin_wallet,
             bitcoin_passphrase_file,
+            bitcoin_passphrase,
+            bitcoin_pilot,
             bitcoin_fee_cap,
             explorers,
             prices,
@@ -325,6 +362,12 @@ impl Settings {
             return Err(Refused::new(
                 "FBX_CUSTODY_RAILS",
                 format!("{rail:?} is not one of the journal's rails"),
+            ));
+        }
+        if !journal.mainnet && !self.bitcoin_pilot && self.bitcoin_passphrase_file.is_some() {
+            return Err(Refused::new(
+                "FBX_BITCOIN_PASSPHRASE_FILE",
+                "is set on a test journal without FBX_BITCOIN_PILOT",
             ));
         }
         if journal.mainnet {

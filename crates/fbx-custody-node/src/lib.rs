@@ -68,6 +68,7 @@ pub fn chain_network(chain: &str, journal: Journal) -> Option<Network> {
 }
 
 /// The wallet's passphrase, which the backend sends only to open the wallet for one signing call.
+#[derive(Clone)]
 pub struct Passphrase(String);
 
 impl Passphrase {

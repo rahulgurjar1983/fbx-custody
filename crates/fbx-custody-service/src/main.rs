@@ -94,7 +94,8 @@ async fn keep(mut lease: Lease<SystemClock>, exchange: Exchange) {
     }
 }
 
-/// Connects the node for a test journal, reading the cookie file again each time.
+/// Connects the node for a test journal, reading the cookie file again each time; under
+/// `FBX_BITCOIN_PILOT` with the pilot's wallet rules and the passphrase read at the start.
 async fn connect(settings: &Settings) -> Result<BitcoinNode, String> {
     let path = &settings.bitcoin_rpc_cookie;
     let cookie = std::fs::read_to_string(path)
@@ -117,7 +118,14 @@ async fn connect(settings: &Settings) -> Result<BitcoinNode, String> {
         password: password.to_owned(),
         wallet: settings.bitcoin_wallet.clone(),
     };
-    BitcoinNode::connect(rpc).await.map_err(|e| e.to_string())
+    match (&settings.bitcoin_passphrase, settings.bitcoin_pilot) {
+        (Some(passphrase), true) => {
+            BitcoinNode::connect_pilot(rpc, fbx_custody_node::Journal::Test, passphrase.clone())
+                .await
+        }
+        _ => BitcoinNode::connect(rpc).await,
+    }
+    .map_err(|e| e.to_string())
 }
 
 fn refuse(refused: &fbx_custody_service::Refused) -> ExitCode {
