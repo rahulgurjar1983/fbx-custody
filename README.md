@@ -19,7 +19,7 @@ with no `setup-*` or cache action, its own Cargo and rustup homes under
   fbx-exchange's digest-pinned Rust and Debian bases, copies only the binary into the run stage
   and runs as `65532:65532`; it takes every setting and secret at `docker run`. `check/ci_jobs.py`
   refuses a base or `COPY --from` image without a digest, a last stage running as root, and an
-  `ARG` or `ENV` named like a secret. Verify: `check/docker_build_selftest.sh` and
+  `ARG` or `ENV` named like a secret, and fails when the root `Dockerfile` is missing. Verify: `check/docker_build_selftest.sh` and
   `check/docker_build.sh` (it needs Docker and fails without it): two `PASS` lines.
 - Tests make their regtest nodes under `TEMPDIR_ROOT` (default `/dev/shm`); CI sets it to
   `/dev/shm/fbx-custody-ci`.
@@ -125,7 +125,9 @@ starts the reads over, three tries at most, then the minute is skipped with a pa
 sent. The exchange's `difference` is `"0"` through deposits, a coin to an address of no account
 (suspense), a send and a bump; a coin that leaves outside the journal gives `-(amount + fee)` and
 a page. A refusal pages, a `409 lease` drops the lease, and a lost answer is not repeated: the next
-minute takes a new cut (row 24).
+minute takes a new cut. One reconciliation of every asset has 20 s of the service's clock
+(`RECONCILE_BOUND`); past it, it is dropped where it is and nothing more is sent that minute, so the
+passes never wait longer; the second such minute in a row pages (row 24).
 
 For the pilot's certification host (fbx-exchange plan 1zb), `FBX_BITCOIN_PILOT=1` puts a test
 rail under the pilot's wallet rules: the binary opens the operator's encrypted descriptor wallet
@@ -133,10 +135,12 @@ with `connect_pilot`, makes no wallet and no house address, and unlocks the wall
 call at a time. `FBX_BITCOIN_PASSPHRASE_FILE` must then be set, owner-only and not empty; it is
 read once at the start (one trailing newline dropped) and its text is kept in memory only, never in
 argv, the environment or any output line. A wrong passphrase pages and sends nothing. The flag is
-`1` or unset; a passphrase file on a test journal without it exits 2 (row 47). While it holds the
-lease the binary says `lease held` again at the first renewal a minute or more of its clock after
-its last line, so a health check can read a line at most 65 s old; `lease standby` and `lease lost`
-are said on change only (row 48).
+`1` or unset; a passphrase file on a test journal without it exits 2, and so does the flag on a
+mainnet journal, before any node or lease call. Before it reads any setting the binary makes itself
+not dumpable and sets its core size limit to 0, so no core dump holds a secret (row 47). While it
+holds the lease the binary says `lease held` again 45 s of its clock after its last line, on its own
+timer and only while the shared lease state holds the lease, so two lines are at most 50 s apart;
+`lease standby` and `lease lost` are said on change only (row 48).
 
 - Verify: `check/exchange.sh fetch` (it clones fbx-exchange at its pinned commit, with
   `FBX_EXCHANGE_DEPLOY_KEY` through a short-lived `ssh-agent` when set) and
