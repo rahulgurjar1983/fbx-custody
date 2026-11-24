@@ -4,10 +4,11 @@ use std::str::FromStr;
 
 use bitcoin::{Amount, BlockHash};
 use fbx_custody_api::{Cursor, Custody, CustodyError, Deposit, Network};
-use fbx_custody_node::{Journal, chain_network};
+use fbx_custody_node::{BitcoinNode, Journal, POOL_IDLE, chain_network};
 use serde_json::{Value, json};
 
 mod common;
+use common::proxy::Proxy;
 use common::{Chain, account};
 
 fn amounts(deposits: &[Deposit]) -> Vec<(String, u64, u32)> {
@@ -294,4 +295,33 @@ fn refuses_a_chain_other_than_regtest_and_testnet4() {
     for other in ["main", "test", "signet", "", "REGTEST"] {
         assert_eq!(chain_network(other, Journal::Test), None, "{other}");
     }
+}
+
+/// The one node test that waits in real time: the pool's idle bound runs on the HTTP client's own
+/// `Instant`, which no test clock moves, so the only honest proof is a quiet of [`POOL_IDLE`] and a
+/// second. Bitcoin Core closes a connection idle for 30 s (`custody-s4r1-spike-idle.txt`); a call
+/// after a quiet longer than [`POOL_IDLE`] must not go out on the old connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_idle_past_the_pool_bound_is_not_reused() {
+    let chain = Chain::start();
+    chain.backend().await;
+    let proxy = Proxy::start(&chain.node.rpc_url()).await;
+    let custody = BitcoinNode::connect(chain.rpc_at(&proxy.url, "fbx"))
+        .await
+        .expect("the backend connects through the proxy");
+    custody.tip().await.expect("a tip");
+    let open = proxy.connections();
+    custody.tip().await.expect("a tip right after");
+    assert_eq!(
+        proxy.connections(),
+        open,
+        "a call right after another reuses its connection"
+    );
+    tokio::time::sleep(POOL_IDLE + std::time::Duration::from_secs(1)).await;
+    custody.tip().await.expect("a tip after the quiet");
+    assert_eq!(
+        proxy.connections(),
+        open + 1,
+        "a call after a quiet past POOL_IDLE opens a new connection"
+    );
 }

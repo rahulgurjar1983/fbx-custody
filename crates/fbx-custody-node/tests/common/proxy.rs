@@ -42,6 +42,7 @@ struct State {
     dropped: BTreeSet<String>,
     lost: BTreeSet<String>,
     incomplete: BTreeSet<String>,
+    connections: usize,
 }
 
 #[derive(Default)]
@@ -120,6 +121,7 @@ impl Proxy {
                 let Ok((stream, _)) = listener.accept().await else {
                     return;
                 };
+                serving.state.lock().expect("the proxy state").connections += 1;
                 tokio::spawn(serve(
                     stream,
                     target.clone(),
@@ -202,6 +204,15 @@ impl Proxy {
             method,
             step,
         )
+    }
+
+    /// The TCP connections it has accepted.
+    pub fn connections(&self) -> usize {
+        self.shared
+            .state
+            .lock()
+            .expect("the proxy state")
+            .connections
     }
 
     pub fn events(&self) -> Vec<Event> {
