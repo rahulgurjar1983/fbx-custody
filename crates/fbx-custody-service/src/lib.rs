@@ -1981,6 +1981,46 @@ pub enum Renewal {
     Superseded,
 }
 
+/// How long a held lease goes without its line before `lease held` is said again (plan 1zb's
+/// health check wants one at most 90 s old).
+pub const HELD_LINE_EVERY: Duration = Duration::from_mins(1);
+
+/// The lease task's standard output: each change of state, and `lease held` again at the first
+/// renewal held [`HELD_LINE_EVERY`] or more after the last line said.
+#[derive(Debug, Clone, Default)]
+pub struct LeaseLines {
+    said: Option<&'static str>,
+    at: Duration,
+}
+
+impl LeaseLines {
+    /// Nothing said yet.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            said: None,
+            at: Duration::ZERO,
+        }
+    }
+
+    /// The line to say for `renewal`, made at `now` on the lease's clock, if any.
+    pub fn line(&mut self, renewal: &Renewal, now: Duration) -> Option<&'static str> {
+        let state = match renewal {
+            Renewal::Taken { .. } => "lease held",
+            Renewal::Standby => "lease standby",
+            Renewal::Late | Renewal::Failed(_) | Renewal::Superseded => "lease lost",
+        };
+        let again = matches!(renewal, Renewal::Taken { .. })
+            && now.saturating_sub(self.at) >= HELD_LINE_EVERY;
+        if self.said == Some(state) && !again {
+            return None;
+        }
+        self.said = Some(state);
+        self.at = now;
+        Some(state)
+    }
+}
+
 /// The caller side of the custody lease (spec 1o section 4; spec 3a-3 section 4).
 ///
 /// A clone shares the one lease: the task that renews it and each pass that reads it see the

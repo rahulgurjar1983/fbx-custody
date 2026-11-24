@@ -5,7 +5,8 @@ use std::process::ExitCode;
 use fbx_custody_node::{BitcoinNode, Rpc};
 use fbx_custody_service::pass::{Page, Rail, Service};
 use fbx_custody_service::{
-    EXIT_REFUSED, Exchange, FIRST_CALL_BOUND, Holder, Lease, Renewal, Settings, SystemClock, TICK,
+    EXIT_REFUSED, Exchange, FIRST_CALL_BOUND, Holder, Lease, LeaseLines, Settings, SystemClock,
+    TICK,
 };
 
 #[tokio::main]
@@ -77,18 +78,14 @@ async fn main() -> ExitCode {
     }
 }
 
-/// The lease task: a renewal every tick, whatever the passes do, saying each change of state.
+/// The lease task: a renewal every tick, whatever the passes do, saying each change of state and
+/// `lease held` again once a minute while held.
 async fn keep(mut lease: Lease<SystemClock>, exchange: Exchange) {
-    let mut said = "";
+    let mut lines = LeaseLines::new();
     loop {
-        let state = match lease.renew(&exchange).await {
-            Renewal::Taken { .. } => "lease held",
-            Renewal::Standby => "lease standby",
-            Renewal::Late | Renewal::Failed(_) | Renewal::Superseded => "lease lost",
-        };
-        if state != said {
-            println!("{state}");
-            said = state;
+        let renewal = lease.renew(&exchange).await;
+        if let Some(line) = lines.line(&renewal, lease.now()) {
+            println!("{line}");
         }
         tokio::time::sleep(TICK).await;
     }
