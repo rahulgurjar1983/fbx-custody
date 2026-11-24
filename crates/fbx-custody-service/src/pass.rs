@@ -1,9 +1,10 @@
 //! The pass over each rail (spec 3a-3 section 6) on a test journal.
 //!
 //! Removals of deposits, addresses, deposits and the cursor, withdrawals through the points of
-//! 6d, and `pending`, each step under the tip rule where it writes from chain reads.
+//! 6d, and `pending`, each step under the tip rule where it writes from chain reads; and the
+//! reconciliation of 6f once a minute.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ use fbx_custody_api::{
 
 use crate::{
     Attempt, CallError, Clock, Disposition, Exchange, Fenced, Gate, Landing, Learned, Lease,
-    Proven, Recorded, Renewal, Reversal, Verdict, Watch, Withdrawal,
+    Proven, Reading, Recorded, Renewal, Reversal, Verdict, Watch, Watched, Withdrawal,
 };
 
 /// Confirmations that make a block final (spec 3, "Finality").
@@ -40,6 +41,12 @@ pub const RPC_BOUND: Duration = fbx_custody_node::RPC_BOUND;
 /// Blocks an attempt may stay unconfirmed before it is bumped (spec 3a-3 section 6d,
 /// "Patience").
 pub const PATIENCE_BLOCKS: u64 = 6;
+
+/// How often the service reconciles each asset, on its clock (spec 3a-3 section 6f).
+pub const RECONCILE_EVERY: Duration = Duration::from_mins(1);
+
+/// The tries of a reconciliation's reads on a moving tip before the minute is skipped (6f).
+pub const RECONCILE_TRIES: u32 = 3;
 
 /// What the service remembers of a journaled attempt's broadcasts, in memory only: a start
 /// begins again at nothing (6d, "Giving up after refusals").
@@ -87,6 +94,8 @@ pub enum Step {
     Withdrawals,
     /// `pending`.
     Pending,
+    /// The reconciliation (6f).
+    Reconciliation,
 }
 
 /// A point of 6d's table after which a test can end the pass, as a kill there leaves it: the
@@ -155,6 +164,21 @@ pub struct Report {
     pub pending: Vec<Pending>,
 }
 
+/// What one asset's reconciliation did (6f).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reconciliation {
+    /// The asset, as the rail ids name it before `/`.
+    pub asset: String,
+    /// How it ended: `Clean` once the exchange answered.
+    pub end: End,
+    /// What it sent to `reconcile`, if it got that far.
+    pub reading: Option<Reading>,
+    /// The exchange's difference, when it answered.
+    pub difference: Option<i128>,
+    /// The pages it raised.
+    pub pages: Vec<Page>,
+}
+
 /// One rail the service runs, with its backend.
 #[derive(Debug)]
 pub struct Rail<B> {
@@ -178,6 +202,7 @@ pub struct Service<C, B> {
     stuck: HashMap<(u64, u32), u64>,
     refusals: HashMap<(String, Step), String>,
     stop: Option<Point>,
+    reconciled_at: Option<Duration>,
 }
 
 impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
@@ -200,6 +225,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
             stuck: HashMap::new(),
             refusals: HashMap::new(),
             stop: None,
+            reconciled_at: None,
         }
     }
 
@@ -265,6 +291,367 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
             reports.push(report);
         }
         reports
+    }
+}
+
+impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
+    /// The reconciliation, when the lease is held and none started in the last
+    /// [`RECONCILE_EVERY`] of the service's clock; the first call runs it.
+    pub async fn reconcile_due(&mut self) -> Vec<Reconciliation> {
+        if self.lease.holding().is_none() {
+            return Vec::new();
+        }
+        let now = self.lease.now();
+        if self
+            .reconciled_at
+            .is_some_and(|at| now.saturating_sub(at) < RECONCILE_EVERY)
+        {
+            return Vec::new();
+        }
+        self.reconciled_at = Some(now);
+        self.reconcile().await
+    }
+
+    /// One reconciliation per asset of the rails, now (6f).
+    pub async fn reconcile(&mut self) -> Vec<Reconciliation> {
+        let mut assets: BTreeMap<String, Vec<&Rail<B>>> = BTreeMap::new();
+        for rail in &self.rails {
+            let asset = rail.id.split('/').next().unwrap_or_default().to_owned();
+            assets.entry(asset).or_default().push(rail);
+        }
+        let mut out = Vec::with_capacity(assets.len());
+        for (asset, rails) in assets {
+            let named = rails
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut one = Reconciler {
+                exchange: &self.exchange,
+                lease: &mut self.lease,
+                asset,
+                named,
+                rails,
+                token: 0,
+                pages: Vec::new(),
+                reading: None,
+                difference: None,
+            };
+            let end = match one.steps().await {
+                Ok(()) => End::Clean,
+                Err(end) => end,
+            };
+            out.push(Reconciliation {
+                asset: one.asset,
+                end,
+                reading: one.reading,
+                difference: one.difference,
+                pages: one.pages,
+            });
+        }
+        out
+    }
+}
+
+/// One asset's reconciliation in hand.
+struct Reconciler<'a, C, B> {
+    exchange: &'a Exchange,
+    lease: &'a mut Lease<C>,
+    asset: String,
+    named: String,
+    rails: Vec<&'a Rail<B>>,
+    token: i64,
+    pages: Vec<Page>,
+    reading: Option<Reading>,
+    difference: Option<i128>,
+}
+
+/// A journaled withdrawal with its attempts as the backend restores them and the final ones.
+type Finals<'w> = (&'w Watched, Vec<Signed>, Vec<(u32, Status)>);
+
+/// One rail's chain reads under one tip: the feed, `H`, `balance(H)`, and each journaled
+/// withdrawal's attempts with the final ones among them.
+struct RailRead<'w> {
+    still: bool,
+    batch: Vec<fbx_custody_api::Deposit>,
+    at: BlockRef,
+    held: u64,
+    finals: Vec<Finals<'w>>,
+}
+
+impl<C: Clock, B: CustodyWrite + Sync> Reconciler<'_, C, B> {
+    fn page(&mut self, cause: &str, detail: impl Into<String>) {
+        self.pages.push(Page {
+            rail: self.named.clone(),
+            cause: cause.to_owned(),
+            detail: detail.into(),
+        });
+    }
+
+    fn fenced(&self) -> Result<Fenced, End> {
+        match self.lease.holding() {
+            Some(held) if held.token == self.token => Ok(Fenced {
+                holder: self.lease.holder(),
+                token: self.token,
+            }),
+            _ => Err(End::NotHolding),
+        }
+    }
+
+    fn exchange_failed(&mut self, error: &CallError) -> End {
+        if error.is(409, "lease") {
+            self.lease.drop_lease();
+            return End::LeaseLost;
+        }
+        let cause = if error.is(409, "refused") {
+            "refused"
+        } else {
+            "exchange"
+        };
+        let detail = format!("{:?}: {error}", Step::Reconciliation);
+        self.page(cause, detail.clone());
+        End::Failed {
+            step: Step::Reconciliation,
+            detail,
+        }
+    }
+
+    fn node_failed(&mut self, error: &CustodyError) -> End {
+        let detail = format!("{:?}: {error}", Step::Reconciliation);
+        self.page("node", detail.clone());
+        End::Failed {
+            step: Step::Reconciliation,
+            detail,
+        }
+    }
+
+    async fn steps(&mut self) -> Result<(), End> {
+        self.token = self.lease.holding().ok_or(End::NotHolding)?.token;
+        for _ in 0..RECONCILE_TRIES {
+            let mut journal = Vec::with_capacity(self.rails.len());
+            for rail in self.rails.clone() {
+                let watch = match self.exchange.watch(&rail.id, self.lease.bound()).await {
+                    Ok(watch) => watch,
+                    Err(e) => return Err(self.exchange_failed(&e)),
+                };
+                let cursor = match self.exchange.cursors(&rail.id, self.lease.bound()).await {
+                    Ok(cursor) => cursor,
+                    Err(e) => return Err(self.exchange_failed(&e)),
+                };
+                journal.push((rail, watch, cursor));
+            }
+            let fenced = self.fenced()?;
+            let cut = match self
+                .exchange
+                .cut(fenced, &self.asset, self.lease.bound())
+                .await
+            {
+                Ok(cut) => cut,
+                Err(e) => return Err(self.exchange_failed(&e)),
+            };
+            let mut reading = Reading {
+                heights: Vec::new(),
+                holdings: 0,
+                final_unjournaled_in: Vec::new(),
+                final_unjournaled_out: Vec::new(),
+            };
+            let mut moved = false;
+            for (rail, watch, cursor) in &journal {
+                if !self
+                    .read(rail, watch, cursor.as_ref(), &mut reading)
+                    .await?
+                {
+                    moved = true;
+                    break;
+                }
+            }
+            if moved {
+                continue;
+            }
+            reading.heights.sort_by(|a, b| a.0.cmp(&b.0));
+            reading
+                .final_unjournaled_in
+                .sort_by_cached_key(crate::identity_text);
+            reading.final_unjournaled_out.sort_unstable();
+            self.reading = Some(reading.clone());
+            let fenced = self.fenced()?;
+            return match self
+                .exchange
+                .reconcile(fenced, &self.asset, cut.at, &reading, self.lease.bound())
+                .await
+            {
+                Ok((_, difference)) => {
+                    self.difference = Some(difference);
+                    if difference != 0 {
+                        self.page(
+                            "reconciliation",
+                            format!(
+                                "{} difference {difference} at cut {:032x}:{}: holdings {}, owed {}, {} final in, {} final out",
+                                self.asset,
+                                cut.at.generation.0,
+                                cut.at.seq,
+                                reading.holdings,
+                                cut.owed,
+                                reading.final_unjournaled_in.len(),
+                                reading.final_unjournaled_out.len()
+                            ),
+                        );
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(self.exchange_failed(&e)),
+            };
+        }
+        self.page(
+            "reconciliation",
+            format!(
+                "{}: the tip moved during each of {RECONCILE_TRIES} tries; this minute is skipped",
+                self.asset
+            ),
+        );
+        Err(End::TipMoved(Step::Reconciliation))
+    }
+
+    /// One rail's reads between two tips, added to `reading`; false when the tip moved, and then
+    /// nothing is added.
+    async fn read(
+        &mut self,
+        rail: &Rail<B>,
+        watch: &Watch,
+        cursor: Option<&BlockRef>,
+        reading: &mut Reading,
+    ) -> Result<bool, End> {
+        let backend = &rail.backend;
+        let after = cursor.map(|block| Cursor::new(format!("{}:{}", block.height, block.hash)));
+        let reads = async {
+            let before = backend.tip().await?;
+            let (batch, next) = backend.deposits(after.as_ref()).await?;
+            let at = block_of(&next)?;
+            let held = backend.balance(at.height).await?;
+            let mut finals = Vec::new();
+            for watched in &watch.withdrawals {
+                if watched.attempts.is_empty() {
+                    continue;
+                }
+                let signed = watched
+                    .attempts
+                    .iter()
+                    .map(|a| {
+                        backend.restore(
+                            &watched.id.to_string(),
+                            a.attempt,
+                            a.kind,
+                            &a.tx,
+                            a.network_fee,
+                            a.change,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let final_ones = backend.attempts_final(&signed).await?;
+                finals.push((watched, signed, final_ones));
+            }
+            let still = before == backend.tip().await?;
+            Ok::<_, CustodyError>(RailRead {
+                still,
+                batch,
+                at,
+                held,
+                finals,
+            })
+        };
+        let read = match reads.await {
+            Ok(read) => read,
+            Err(e) => return Err(self.node_failed(&e)),
+        };
+        if !read.still {
+            return Ok(false);
+        }
+        let own: HashSet<&str> = watch
+            .withdrawals
+            .iter()
+            .flat_map(|w| w.attempts.iter().map(|a| a.txid.as_str()))
+            .collect();
+        let house = if read
+            .batch
+            .iter()
+            .any(|d| own.contains(d.identity.txid.as_str()))
+        {
+            match backend.house().await {
+                Ok(house) => Some(house),
+                Err(e) => return Err(self.node_failed(&e)),
+            }
+        } else {
+            None
+        };
+        for deposit in read.batch {
+            let mine = own.contains(deposit.identity.txid.as_str())
+                && house.as_ref() == Some(&deposit.identity.to);
+            let json = crate::identity_json(&deposit.identity);
+            let disposed = watch
+                .dispositions
+                .iter()
+                .any(|d| d.live && d.identity == json);
+            if !mine && !disposed {
+                reading.final_unjournaled_in.push(deposit.identity);
+            }
+        }
+        self.outs(backend, read.finals, read.at.height, reading)?;
+        reading.heights.push((rail.id.clone(), read.at));
+        reading.holdings = match reading.holdings.checked_add(read.held) {
+            Some(total) => total,
+            None => {
+                return Err(self.node_failed(&CustodyError::Decode {
+                    method: "balance",
+                    detail: "the asset's holdings do not fit".to_owned(),
+                }));
+            }
+        };
+        Ok(true)
+    }
+
+    /// Each final attempt with no live completion or paid-twice record, a cancel only while its
+    /// withdrawal has no live failure, with what left the holdings: its payment and fee, or a
+    /// cancel's fee.
+    fn outs(
+        &mut self,
+        backend: &B,
+        finals: Vec<Finals<'_>>,
+        height: u64,
+        reading: &mut Reading,
+    ) -> Result<(), End> {
+        for (watched, signed, final_ones) in finals {
+            for (attempt, status) in final_ones {
+                let Status::Final { block, .. } = status else {
+                    continue;
+                };
+                if block.height > height
+                    || watched
+                        .outcomes
+                        .iter()
+                        .any(|o| o.live && o.attempt == attempt)
+                {
+                    continue;
+                }
+                let Some(one) = signed.iter().find(|s| s.attempt == attempt) else {
+                    continue;
+                };
+                let amount = if one.kind == AttemptKind::Cancel {
+                    if watched.failures.iter().any(|f| f.live) {
+                        continue;
+                    }
+                    one.fee
+                } else {
+                    match backend.payment(one) {
+                        Ok((_, paid)) => paid.saturating_add(one.fee),
+                        Err(e) => return Err(self.node_failed(&e)),
+                    }
+                };
+                reading
+                    .final_unjournaled_out
+                    .push((watched.id, attempt, amount));
+            }
+        }
+        Ok(())
     }
 }
 

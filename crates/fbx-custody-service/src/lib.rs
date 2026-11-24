@@ -1715,6 +1715,137 @@ impl Exchange {
     }
 }
 
+/// A cut's answer: W, the journal's head at the call, and what the journal owed there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cut {
+    /// W.
+    pub at: Position,
+    /// What the journal owed in the asset at W, U + S + H + F; below zero when the house's
+    /// network fees pass what the asset's other ledgers hold.
+    pub owed: i128,
+}
+
+/// What a reconciliation read on chain, as `reconcile` sends it (spec 3a-3 section 6f).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reading {
+    /// Each rail of the asset with the final block `H` its holdings were read at, by rail.
+    pub heights: Vec<(String, BlockRef)>,
+    /// The sum of each rail's `balance(H)`, in base units.
+    pub holdings: u64,
+    /// Final deposits with no live disposition, by canonical identity JSON.
+    pub final_unjournaled_in: Vec<fbx_custody_api::Identity>,
+    /// Final attempts with no live completion: `(id, attempt, amount)`, by id then attempt.
+    pub final_unjournaled_out: Vec<(u64, u32, u64)>,
+}
+
+#[derive(Deserialize)]
+struct CutBody {
+    cut: PositionBody,
+    owed: String,
+}
+
+#[derive(Deserialize)]
+struct ReconcileBody {
+    position: PositionBody,
+    first: bool,
+    difference: String,
+}
+
+fn signed(what: &str, text: &str) -> Result<i128, CallError> {
+    text.parse()
+        .map_err(|_e| CallError::Decode(format!("{what} {text:?} is not a signed amount")))
+}
+
+/// The canonical JSON of an identity: its keys sorted, no spaces, as the exchange orders them.
+#[must_use]
+pub fn identity_text(identity: &fbx_custody_api::Identity) -> String {
+    identity_json(identity).to_string()
+}
+
+impl Exchange {
+    /// `POST cut {asset}`: W and what the journal owed there; it replaces any cut outstanding.
+    ///
+    /// # Errors
+    /// As [`Exchange::address`].
+    pub async fn cut(
+        &self,
+        fenced: Fenced,
+        asset: &str,
+        bound: Duration,
+    ) -> Result<Cut, CallError> {
+        let body: CutBody = decode(
+            self.write(
+                "/internal/v1/cut",
+                fenced,
+                serde_json::json!({"asset": asset}),
+                bound,
+            )
+            .await?,
+        )?;
+        Ok(Cut {
+            at: Position {
+                generation: Generation::parse(&body.cut.generation)?,
+                seq: body.cut.seq,
+            },
+            owed: signed("owed", &body.owed)?,
+        })
+    }
+
+    /// `POST reconcile`: the reading at the outstanding cut `cut`, and the exchange's
+    /// `difference`. A second call for one cut is refused (`no_cut`), so a lost answer is not
+    /// repeated.
+    ///
+    /// # Errors
+    /// As [`Exchange::address`].
+    pub async fn reconcile(
+        &self,
+        fenced: Fenced,
+        asset: &str,
+        cut: Position,
+        reading: &Reading,
+        bound: Duration,
+    ) -> Result<(Written, i128), CallError> {
+        let body = serde_json::json!({
+            "asset": asset,
+            "cut": {"gen": format!("{:032x}", cut.generation.0), "seq": cut.seq},
+            "heights": reading
+                .heights
+                .iter()
+                .map(|(rail, block)| serde_json::json!({"block": block_json(block), "rail": rail}))
+                .collect::<Vec<_>>(),
+            "holdings": reading.holdings.to_string(),
+            "final_unjournaled_in": reading
+                .final_unjournaled_in
+                .iter()
+                .map(identity_json)
+                .collect::<Vec<_>>(),
+            "final_unjournaled_out": reading
+                .final_unjournaled_out
+                .iter()
+                .map(|(id, attempt, amount)| serde_json::json!({
+                    "amount": amount.to_string(),
+                    "attempt": attempt,
+                    "id": id,
+                }))
+                .collect::<Vec<_>>(),
+            "foreign": [],
+        });
+        let body: ReconcileBody = decode(
+            self.write("/internal/v1/reconcile", fenced, body, bound)
+                .await?,
+        )?;
+        let difference = signed("difference", &body.difference)?;
+        Ok((
+            WrittenBody {
+                position: body.position,
+                first: body.first,
+            }
+            .written()?,
+            difference,
+        ))
+    }
+}
+
 /// A monotonic clock, injected so that a test can move it (spec 3a-3 section 4).
 pub trait Clock: Send + Sync {
     /// The time since the clock's own origin.
@@ -1860,6 +1991,11 @@ impl<C: Clock> Lease<C> {
     pub fn holding(&self) -> Option<Held> {
         let now = self.clock.now();
         self.state().held.filter(|held| now < held.deadline)
+    }
+
+    /// The service's clock now.
+    pub fn now(&self) -> Duration {
+        self.clock.now()
     }
 
     /// The lease left now: the deadline held less the clock; `None` while none is held.

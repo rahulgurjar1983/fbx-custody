@@ -68,6 +68,11 @@ async fn main() -> ExitCode {
                 eprintln!("{page}");
             }
         }
+        for reconciliation in service.reconcile_due().await {
+            for page in reconciliation.pages {
+                eprintln!("{page}");
+            }
+        }
         tokio::time::sleep(TICK).await;
     }
 }
