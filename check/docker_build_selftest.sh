@@ -5,7 +5,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/bin" "$work/fake"
-for t in bash tar grep mktemp od tr cat dirname wc; do
+for t in bash tar grep mktemp od tr tail rm wc dirname; do
   ln -s "$(command -v "$t")" "$work/bin/$t"
 done
 fails=0

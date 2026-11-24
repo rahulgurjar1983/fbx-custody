@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-for t in docker tar grep mktemp od tr; do
+for t in docker tar grep mktemp od tr tail rm wc dirname; do
   command -v "$t" >/dev/null || { echo "FAIL: $t is required" >&2; exit 1; }
 done
 docker info >/dev/null 2>&1 || { echo "FAIL: the docker daemon does not answer: the image cannot be built" >&2; exit 1; }
