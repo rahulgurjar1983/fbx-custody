@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use common::{Pki, REGTEST, Server, env, owner_file};
 use fbx_custody_service::TICK;
-use tokio::io::AsyncBufReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 use tokio::process::Command;
 
 const RAIL: &str = "BTC/bitcoin-regtest";
@@ -30,6 +30,40 @@ impl Drop for Container {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+    }
+}
+
+/// A stream's raw bytes, gathered as they come by a task that ends at the stream's end, or with
+/// its read error.
+struct Gathered {
+    bytes: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    reader: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+impl Gathered {
+    fn start(mut stream: impl tokio::io::AsyncRead + Unpin + Send + 'static) -> Self {
+        let bytes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let written = std::sync::Arc::clone(&bytes);
+        let reader = tokio::spawn(async move {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match stream.read(&mut chunk).await? {
+                    0 => return Ok(()),
+                    n => written
+                        .lock()
+                        .expect("the bytes")
+                        .extend_from_slice(&chunk[..n]),
+                }
+            }
+        });
+        Self { bytes, reader }
+    }
+
+    fn lines(&self) -> Vec<String> {
+        String::from_utf8_lossy(&self.bytes.lock().expect("the bytes"))
+            .lines()
+            .map(str::to_owned)
+            .collect()
     }
 }
 
@@ -105,23 +139,15 @@ async fn the_image_holds_the_lease_and_passes() {
         .spawn()
         .expect("docker runs the image");
     let mut stdout = tokio::io::BufReader::new(child.stdout.take().expect("stdout")).lines();
-    let stderr = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let mut err = tokio::io::BufReader::new(child.stderr.take().expect("stderr")).lines();
-    let written = std::sync::Arc::clone(&stderr);
-    let reader = tokio::spawn(async move {
-        while let Ok(Some(line)) = err.next_line().await {
-            written.lock().expect("the stderr lines").push(line);
-        }
-    });
-    let errors = || stderr.lock().expect("the stderr lines").clone();
+    let mut stderr = Gathered::start(child.stderr.take().expect("stderr"));
     let first = tokio::time::timeout(Duration::from_mins(1), stdout.next_line())
         .await
-        .unwrap_or_else(|_| panic!("no line within a minute; stderr: {:?}", errors()));
+        .unwrap_or_else(|_| panic!("no line within a minute; stderr: {:?}", stderr.lines()));
     assert_eq!(
         first.expect("stdout reads").as_deref(),
         Some("lease held"),
         "the image holds the lease; stderr: {:?}",
-        errors()
+        stderr.lines()
     );
     let address = common::poll(
         "the address a pass of the image journals",
@@ -137,16 +163,18 @@ async fn the_image_holds_the_lease_and_passes() {
         .await
         .expect("docker kill runs");
     assert!(killed.success(), "the container stops: {killed}");
-    tokio::time::timeout(Duration::from_secs(30), reader)
+    tokio::time::timeout(Duration::from_secs(30), &mut stderr.reader)
         .await
         .expect("the stderr stream ends once the container stops")
-        .expect("the stderr reader");
+        .expect("the stderr reader")
+        .expect("stderr reads to its end with no error");
     tokio::time::timeout(Duration::from_secs(30), child.wait())
         .await
         .expect("docker run ends once the container stops")
         .expect("an exit status");
     let node = format!("page rail={RAIL} cause=node ");
-    let pages: Vec<String> = errors()
+    let pages: Vec<String> = stderr
+        .lines()
         .into_iter()
         .filter(|l| l.starts_with(&node))
         .collect();
