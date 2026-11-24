@@ -1289,6 +1289,76 @@ add_inputs false locked coin", "rust bitcoin crate consensus deserialize transac
 funds preset inputs itself (the spike above), and `bitcoin` 0.32's `consensus::deserialize` and
 `Transaction::compute_txid` decode a journaled transaction; nothing is hand-rolled.
 
+### Slice 4 plan, measured 2026-11-24
+
+**The pin stays** at fbx-exchange `b43308851f279b8b2454e571bca50d306b1fc6b3`: it routes `cut` and
+`reconcile` (`crates/fbx-api/src/internal.rs:142`, `:154`).
+
+**What that commit answers**, spiked on 2026-11-24 with a throwaway test against the built binary
+on a regtest-rail journal and Bitcoin Core 30.2 (`custody-s4-spike.txt`, its source
+`custody-s4-spike.rs`; not committed):
+
+| Call | Answer |
+|---|---|
+| `POST cut {holder, token, asset}` | 200 `{cut: {generation, seq}, owed}`, `owed` a signed decimal string; another token 409 `lease`; a second `cut` replaces the first |
+| `POST reconcile {holder, token, asset, cut: {gen, seq}, heights: [{block: {hash, height}, rail}], holdings, final_unjournaled_in, final_unjournaled_out: [{amount, attempt, id}], foreign}` | 200 `{position, first, difference}`; note `cut` is sent as `{gen, seq}` though `cut` answers `{generation, seq}` |
+| `reconcile` again on the same cut, or with no cut | 409 `refused`, "no_cut: no cut is outstanding for the asset" |
+| `reconcile` naming a cut a second `cut` replaced | 409 `refused`, "a cut other than the asset's outstanding one" |
+| a final deposit not yet credited, listed in `final_unjournaled_in` | `"0"`; once credited, `"0"` with the list empty |
+| a coin to a wallet address of no account | the pass credits it to suspense (`kind` `suspense`); `"0"` |
+| a send in the mempool | `"0"`: `balance(H)` counts blocks at or below `H` only |
+| that send final and not yet completed, listed with `amount` = what it pays + its `network_fee` | `"0"`; with `amount` alone `"-282"` (its fee); left out `"-100282"` |
+| that send completed | `"0"`; listed again, `"100282"` |
+| a coin the wallet spends outside the journal (`sendtoaddress` of the service's wallet, 30,000 + a fee of 1,410) | `"-31410"`; on a test journal the next passes still run (no pause) |
+| the send's own change to the house address | in the deposit feed with no disposition; `"0"` only when it is left out of `final_unjournaled_in` |
+
+So row 24's "a coin outside any address" is measured: a coin to an address of no account is
+credited to suspense and keeps `"0"`; the difference comes from a coin that leaves outside the
+journal. Row 24 says so now.
+
+**What slice 4 builds**, in `crates/fbx-custody-service`:
+
+- **The calls** `cut` and `reconcile` in the client, each bounded as section 4 says.
+- **`Service::reconcile`**, one reconciliation per asset of the rails it runs (the rail id's part
+  before `/`), in 6f's order: per rail `watch` and `cursors`; `POST cut`; per rail, between two
+  `tip()` reads, `deposits(cursor)` (its next cursor's block is `H`), `balance(H)` and
+  `attempts_final` of every journaled withdrawal's attempts. A moved tip starts the reads over from
+  `watch`, three tries at most; then the minute is skipped with a page (`cause=reconciliation`),
+  and nothing is sent. Then `POST reconcile`: `heights` the block `H` of every rail, by rail;
+  `holdings` the sum of `balance(H)`; `final_unjournaled_in` the feed's deposits with no live
+  disposition, own change left out (6c point 2), by canonical identity JSON; `final_unjournaled_out`
+  each `Final` attempt with no live completion or paid-twice record, a cancel only while its
+  withdrawal has no live failure, by `id` then `attempt`, with `amount` what it pays (`payment`) plus
+  its `network_fee` for a send or a bump and its `network_fee` for a cancel (1c section 4, "Money
+  moves"); `foreign` empty. A difference other than `"0"` pages with the figures; a refusal pages; a
+  409 `lease` drops the lease; a lost answer is not repeated. It returns, per asset, a
+  `Reconciliation`: how it ended, what it sent, and the exchange's `difference`.
+- **Once a minute**: `Service::reconcile_due` runs `reconcile` when no reconciliation started in
+  the last 60 s of the injected clock (the first call runs it). The binary calls it after each
+  tick's passes and prints its pages.
+- **No other custody write between**: the passes and the reconciliation run one after the other in
+  one task; the lease task writes only the lease.
+
+**Tests** (`tests/reconciliation.rs`, required in CI), each against the real exchange and node, the
+figures read from the journal's own `reconciliation` records (`public.journal`'s lines):
+`reconciliation_differences` (row 24: `"0"` on an empty wallet, after a deposit, with a deposit
+final and not yet credited listed in `final_unjournaled_in`, after a coin to an address of no
+account; `"-(amount + fee)"` and one page after a coin spent outside the journal);
+`reconciliation_is_zero_through_a_send_and_a_bump` (row 24: `"0"` with the send in the mempool,
+final and not completed with its out entry, completed; the same for a bump);
+`a_moving_tip_starts_reconciliation_over` (the node RPC proxy holds `listsinceblock`, a block is
+mined, the read goes on: a second try sends `"0"`; three such moves: no `reconcile` call, one
+page); `a_lost_reconcile_answer_is_not_repeated` (the exchange proxy loses the answer: one record,
+and the next call takes a new cut); `reconciliation_runs_once_a_minute` (the test clock: a run at
+the first call, none 59 s later, one at 60 s).
+
+**Build or buy.** Searched on 2026-11-24, "Bitcoin Core RPC wallet balance at a block height":
+Core has no balance-at-height call (`getbalances` gives the balances at the wallet's last
+processed block only, https://bitcoincore.org/en/doc/29.0.0/rpc/wallet/getbalances/); the backend's
+`balance(at)` (3a-1, from `listsinceblock`) is the reading the drill already reconciles with
+(3a-D), and the equation and the cut are the exchange's (1c section 4). Nothing new is
+hand-rolled.
+
 ## 9. Done when
 
 Every test runs the real service library, or the binary where the outcome is a start or an exit,
@@ -1330,7 +1400,7 @@ waits for (section 8) and counts as not done until then.
 | 21 | A `broadcast` held at the node proxy across a takeover sends only journaled bytes; a `relock` held across a takeover and then the new holder's plan: no shared coin is authorized or signed | `a_held_broadcast_across_a_takeover_sends_journaled_bytes`, `a_held_relock_shares_no_coin` | 3 |
 | 22 | Two signatures over the same terms share every input; a `prepared` that loses the race (the test journals a second signature of the same terms first, under the service's lease, at a stop point after point 4) is answered with the first record, and the service broadcasts the first bytes | `two_signatures_of_one_terms_share_every_input`, `a_lost_prepared_race_broadcasts_the_journaled_bytes` | 3 |
 | 23 | `sign` spends exactly its terms; change pays the rail's journaled house address and no other address of the wallet; a fee above the cap is refused before the wallet signs, and nothing is journaled or broadcast | `sign_spends_exactly_its_terms`, `change_pays_the_journaled_house_address`, `a_fee_above_the_cap_is_not_signed` | 3 |
-| 24 | A tip that moves during a step's reads discards them and writes nothing; reconciliation answers `"0"` after deposits, a send and a bump, and a coin outside any address gives a difference | `a_moving_tip_discards_the_steps_reads`, `reconciliation_differences` | 2, 4 |
+| 24 | A tip that moves during a step's reads discards them and writes nothing; reconciliation answers `"0"` after deposits (a coin to an address of no account among them, which goes to suspense), a send and a bump, and a coin that leaves outside the journal gives a difference (measured, slice 4 plan) | `a_moving_tip_discards_the_steps_reads`, `reconciliation_differences`, `reconciliation_is_zero_through_a_send_and_a_bump` | 2, 4 |
 | 25 | A bump and a cancel each share a coin with every live earlier attempt; no new `send` is planned while an earlier attempt is live; on a test journal a reorganisation that leaves two live attempts with no shared coin gets one cancel over both | `a_later_attempt_conflicts_with_every_live_attempt`, `no_new_send_while_an_attempt_is_live` | 3 |
 | 26 | Terms that share an outpoint with another withdrawal's live attempt are not signed | `no_coin_is_shared_with_another_withdrawal` | 3, 6 |
 | 27 | An attempt spent by another withdrawal's journaled attempt is `Dead`; on a test journal a stranger's spend that pays the destination is never failed and pages; a coin revived by a reorganisation between two acts is live at the next act | `spenders_are_classified_before_any_plan`, `a_revived_coin_is_live_at_the_next_act` | 3 |
