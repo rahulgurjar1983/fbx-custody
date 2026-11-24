@@ -184,8 +184,11 @@ def main():
     for path in actions:
         data, error = load(path)
         fails += [error] if error else action_problems(data, str(path.relative_to(args.root)))
-    dockerfiles = [] if args.files else [p for p in [args.root / "Dockerfile"] if p.is_file()]
+    dockerfiles = [] if args.files else [args.root / "Dockerfile"]
     for path in dockerfiles:
+        if not path.is_file():
+            fails.append(f"{path.name}: there is no Dockerfile at the repository root")
+            continue
         fails += dockerfile_problems(path.read_text(), path.name)
     for f in fails:
         print(f"FAIL {f}")
