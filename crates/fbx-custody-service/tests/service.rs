@@ -762,6 +762,77 @@ async fn a_journal_answer_without_both_limits_and_markets_is_refused() {
 }
 
 #[tokio::test]
+async fn the_pilot_flag_is_refused_on_a_mainnet_journal() {
+    let pki = Pki::new();
+    let body = serde_json::json!({
+        "launch": "ab".repeat(32),
+        "mainnet": true,
+        "rails": [{"minimum": "10000", "rail": "BTC/bitcoin", "token": null}],
+        "limits": null,
+        "markets": null,
+    });
+    let exchange = Answerer::start(&pki, body.to_string()).await;
+    let node = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let node_port = node.local_addr().expect("an address").port();
+    let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = std::sync::Arc::clone(&connections);
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((stream, _)) = node.accept().await {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            open.push(stream);
+        }
+    });
+    let mut service = Service::new(&pki, exchange.port);
+    let passphrase = owner_file(
+        service.dir.path(),
+        "passphrase",
+        "the operator's passphrase\n",
+    );
+    service.set("FBX_CUSTODY_RAILS", "BTC/bitcoin");
+    service.set(
+        "FBX_BITCOIN_RPC_URL",
+        &format!("http://127.0.0.1:{node_port}"),
+    );
+    service.set("FBX_BITCOIN_PILOT", "1");
+    service.set(
+        "FBX_BITCOIN_PASSPHRASE_FILE",
+        &passphrase.display().to_string(),
+    );
+    service.set(
+        "FBX_CUSTODY_EXPLORERS",
+        "https://one.example,https://two.example",
+    );
+    service.set(
+        "FBX_CUSTODY_PRICES",
+        "https://three.example,https://four.example",
+    );
+    service.set("FBX_CUSTODY_WATCH_BLOCKS", "144");
+    let (exit, stderr) = Service::run_for(&service.settings, Duration::from_secs(30)).await;
+    assert_eq!(exit, Some(2), "{stderr}");
+    assert!(
+        stderr.starts_with("fbx-custody-service: FBX_BITCOIN_PILOT: ")
+            && stderr.contains("mainnet"),
+        "the refusal names the flag and the mainnet journal: {stderr}"
+    );
+    assert_eq!(
+        connections.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the node is never reached"
+    );
+    let requests = exchange.requests();
+    assert!(
+        !requests.is_empty()
+            && requests
+                .iter()
+                .all(|r| r.starts_with("GET /internal/v1/journal")),
+        "the exchange is asked for the journal only, never the lease: {requests:?}"
+    );
+}
+
+#[tokio::test]
 async fn an_odd_exchange_reason_is_withheld() {
     let pki = Pki::new();
     let real = "an address another account or the house holds on the network";

@@ -962,6 +962,7 @@ impl Redirector {
 /// A TLS server the client trusts that answers every request with one fixed status and JSON body.
 pub struct Answerer {
     pub port: u16,
+    seen: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl Answerer {
@@ -985,10 +986,13 @@ impl Answerer {
             .expect("a port");
         let port = listener.local_addr().expect("an address").port();
         let body = Arc::new(body);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = Arc::clone(&seen);
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let acceptor = acceptor.clone();
                 let body = Arc::clone(&body);
+                let kept = Arc::clone(&kept);
                 tokio::spawn(async move {
                     let Ok(mut tls) = acceptor.accept(stream).await else {
                         return;
@@ -1001,6 +1005,12 @@ impl Answerer {
                             Ok(n) => request.extend_from_slice(&buffer[..n]),
                         }
                     }
+                    let line = String::from_utf8_lossy(&request)
+                        .split("\r\n")
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned();
+                    kept.lock().expect("the requests").push(line);
                     let answer = format!(
                         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -1010,7 +1020,12 @@ impl Answerer {
                 });
             }
         });
-        Self { port }
+        Self { port, seen }
+    }
+
+    /// The request line of every request it answered, in order.
+    pub fn requests(&self) -> Vec<String> {
+        self.seen.lock().expect("the requests").clone()
     }
 }
 
