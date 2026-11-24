@@ -28,6 +28,12 @@ use serde_json::{Value, json};
 /// The longest one RPC call may take before it fails.
 pub const RPC_BOUND: Duration = Duration::from_secs(10);
 
+/// How long an idle RPC connection is kept for the next call.
+///
+/// Bitcoin Core closes a connection idle for 30 s (its default `-rpcservertimeout`); a call sent
+/// on one it is closing fails. Below that, a call after a longer quiet opens a new connection.
+pub const POOL_IDLE: Duration = Duration::from_secs(20);
+
 /// The confirmations that make a Bitcoin block final (spec 3, "Finality").
 pub const FINAL_CONFIRMATIONS: u64 = 6;
 
@@ -562,6 +568,7 @@ impl BitcoinNode {
     ) -> Result<Self, CustodyError> {
         let http = reqwest::Client::builder()
             .timeout(RPC_BOUND)
+            .pool_idle_timeout(POOL_IDLE)
             .build()
             .map_err(|e| CustodyError::Transport {
                 method: "connect",
