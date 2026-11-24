@@ -580,6 +580,7 @@ impl BitcoinNode {
         let http = reqwest::Client::builder()
             .timeout(RPC_BOUND)
             .pool_idle_timeout(POOL_IDLE)
+            .redirect(reqwest::redirect::Policy::none())
             .tls_certs_only(std::iter::empty())
             .build()
             .map_err(|e| CustodyError::Transport {
