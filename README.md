@@ -21,6 +21,12 @@ with no `setup-*` or cache action, its own Cargo and rustup homes under
   refuses a base or `COPY --from` image without a digest, a last stage running as root, and an
   `ARG` or `ENV` named like a secret, and fails when the root `Dockerfile` is missing. Verify: `check/docker_build_selftest.sh` and
   `check/docker_build.sh` (it needs Docker and fails without it): two `PASS` lines.
+- The image holds no system CA store, and each of the service's HTTP clients names its trust (row
+  50): the exchange client only `FBX_CUSTODY_CA`; the node client none, as it speaks plain HTTP to
+  the node on its own host, so a node URL other than `http` is refused. Verify:
+  `eval "$(check/bitcoind.sh)" && eval "$(check/exchange.sh)"`, then `check/image_run.sh` (it
+  builds the image and runs it against a real regtest node and the test exchange; it needs Docker
+  and fails without it): `PASS`, the image says `lease held` and completes a pass with no node page.
 - Tests make their regtest nodes under `TEMPDIR_ROOT` (default `/dev/shm`); CI sets it to
   `/dev/shm/fbx-custody-ci`.
 
