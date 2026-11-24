@@ -33,6 +33,27 @@ impl Drop for Container {
     }
 }
 
+/// `docker run` of the image as plan 1zb's unit runs it, on the host's network so its URLs stay
+/// on this host, as the owner of the files in `dir` so it reads the owner-only key and cookie, with
+/// `settings` passed by name from its own environment.
+fn docker_run(name: &str, dir: &Path, cookie: &Path, settings: &[(&str, String)]) -> Command {
+    let owner = std::fs::metadata(dir).expect("the settings directory");
+    let path = |p: &Path| p.display().to_string();
+    let mut run = Command::new("docker");
+    run.env_clear()
+        .env("PATH", env("PATH"))
+        .args(["run", "--rm", "--name", name, "--pull", "never"])
+        .args(["--network", "host", "--read-only", "--cap-drop", "ALL"])
+        .args(["--security-opt", "no-new-privileges"])
+        .args(["--user", &format!("{}:{}", owner.uid(), owner.gid())])
+        .args(["-v", &format!("{0}:{0}:ro", path(dir))])
+        .args(["-v", &format!("{0}:{0}:ro", path(cookie))]);
+    for (setting, value) in settings {
+        run.env(setting, value).args(["-e", setting]);
+    }
+    run
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_image_holds_the_lease_and_passes() {
     let image = env("FBX_CUSTODY_IMAGE");
@@ -57,7 +78,6 @@ async fn the_image_holds_the_lease_and_passes() {
     let cert = owner_file(dir.path(), "custody.pem", &pki.client.pem);
     let key = owner_file(dir.path(), "custody-key.pem", &pki.client.key_pem);
     let cookie = chain.node.params.cookie_file.clone();
-    let owner = std::fs::metadata(&key).expect("the key file");
     let path = |p: &Path| p.display().to_string();
     let name = format!("fbx-custody-image-test-{}", std::process::id());
     let settings = [
@@ -75,18 +95,7 @@ async fn the_image_holds_the_lease_and_passes() {
         ("FBX_BITCOIN_WALLET", "fbx".to_owned()),
         ("FBX_BITCOIN_FEE_CAP", "100000".to_owned()),
     ];
-    let mut run = Command::new("docker");
-    run.env_clear()
-        .env("PATH", env("PATH"))
-        .args(["run", "--rm", "--name", &name, "--pull", "never"])
-        .args(["--network", "host", "--read-only", "--cap-drop", "ALL"])
-        .args(["--security-opt", "no-new-privileges"])
-        .args(["--user", &format!("{}:{}", owner.uid(), owner.gid())])
-        .args(["-v", &format!("{0}:{0}:ro", path(dir.path()))])
-        .args(["-v", &format!("{0}:{0}:ro", path(&cookie))]);
-    for (setting, value) in &settings {
-        run.env(setting, value).args(["-e", setting]);
-    }
+    let mut run = docker_run(&name, dir.path(), &cookie, &settings);
     let _container = Container(name.clone());
     let mut child = run
         .arg(&image)
@@ -99,7 +108,7 @@ async fn the_image_holds_the_lease_and_passes() {
     let stderr = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut err = tokio::io::BufReader::new(child.stderr.take().expect("stderr")).lines();
     let written = std::sync::Arc::clone(&stderr);
-    tokio::spawn(async move {
+    let reader = tokio::spawn(async move {
         while let Ok(Some(line)) = err.next_line().await {
             written.lock().expect("the stderr lines").push(line);
         }
@@ -121,6 +130,21 @@ async fn the_image_holds_the_lease_and_passes() {
     )
     .await;
     assert!(address.starts_with("bcrt1"), "a regtest address: {address}");
+    let killed = Command::new("docker")
+        .args(["kill", &name])
+        .stdout(Stdio::null())
+        .status()
+        .await
+        .expect("docker kill runs");
+    assert!(killed.success(), "the container stops: {killed}");
+    tokio::time::timeout(Duration::from_secs(30), reader)
+        .await
+        .expect("the stderr stream ends once the container stops")
+        .expect("the stderr reader");
+    tokio::time::timeout(Duration::from_secs(30), child.wait())
+        .await
+        .expect("docker run ends once the container stops")
+        .expect("an exit status");
     let node = format!("page rail={RAIL} cause=node ");
     let pages: Vec<String> = errors()
         .into_iter()
