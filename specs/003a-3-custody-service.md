@@ -1498,6 +1498,24 @@ with "0 Dockerfile(s)". Its selftest plants a tree with no `Dockerfile` and expe
 its other planted trees carry the good `Dockerfile`, so each still fails for its own plant only.
 Check: `check/ci_jobs_selftest.py` (the missing-file plant).
 
+**R6, no RPC call on a connection the node may be closing.** Found while running the gates of this
+round: `a_credited_deposit_past_the_cursor_is_not_listed` failed about one run in two with
+`getblockchaininfo did not complete: error sending request`. Bitcoin Core closes an RPC
+connection idle for 30 s (its default `-rpcservertimeout`); the node backend's HTTP client keeps
+idle connections for reqwest's default 90 s, so a call after 30 to 90 s of quiet can go out on a
+connection Core is closing. The test waits out the old holder's 30 s lease, so its backend sits
+idle about 30 s; in production a standby taking over after 30 s idle would fail its first node
+call. Spiked on 2026-11-24 against Bitcoin Core 30.2 on regtest (`custody-s4r1-spike-idle.txt`):
+one keep-alive connection answers again after 25 s idle and fails with a broken pipe after 31 s.
+Fix: the backend's client drops a connection idle for `POOL_IDLE` (20 s, in
+`crates/fbx-custody-node`), below Core's 30 s, so every call after a longer quiet opens a new
+connection. Build or buy: reqwest's own `pool_idle_timeout`; nothing hand-rolled. Test
+(`crates/fbx-custody-node/tests/read.rs`): `a_connection_idle_past_the_pool_bound_is_not_reused`
+(through the node RPC proxy, which counts the connections it accepts: a call right after another
+reuses its connection; a call after `POOL_IDLE` and a second of quiet opens a new one). It waits
+21 s of real time, the one test that does: the pool's idle bound runs on the client's own
+`Instant`, which no test clock moves.
+
 ## 9. Done when
 
 Every test runs the real service library, or the binary where the outcome is a start or an exit,
