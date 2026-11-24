@@ -1578,6 +1578,45 @@ accepts no connection; in `crates/fbx-custody-service/tests/service.rs`, the bin
 `FBX_BITCOIN_RPC_URL=https://127.0.0.1:18443` exits 2 naming it. Wrong build: the node client
 built again with no `tls_certs_only` turns `the_image_holds_the_lease_and_passes` red.
 
+### The image's trust, review round 1, planned 2026-11-24
+
+Four findings, all accepted by the owner.
+
+**T1, the node client follows no redirect.** reqwest follows up to ten redirects by default, and a
+307 or 308 repeats the request body, so a node URL that answered with a redirect would send the
+next RPC body, a `walletpassphrase` call among them, to whatever host the answer names. The node
+client is built with `redirect(Policy::none())`, as the exchange client already is: a redirect
+answer is the call's answer, which does not decode as JSON-RPC, so the call fails. The other
+reqwest clients in the workspace: the exchange client (`Exchange::connect`) already sets
+`Policy::none()`; the drill's and the Ethereum harness's clients do not ship in the image (the
+image holds `fbx-custody-service` alone) and are left as they are. Tests
+(`crates/fbx-custody-node/tests/service.rs`): `a_node_redirect_is_not_followed` (a listener
+answers `getblockchaininfo` with a 307 to a second plain listener and with a 308 to an `https`
+one: `connect` fails, and neither target accepts a connection).
+
+**T2, the image holds no CA store.** `check/image_run.sh` lists the built image's files
+(`docker create`, `docker export | tar -t`; the image has no shell to run a command in) and fails
+when any file is under `etc/ssl/certs`, `etc/pki`, `usr/share/ca-certificates`, or is
+`etc/ssl/cert.pem`. Wrong build: `ca-certificates` installed in the run stage turns the check red.
+
+**T3, the image test reads every stderr line.** `the_image_holds_the_lease_and_passes` kills the
+container after the pass, waits for the stderr reader to reach the end of the stream, and only
+then looks for a `cause=node` page, so no line still in flight is missed.
+
+**T4, the pool test asserts what the client guarantees.** `a_connection_idle_past_the_pool_bound_is_not_reused`
+failed about one run in five with rustls built in (also at e3faec8). Cause, measured on
+2026-11-24 (`custody-img-pool-fix.txt`): hyper-util's client puts an HTTP/1 connection back in
+its pool from a task it spawns when the response head arrives (`client/legacy/client.rs`, the
+`on_idle` future), and a request that finds the pool empty starts a new connection beside its
+checkout (`select(checkout, connect)`); on a multi-thread runtime the next call can check out
+before that task has run, so "a call right after another reuses its connection" is a race (300
+back-to-back `tip`s opened 1 extra connection). The test drops that claim. It now says only what
+`POOL_IDLE` makes certain: after a quiet of `POOL_IDLE` and a second, every request of the next
+call goes out on a connection the proxy accepted after the quiet, none on an older one. The node
+RPC proxy records, with each event, the connection it came on. Wrong build: without
+`pool_idle_timeout(POOL_IDLE)` the call after the quiet reuses an older connection and the test
+is red. Proof: 30 runs in a row green with rustls on.
+
 ## 9. Done when
 
 Every test runs the real service library, or the binary where the outcome is a start or an exit,
@@ -1646,6 +1685,7 @@ waits for (section 8) and counts as not done until then.
 | 48 | While the lease is held the binary says `lease held` at least once a minute of its clock, two lines never more than 60 s apart, beside each change of state; a lease dropped after its renewal answered says no `lease held` | `held_lease_lines_are_never_a_minute_apart`, `a_dropped_lease_says_no_held_line`, `the_binary_says_lease_held_each_minute` | deployment needs (B2) |
 | 49 | The service's image builds in CI on digest-pinned bases, runs as a user other than root, holds no file named like a secret and no secret argument, and its binary answers; a repository with no Dockerfile fails the rules; the check fails hard without Docker | `check/ci_jobs.py` and `check/ci_jobs_selftest.py` (the Dockerfile rules, a missing Dockerfile among them), `check/docker_build.sh`, `check/docker_build_selftest.sh` | deployment needs (B3) |
 | 50 | The image as built, with no system CA store, run against a real regtest node and the test exchange, says `lease held` and completes a pass with no `cause=node` page; the node client loads no platform roots and refuses a node URL other than `http`; the check fails hard without Docker | `the_image_holds_the_lease_and_passes` (`check/image_run.sh`), `an_https_node_url_is_refused` (both crates), `check/docker_build_selftest.sh` | the image's trust |
+| 51 | The node client follows no redirect, so no RPC body reaches another host; the image's file list holds no CA store file | `a_node_redirect_is_not_followed`, `check/image_run.sh` (the file list) | the image's trust, review round 1 |
 
 Verify: `eval "$(check/bitcoind.sh)" && eval "$(check/exchange.sh)"`, then `cargo test --workspace
 --locked > test.log 2>&1 && python3 check/test_inventory.py test.log`: `PASS`, with the service's
