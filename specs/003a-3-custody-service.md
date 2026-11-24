@@ -1405,9 +1405,10 @@ clock readings beside the existing change rule. Tests: R4's.
 (`Dockerfile:1`, `:10` at the pin: `rust:1.96.0-slim-trixie@sha256:c37af730…` to build,
 `debian:trixie-slim@sha256:a72b4433…` to run), builds `fbx-custody-service --release --locked` and
 copies the binary alone into the run stage, which runs as `USER 65532:65532` with the binary as
-its entrypoint. Unlike the exchange's it installs no Debian package: the service trusts only
-`FBX_CUSTODY_CA`, so it needs no system CA store, and aws-lc-sys builds with the image's own C
-compiler. `.dockerignore` keeps out `target`, `.git` and every file named like a secret. No secret is
+its entrypoint. Unlike the exchange's it installs no Debian package, no system CA store among
+them: each of the service's HTTP clients names its own trust ("The image's trust" below; the
+first image, at e3faec8, could not build its node client without one), and aws-lc-sys builds with
+the image's own C compiler. `.dockerignore` keeps out `target`, `.git` and every file named like a secret. No secret is
 a build argument: the image takes its settings, files and passphrase at `docker run` (plan 1zb's
 unit). Spiked on 2026-11-24 with Docker 29.10.0 (`custody-s4-b3-spike.txt`): the build exits 0 in
 3 min 22 s of cargo at 2 jobs; the image's user is `65532:65532`; run with no settings,
@@ -1516,6 +1517,67 @@ reuses its connection; a call after `POOL_IDLE` and a second of quiet opens a ne
 21 s of real time, the one test that does: the pool's idle bound runs on the client's own
 `Instant`, which no test clock moves.
 
+### The image's trust, planned 2026-11-24
+
+Found by plan 1zb's deployment build (spike 19, item 5): in the image built at e3faec8 every pass
+pages `page rail=BTC/bitcoin-regtest cause=node detail=connect did not complete: builder error`
+and `lease held` never follows. Reproduced on 2026-11-24 (`custody-img-spike.txt`): a binary built
+in this repo's `Dockerfile` with reqwest 0.13.5 and the service's features (`json`, `rustls`)
+builds `reqwest::Client::builder().build()`, as the node backend does, and in the run stage, which
+has no `/etc/ssl/certs`, gets `builder error: unexpected error: No CA certificates were loaded
+from the system`; with the host's `/etc/ssl/certs` mounted it builds; `tls_certs_only` with no
+root builds in both. Cause: the service enables reqwest's `rustls` feature, which unifies into the
+node crate's reqwest, and a client with no roots of its own then builds rustls-platform-verifier,
+which loads the platform's root store at `build()` and fails when there is none. The exchange
+client is not affected: it hands reqwest a preconfigured rustls config whose only roots are
+`FBX_CUSTODY_CA` (`Exchange::connect`), so reqwest builds no verifier of its own.
+
+Rule (owner, 2026-11-24): no system CA store is added to the image for a client that speaks plain
+HTTP to a node on its own host. Each HTTP client says what it trusts:
+
+- The node client (`crates/fbx-custody-node`) speaks plain HTTP to Bitcoin Core on this host and
+  trusts no TLS root: its reqwest client is built with `tls_certs_only` and no certificate, so it
+  loads no platform root and no built-in one, and an `https` server could never be verified by
+  it. So `BitcoinNode::connect` and `connect_pilot` refuse an `Rpc::url` whose scheme is not
+  `http` before any request, a transport error of `connect` naming the scheme, and the service
+  refuses `FBX_BITCOIN_RPC_URL` that is not `http` (exit 2 naming it, beside its existing
+  this-host rule). The node crate's reqwest gains the `rustls` feature to name that option; the
+  service already builds it, so no new crate enters the lock file.
+- The exchange client keeps its pinned trust: only the roots in `FBX_CUSTODY_CA`, through
+  reqwest's `tls_backend_preconfigured`; `https_only`, no proxy, no redirect. The image test below
+  proves it builds and connects with no platform root, since the image has none.
+
+Build or buy: searched on 2026-11-24, "reqwest 0.13 rustls-platform-verifier tls_certs_only
+webpki-roots No CA certificates were loaded from the system". reqwest 0.13 made the platform
+verifier its default and dropped its webpki-roots and native-roots features
+(https://seanmonstar.com/blog/reqwest-v013-rustls-default/); the verifier failing in images with
+no `ca-certificates` is a known report, and its workaround is `tls_certs_only` with no
+certificate. The options were: the platform's roots (needs a CA store in the image: refused by
+the rule); webpki-roots, Mozilla's roots compiled in, through `tls_certs_only` (trusts every
+public CA for a server that speaks no TLS: wider than needed); or none beyond what settings name.
+Chosen: none beyond what settings name, reqwest's own `tls_certs_only` and
+`tls_backend_preconfigured`; nothing hand-rolled.
+
+Checks. `check/image_run.sh`, a CI step after the workspace tests while the exchange's test
+environment runs: it fails, never skips, without `docker`, a daemon that answers, `cargo` or
+`python3`; it builds the image from the root `Dockerfile` (the layers `check/docker_build.sh`
+built are reused) and runs the test binary `tests/image.rs` of `fbx-custody-service`, built only
+with its feature `image-run` so the workspace tests do not need Docker, with
+`FBX_CUSTODY_IMAGE` naming the built image (unset, the test fails naming it), then requires that
+binary in the test inventory and removes the image. Test: `the_image_holds_the_lease_and_passes`
+(a real Bitcoin Core 30.2 on regtest and the test exchange at the pin; the image run as plan 1zb's
+unit runs it, `--pull never --read-only --cap-drop ALL --security-opt no-new-privileges`, on the
+host's network so that its node and exchange URLs stay on this host, and as the test's own user
+so that it reads the owner-only key and cookie the test made; the settings only as environment
+and read-only mounts: it says `lease held` within a minute; a pass journals the address of an
+account that asked for one; no `cause=node` page is said). `check/docker_build_selftest.sh` also
+runs `check/image_run.sh` with no `docker` and with a daemon that does not answer, and expects
+each to fail. Tests (`an_https_node_url_is_refused`): in `crates/fbx-custody-node/tests/service.rs`,
+`connect` to `https://127.0.0.1:<port>` of a listener fails naming the scheme and the listener
+accepts no connection; in `crates/fbx-custody-service/tests/service.rs`, the binary with
+`FBX_BITCOIN_RPC_URL=https://127.0.0.1:18443` exits 2 naming it. Wrong build: the node client
+built again with no `tls_certs_only` turns `the_image_holds_the_lease_and_passes` red.
+
 ## 9. Done when
 
 Every test runs the real service library, or the binary where the outcome is a start or an exit,
@@ -1583,6 +1645,7 @@ waits for (section 8) and counts as not done until then.
 | 47 | Under `FBX_BITCOIN_PILOT` the binary opens the operator's encrypted wallet, creates none, signs with the passphrase file's text unlocked for one call, and keeps that text out of every output, argv and environment and out of any core dump (not dumpable, core limit 0); a wrong passphrase pages and sends nothing; a bad flag or passphrase file exits 2 naming it, and so does the flag on a mainnet journal, before any node or lease call | `the_pilot_settings_are_refused_naming_them`, `the_pilot_flag_is_refused_on_a_mainnet_journal`, `the_binary_can_dump_no_core`, `the_pilot_flag_signs_with_the_operators_wallet`, `a_wrong_passphrase_pages_and_sends_nothing`, `the_pilot_flag_makes_no_wallet` | deployment needs (B1) |
 | 48 | While the lease is held the binary says `lease held` at least once a minute of its clock, two lines never more than 60 s apart, beside each change of state; a lease dropped after its renewal answered says no `lease held` | `held_lease_lines_are_never_a_minute_apart`, `a_dropped_lease_says_no_held_line`, `the_binary_says_lease_held_each_minute` | deployment needs (B2) |
 | 49 | The service's image builds in CI on digest-pinned bases, runs as a user other than root, holds no file named like a secret and no secret argument, and its binary answers; a repository with no Dockerfile fails the rules; the check fails hard without Docker | `check/ci_jobs.py` and `check/ci_jobs_selftest.py` (the Dockerfile rules, a missing Dockerfile among them), `check/docker_build.sh`, `check/docker_build_selftest.sh` | deployment needs (B3) |
+| 50 | The image as built, with no system CA store, run against a real regtest node and the test exchange, says `lease held` and completes a pass with no `cause=node` page; the node client loads no platform roots and refuses a node URL other than `http`; the check fails hard without Docker | `the_image_holds_the_lease_and_passes` (`check/image_run.sh`), `an_https_node_url_is_refused` (both crates), `check/docker_build_selftest.sh` | the image's trust |
 
 Verify: `eval "$(check/bitcoind.sh)" && eval "$(check/exchange.sh)"`, then `cargo test --workspace
 --locked > test.log 2>&1 && python3 check/test_inventory.py test.log`: `PASS`, with the service's
