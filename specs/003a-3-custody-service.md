@@ -1396,17 +1396,10 @@ refused).
 
 **B2, a fresh lease line.** Plan 1zb's health check needs a `lease held` line at most 90 s old
 while the lease is held. The lease task prints each change of state as now (`lease held`,
-`lease standby`, `lease lost`), and also `lease held` again at the first renewal held 60 s or more
-of the service's injected clock after the last line it printed; `lease standby` and `lease lost`
-print on change only. With the 5 s tick the line is at most 65 s old while held. The rule is a
-library type, `LeaseLines`, fed each renewal and the lease's clock, so a test drives it with
-`TestClock` and the real exchange, with no sleep. Build or buy: nothing to buy; it is one
-comparison of two clock readings beside the existing change rule. Tests (`tests/service.rs`):
-`a_held_lease_is_said_once_a_minute` (renewals every 5 s of a `TestClock` against the real
-exchange: `lease held` at 0, 60 and 120 s and at no other renewal; a second holder's
-`lease standby` is said once, not again a minute later), and
-`the_binary_says_lease_held_each_minute` (the real binary prints a second `lease held` within 75 s
-of its first, nothing between).
+`lease standby`, `lease lost`), and also `lease held` again while held, so that two lines are
+never more than 60 s apart (review round 1 R4 below has the rule); `lease standby` and
+`lease lost` print on change only. Build or buy: nothing to buy; it is one comparison of two
+clock readings beside the existing change rule. Tests: R4's.
 
 **B3, the image.** A `Dockerfile` at the root, on fbx-exchange's pinned base images
 (`Dockerfile:1`, `:10` at the pin: `rust:1.96.0-slim-trixie@sha256:c37af730…` to build,
@@ -1482,6 +1475,23 @@ hand-rolled. Test (`tests/reconciliation.rs`): `a_reconciliation_over_its_bound_
 returns `OverBound` with no page and no `reconciliation` record while the node call is still held;
 a second such call pages once; released, the next one answers `"0"` with one record).
 
+**R4, the lease line is fresh and on time.** A `lease held` line is printed only under the lease's
+shared state, read at the moment of printing with its lock held: the lease held there, before
+its deadline on the service's clock, and with the token the renewal took. A lease another task
+dropped after a renewal answered, or one past its deadline, prints no `lease held`. The line
+record (`LeaseLines`) lives in that shared state, and two calls print through it:
+`Lease::say(renewal, out)` after each renewal (each change of state, and `lease held` again when
+due), and `Lease::say_held(out)` on its own timer every tick (5 s), which does not wait for a
+renewal in flight. `lease held` is due again 45 s (`HELD_LINE_EVERY`) after the last line, so with
+the timer's tick two lines while held are at most 50 s apart, under the 60 s the ruling sets and
+the 90 s of plan 1zb. Tests (`tests/service.rs`): `held_lease_lines_are_never_a_minute_apart`
+(a `TestClock` and the real exchange; renewals 25 s apart, the timer every 5 s: `lease held` at
+0, 45, 90, 135 and 180 s and at no other time; a second holder's `lease standby` is said once),
+`a_dropped_lease_says_no_held_line` (a renewal answered, then another clone drops the lease: no
+`lease held`, not from the renewal and not from the timer), and
+`the_binary_says_lease_held_each_minute` (the real binary prints a second `lease held` 40 to 60 s
+after its first, nothing between).
+
 ## 9. Done when
 
 Every test runs the real service library, or the binary where the outcome is a start or an exit,
@@ -1547,7 +1557,7 @@ waits for (section 8) and counts as not done until then.
 | 45 | With 3b's backend in place of the node's: a bump or a cancel reuses a live attempt's nonce, and a `send` at a new nonce is asked for only after a live `not_paid` resolution | `a_new_nonce_waits_for_not_paid` | none here: it runs when 3b's backend and 1m's Rust land |
 | 46 | Every node test runs on a pruned node with `-blockfilterindex` and no `-txindex`. The backend refuses a node without the filter index, and a wallet born before the pruned blocks. Once a block they need is pruned, `origin` and `spenders` are errors naming the call and Core's "Block not available", never an empty answer (pruned while the read waits at the node RPC proxy, after the birth check passed). `origin` refuses a deposit whose block left the chain, also when it leaves while `origin` reads (the node RPC proxy holds `getrawtransaction`) | `a_node_without_a_block_filter_index_is_refused`, `a_wallet_born_before_the_pruned_blocks_is_refused`, `a_pruned_block_is_an_error_for_origin_and_spenders`, `origin_refuses_a_deposit_block_that_left_the_chain` | 5 |
 | 47 | Under `FBX_BITCOIN_PILOT` the binary opens the operator's encrypted wallet, creates none, signs with the passphrase file's text unlocked for one call, and keeps that text out of every output, argv and environment and out of any core dump (not dumpable, core limit 0); a wrong passphrase pages and sends nothing; a bad flag or passphrase file exits 2 naming it, and so does the flag on a mainnet journal, before any node or lease call | `the_pilot_settings_are_refused_naming_them`, `the_pilot_flag_is_refused_on_a_mainnet_journal`, `the_binary_can_dump_no_core`, `the_pilot_flag_signs_with_the_operators_wallet`, `a_wrong_passphrase_pages_and_sends_nothing`, `the_pilot_flag_makes_no_wallet` | deployment needs (B1) |
-| 48 | While the lease is held the binary says `lease held` at least once a minute of its clock, beside each change of state | `a_held_lease_is_said_once_a_minute`, `the_binary_says_lease_held_each_minute` | deployment needs (B2) |
+| 48 | While the lease is held the binary says `lease held` at least once a minute of its clock, two lines never more than 60 s apart, beside each change of state; a lease dropped after its renewal answered says no `lease held` | `held_lease_lines_are_never_a_minute_apart`, `a_dropped_lease_says_no_held_line`, `the_binary_says_lease_held_each_minute` | deployment needs (B2) |
 | 49 | The service's image builds in CI on digest-pinned bases, runs as a user other than root, holds no file named like a secret and no secret argument, and its binary answers; the check fails hard without Docker | `check/ci_jobs.py` and `check/ci_jobs_selftest.py` (the Dockerfile rules), `check/docker_build.sh`, `check/docker_build_selftest.sh` | deployment needs (B3) |
 
 Verify: `eval "$(check/bitcoind.sh)" && eval "$(check/exchange.sh)"`, then `cargo test --workspace
