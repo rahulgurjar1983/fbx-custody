@@ -109,6 +109,18 @@ takeover sends only journaled bytes and shares no coin (rows 20 and 21). A refus
 reason, only when the next pass is refused the same way. The reason shows only when it is 1 to
 120 lower-case letters, digits, spaces and `. _ : -`; any other is `reason withheld`.
 
+Once a minute of the injected clock, after a tick's passes, the service reconciles each asset it
+runs (slice 4, spec 3a-3 section 6f): `cut`, then per rail, between two reads of the tip, the
+deposit feed to its next cursor's block `H`, the wallet's `balance(H)` and the status of every
+journaled withdrawal's attempts, then `reconcile` with `holdings`, the final deposits with no live
+disposition (own change left out, a credited one past the cursor too) and the final attempts with
+no live completion (a send or bump at what it pays plus its fee, a cancel at its fee). A moved tip
+starts the reads over, three tries at most, then the minute is skipped with a page and nothing is
+sent. The exchange's `difference` is `"0"` through deposits, a coin to an address of no account
+(suspense), a send and a bump; a coin that leaves outside the journal gives `-(amount + fee)` and
+a page. A refusal pages, a `409 lease` drops the lease, and a lost answer is not repeated: the next
+minute takes a new cut (row 24).
+
 - Verify: `check/exchange.sh fetch` (it clones fbx-exchange at its pinned commit, with
   `FBX_EXCHANGE_DEPLOY_KEY` through a short-lived `ssh-agent` when set) and
   `check/exchange_selftest.sh`: `PASS`; then `eval "$(check/exchange.sh)"` (it builds that commit
@@ -116,7 +128,7 @@ reason, only when the next pass is refused the same way. The reason shows only w
   deploy key) and `eval "$(check/bitcoind.sh)"`,
   `cargo test -p fbx-custody-service --locked > test.log 2>&1 && python3 check/test_inventory.py
   test.log --require tests/service.rs tests/clock.rs tests/deposits.rs tests/recovery.rs
-  tests/withdrawals.rs`: `PASS`; then
+  tests/withdrawals.rs tests/reconciliation.rs`: `PASS`; then
   `check/exchange.sh stop`.
 - Verify: `python3 check/test_hooks.py`: `PASS`. The stop point the tests end a pass with
   (`Service::stop_after`) and the clock they move by hand (`TestClock`) build only in the dev
