@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use common::{Answerer, Authority, Pki, Proxy, REGTEST, Redirector, Server, owner_file, poll};
 use fbx_custody_service::{
-    AssetLimits, Gate, Generation, Holder, Journal, JournalRail, Lease, LeaseLines, MarketLimits,
-    Position, Renewal, SystemClock, TICK, TestClock, Verdict,
+    AssetLimits, Clock, Gate, Generation, HELD_LINE_EVERY, Holder, Journal, JournalRail, Lease,
+    MarketLimits, Position, Renewal, SystemClock, TICK, TestClock, Verdict,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
@@ -880,42 +880,51 @@ async fn an_odd_exchange_reason_is_withheld() {
 }
 
 #[tokio::test]
-async fn a_held_lease_is_said_once_a_minute() {
+async fn held_lease_lines_are_never_a_minute_apart() {
     let pki = Pki::new();
     let server = Server::start(&pki).await;
     journal_of(&pki, &server).await;
     let client = pki.client_of(server.custody_port);
     let clock = TestClock::default();
     let mut lease = Lease::new(Holder::random(), clock.clone());
-    let mut lines = LeaseLines::new();
     let mut said = Vec::new();
-    for _ in 0..=24 {
-        let renewal = lease.renew(&client).await;
-        assert!(
-            matches!(renewal, Renewal::Taken { .. }),
-            "held at {:?}: {renewal:?}",
-            lease.now()
-        );
-        if let Some(line) = lines.line(&renewal, lease.now()) {
-            said.push((lease.now().as_secs(), line));
+    for step in 0..=36_u64 {
+        let at = clock.now().as_secs();
+        if step % 5 == 0 {
+            let renewal = lease.renew(&client).await;
+            assert!(
+                matches!(renewal, Renewal::Taken { .. }),
+                "held at {at}: {renewal:?}"
+            );
+            lease.say(&renewal, |line| said.push((at, line)));
         }
+        lease.say_held(|line| said.push((at, line)));
         clock.advance(TICK);
     }
     assert_eq!(
         said,
-        [(0, "lease held"), (60, "lease held"), (120, "lease held")],
-        "a held lease is said at its first renewal and again once a minute, at no other renewal"
+        [
+            (0, "lease held"),
+            (45, "lease held"),
+            (90, "lease held"),
+            (135, "lease held"),
+            (180, "lease held")
+        ],
+        "renewals 25 s apart: the timer says lease held 45 s after the last line, at no other time"
+    );
+    assert!(
+        said.windows(2).all(|w| w[1].0 - w[0].0 <= 60),
+        "two lines are never more than 60 s apart: {said:?}"
     );
     let other_clock = TestClock::default();
     let mut other = Lease::new(Holder::random(), other_clock.clone());
-    let mut other_lines = LeaseLines::new();
     let mut other_said = Vec::new();
     for _ in 0..=24 {
+        let at = other_clock.now().as_secs();
         let renewal = other.renew(&client).await;
         assert_eq!(renewal, Renewal::Standby);
-        if let Some(line) = other_lines.line(&renewal, other.now()) {
-            other_said.push((other.now().as_secs(), line));
-        }
+        other.say(&renewal, |line| other_said.push((at, line)));
+        other.say_held(|line| other_said.push((at, line)));
         other_clock.advance(TICK);
         assert!(matches!(lease.renew(&client).await, Renewal::Taken { .. }));
         clock.advance(TICK);
@@ -924,6 +933,40 @@ async fn a_held_lease_is_said_once_a_minute() {
         other_said,
         [(0, "lease standby")],
         "standing by is said once, on the change"
+    );
+}
+
+#[tokio::test]
+async fn a_dropped_lease_says_no_held_line() {
+    let pki = Pki::new();
+    let server = Server::start(&pki).await;
+    journal_of(&pki, &server).await;
+    let client = pki.client_of(server.custody_port);
+    let clock = TestClock::default();
+    let mut lease = Lease::new(Holder::random(), clock.clone());
+    let mut said = Vec::new();
+    let renewal = lease.renew(&client).await;
+    assert!(matches!(renewal, Renewal::Taken { .. }), "{renewal:?}");
+    lease.clone().drop_lease();
+    lease.say(&renewal, |line| said.push(line));
+    clock.advance(HELD_LINE_EVERY);
+    lease.say_held(|line| said.push(line));
+    assert_eq!(
+        said,
+        Vec::<&str>::new(),
+        "a lease dropped after its renewal answered says no lease held, from the renewal or the timer"
+    );
+    let renewal = lease.renew(&client).await;
+    assert!(matches!(renewal, Renewal::Taken { .. }), "{renewal:?}");
+    lease.say(&renewal, |line| said.push(line));
+    assert_eq!(said, ["lease held"], "taken again, it is said");
+    clock.advance(LEASE);
+    clock.advance(HELD_LINE_EVERY);
+    lease.say_held(|line| said.push(line));
+    assert_eq!(
+        said,
+        ["lease held"],
+        "a lease past its deadline on the service's clock says no lease held"
     );
 }
 
@@ -942,15 +985,15 @@ async fn the_binary_says_lease_held_each_minute() {
         ["lease held"]
     );
     let first = std::time::Instant::now();
-    let said = running.until("lease held", Duration::from_secs(75)).await;
+    let said = running.until("lease held", Duration::from_mins(1)).await;
     assert_eq!(
         said,
         ["lease held"],
-        "the next line is lease held again, within 75 s"
+        "the next line is lease held again, within 60 s"
     );
     assert!(
-        first.elapsed() >= Duration::from_secs(55),
-        "not before a minute of renewals: {:?}",
+        first.elapsed() >= Duration::from_secs(40),
+        "not before 45 s of its clock: {:?}",
         first.elapsed()
     );
 }
