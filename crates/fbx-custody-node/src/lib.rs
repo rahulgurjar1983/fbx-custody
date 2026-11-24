@@ -566,9 +566,21 @@ impl BitcoinNode {
         journal: Journal,
         pilot: Option<(Passphrase, u64)>,
     ) -> Result<Self, CustodyError> {
+        if let Ok(url) = reqwest::Url::parse(&rpc.url)
+            && url.scheme() != "http"
+        {
+            return Err(CustodyError::Transport {
+                method: "connect",
+                detail: format!(
+                    "the node URL has the scheme {}, not http: the node is spoken to in plain HTTP on this host, and no TLS root is trusted for it",
+                    url.scheme()
+                ),
+            });
+        }
         let http = reqwest::Client::builder()
             .timeout(RPC_BOUND)
             .pool_idle_timeout(POOL_IDLE)
+            .tls_certs_only(std::iter::empty())
             .build()
             .map_err(|e| CustodyError::Transport {
                 method: "connect",

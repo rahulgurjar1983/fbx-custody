@@ -16,7 +16,7 @@ test-util = []
 fbx-custody-api = { path = "../fbx-custody-api" }
 bitcoin = { version = "0.32", default-features = false, features = ["std", "serde"] }
 corepc-types = "0.12"
-reqwest = { version = "0.13", default-features = false, features = ["json"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "sync", "time"] }

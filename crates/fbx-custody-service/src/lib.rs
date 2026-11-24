@@ -322,6 +322,12 @@ impl Settings {
             ));
         }
         let bitcoin_rpc_url = url("FBX_BITCOIN_RPC_URL", &required("FBX_BITCOIN_RPC_URL")?)?;
+        if bitcoin_rpc_url.scheme() != "http" {
+            return Err(Refused::new(
+                "FBX_BITCOIN_RPC_URL",
+                "must be an http URL: the node is spoken to in plain HTTP on this host, and no TLS root is trusted for it",
+            ));
+        }
         if !on_this_host(&bitcoin_rpc_url) {
             return Err(Refused::new(
                 "FBX_BITCOIN_RPC_URL",
