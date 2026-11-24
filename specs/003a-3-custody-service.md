@@ -1492,6 +1492,12 @@ the 90 s of plan 1zb. Tests (`tests/service.rs`): `held_lease_lines_are_never_a_
 `the_binary_says_lease_held_each_minute` (the real binary prints a second `lease held` 40 to 60 s
 after its first, nothing between).
 
+**R5, no Dockerfile is a failure.** In its repository scan (no files named on its command line)
+`check/ci_jobs.py` requires the root `Dockerfile`: without one it fails naming it, where it passed
+with "0 Dockerfile(s)". Its selftest plants a tree with no `Dockerfile` and expects the failure;
+its other planted trees carry the good `Dockerfile`, so each still fails for its own plant only.
+Check: `check/ci_jobs_selftest.py` (the missing-file plant).
+
 ## 9. Done when
 
 Every test runs the real service library, or the binary where the outcome is a start or an exit,
@@ -1558,7 +1564,7 @@ waits for (section 8) and counts as not done until then.
 | 46 | Every node test runs on a pruned node with `-blockfilterindex` and no `-txindex`. The backend refuses a node without the filter index, and a wallet born before the pruned blocks. Once a block they need is pruned, `origin` and `spenders` are errors naming the call and Core's "Block not available", never an empty answer (pruned while the read waits at the node RPC proxy, after the birth check passed). `origin` refuses a deposit whose block left the chain, also when it leaves while `origin` reads (the node RPC proxy holds `getrawtransaction`) | `a_node_without_a_block_filter_index_is_refused`, `a_wallet_born_before_the_pruned_blocks_is_refused`, `a_pruned_block_is_an_error_for_origin_and_spenders`, `origin_refuses_a_deposit_block_that_left_the_chain` | 5 |
 | 47 | Under `FBX_BITCOIN_PILOT` the binary opens the operator's encrypted wallet, creates none, signs with the passphrase file's text unlocked for one call, and keeps that text out of every output, argv and environment and out of any core dump (not dumpable, core limit 0); a wrong passphrase pages and sends nothing; a bad flag or passphrase file exits 2 naming it, and so does the flag on a mainnet journal, before any node or lease call | `the_pilot_settings_are_refused_naming_them`, `the_pilot_flag_is_refused_on_a_mainnet_journal`, `the_binary_can_dump_no_core`, `the_pilot_flag_signs_with_the_operators_wallet`, `a_wrong_passphrase_pages_and_sends_nothing`, `the_pilot_flag_makes_no_wallet` | deployment needs (B1) |
 | 48 | While the lease is held the binary says `lease held` at least once a minute of its clock, two lines never more than 60 s apart, beside each change of state; a lease dropped after its renewal answered says no `lease held` | `held_lease_lines_are_never_a_minute_apart`, `a_dropped_lease_says_no_held_line`, `the_binary_says_lease_held_each_minute` | deployment needs (B2) |
-| 49 | The service's image builds in CI on digest-pinned bases, runs as a user other than root, holds no file named like a secret and no secret argument, and its binary answers; the check fails hard without Docker | `check/ci_jobs.py` and `check/ci_jobs_selftest.py` (the Dockerfile rules), `check/docker_build.sh`, `check/docker_build_selftest.sh` | deployment needs (B3) |
+| 49 | The service's image builds in CI on digest-pinned bases, runs as a user other than root, holds no file named like a secret and no secret argument, and its binary answers; a repository with no Dockerfile fails the rules; the check fails hard without Docker | `check/ci_jobs.py` and `check/ci_jobs_selftest.py` (the Dockerfile rules, a missing Dockerfile among them), `check/docker_build.sh`, `check/docker_build_selftest.sh` | deployment needs (B3) |
 
 Verify: `eval "$(check/bitcoind.sh)" && eval "$(check/exchange.sh)"`, then `cargo test --workspace
 --locked > test.log 2>&1 && python3 check/test_inventory.py test.log`: `PASS`, with the service's
