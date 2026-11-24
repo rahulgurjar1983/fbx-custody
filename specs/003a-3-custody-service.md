@@ -1446,6 +1446,23 @@ present. Test (`tests/service.rs`): `the_pilot_flag_is_refused_on_a_mainnet_jour
 journal answer: exit 2 naming the flag; the node's port gets no connection; the exchange gets no
 request but `journal`).
 
+**R2, no core dump holds the passphrase.** First thing at its start, before it reads any setting
+and so before the passphrase file, the binary makes itself not dumpable (`prctl(PR_SET_DUMPABLE,
+0)`) and sets its core size limit to 0, soft and hard (`setrlimit(RLIMIT_CORE, 0)`), through
+`rustix` (already a dependency; its `process` feature). If either call fails it exits 2 naming
+it. Not dumpable, the kernel also refuses the process's own user its `/proc/<pid>/environ` and
+`mem`. Plan 1zb's unit sets `LimitCORE=0` too. Build or buy: searched on 2026-11-24, "Rust
+secrecy zeroize crate keep secret out of core dump prctl PR_SET_DUMPABLE": `zeroize` clears a
+value when it is dropped and leaves `mlock` and the like out of scope
+(https://docs.rs/crate/zeroize), and `secrecy` wraps it; neither keeps a core dump from holding
+a secret the process keeps until it ends, and the text is copied into each `walletpassphrase`
+request body anyway. So neither is used: the dump bar covers every copy, and `Passphrase`'s
+`Debug` already hides the value. Test (`tests/pilot_wallet.rs`):
+`the_binary_can_dump_no_core` (the binary under the pilot flag, holding the lease: its
+`/proc/<pid>/limits` gives a core size of 0 soft and hard, and its `/proc/<pid>/environ` refuses
+its owner); `the_pilot_flag_signs_with_the_operators_wallet` reads the argv only, the environment
+being the test's own.
+
 ## 9. Done when
 
 Every test runs the real service library, or the binary where the outcome is a start or an exit,
@@ -1510,7 +1527,7 @@ waits for (section 8) and counts as not done until then.
 | 44 | A `broadcast` held at the node proxy past a pause lands; the next pass journals it (`sent`), and nothing else is broadcast on the paused rail | `a_broadcast_held_past_a_pause_is_journaled_and_alone` | 6, blocked |
 | 45 | With 3b's backend in place of the node's: a bump or a cancel reuses a live attempt's nonce, and a `send` at a new nonce is asked for only after a live `not_paid` resolution | `a_new_nonce_waits_for_not_paid` | none here: it runs when 3b's backend and 1m's Rust land |
 | 46 | Every node test runs on a pruned node with `-blockfilterindex` and no `-txindex`. The backend refuses a node without the filter index, and a wallet born before the pruned blocks. Once a block they need is pruned, `origin` and `spenders` are errors naming the call and Core's "Block not available", never an empty answer (pruned while the read waits at the node RPC proxy, after the birth check passed). `origin` refuses a deposit whose block left the chain, also when it leaves while `origin` reads (the node RPC proxy holds `getrawtransaction`) | `a_node_without_a_block_filter_index_is_refused`, `a_wallet_born_before_the_pruned_blocks_is_refused`, `a_pruned_block_is_an_error_for_origin_and_spenders`, `origin_refuses_a_deposit_block_that_left_the_chain` | 5 |
-| 47 | Under `FBX_BITCOIN_PILOT` the binary opens the operator's encrypted wallet, creates none, signs with the passphrase file's text unlocked for one call, and keeps that text out of every output, argv and environment; a wrong passphrase pages and sends nothing; a bad flag or passphrase file exits 2 naming it, and so does the flag on a mainnet journal, before any node or lease call | `the_pilot_settings_are_refused_naming_them`, `the_pilot_flag_is_refused_on_a_mainnet_journal`, `the_pilot_flag_signs_with_the_operators_wallet`, `a_wrong_passphrase_pages_and_sends_nothing`, `the_pilot_flag_makes_no_wallet` | deployment needs (B1) |
+| 47 | Under `FBX_BITCOIN_PILOT` the binary opens the operator's encrypted wallet, creates none, signs with the passphrase file's text unlocked for one call, and keeps that text out of every output, argv and environment and out of any core dump (not dumpable, core limit 0); a wrong passphrase pages and sends nothing; a bad flag or passphrase file exits 2 naming it, and so does the flag on a mainnet journal, before any node or lease call | `the_pilot_settings_are_refused_naming_them`, `the_pilot_flag_is_refused_on_a_mainnet_journal`, `the_binary_can_dump_no_core`, `the_pilot_flag_signs_with_the_operators_wallet`, `a_wrong_passphrase_pages_and_sends_nothing`, `the_pilot_flag_makes_no_wallet` | deployment needs (B1) |
 | 48 | While the lease is held the binary says `lease held` at least once a minute of its clock, beside each change of state | `a_held_lease_is_said_once_a_minute`, `the_binary_says_lease_held_each_minute` | deployment needs (B2) |
 | 49 | The service's image builds in CI on digest-pinned bases, runs as a user other than root, holds no file named like a secret and no secret argument, and its binary answers; the check fails hard without Docker | `check/ci_jobs.py` and `check/ci_jobs_selftest.py` (the Dockerfile rules), `check/docker_build.sh`, `check/docker_build_selftest.sh` | deployment needs (B3) |
 
