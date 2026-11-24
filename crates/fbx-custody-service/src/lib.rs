@@ -2034,44 +2034,17 @@ pub enum Renewal {
     Superseded,
 }
 
-/// How long a held lease goes without its line before `lease held` is said again (plan 1zb's
-/// health check wants one at most 90 s old).
-pub const HELD_LINE_EVERY: Duration = Duration::from_mins(1);
+/// How long after the last line `lease held` is due again while held.
+///
+/// With the timer's tick two lines are at most 50 s apart, under the 60 s of spec 3a-3 review
+/// round 1 R4 and the 90 s of plan 1zb's health check.
+pub const HELD_LINE_EVERY: Duration = Duration::from_secs(45);
 
-/// The lease task's standard output: each change of state, and `lease held` again at the first
-/// renewal held [`HELD_LINE_EVERY`] or more after the last line said.
-#[derive(Debug, Clone, Default)]
-pub struct LeaseLines {
+/// The last lease line said and when, on the lease's clock.
+#[derive(Debug, Clone, Copy, Default)]
+struct LeaseLines {
     said: Option<&'static str>,
     at: Duration,
-}
-
-impl LeaseLines {
-    /// Nothing said yet.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            said: None,
-            at: Duration::ZERO,
-        }
-    }
-
-    /// The line to say for `renewal`, made at `now` on the lease's clock, if any.
-    pub fn line(&mut self, renewal: &Renewal, now: Duration) -> Option<&'static str> {
-        let state = match renewal {
-            Renewal::Taken { .. } => "lease held",
-            Renewal::Standby => "lease standby",
-            Renewal::Late | Renewal::Failed(_) | Renewal::Superseded => "lease lost",
-        };
-        let again = matches!(renewal, Renewal::Taken { .. })
-            && now.saturating_sub(self.at) >= HELD_LINE_EVERY;
-        if self.said == Some(state) && !again {
-            return None;
-        }
-        self.said = Some(state);
-        self.at = now;
-        Some(state)
-    }
 }
 
 /// The caller side of the custody lease (spec 1o section 4; spec 3a-3 section 4).
@@ -2090,6 +2063,7 @@ struct LeaseState {
     held: Option<Held>,
     length: Option<Duration>,
     drops: u64,
+    lines: LeaseLines,
 }
 
 impl<C: Clone> Clone for Lease<C> {
@@ -2152,6 +2126,55 @@ impl<C: Clock> Lease<C> {
         match self.holding() {
             Some(held) => held.deadline.saturating_sub(now),
             None => self.state().length.unwrap_or(FIRST_CALL_BOUND),
+        }
+    }
+
+    /// Says `renewal`'s line through `out` when one is due: each change of state, and `lease held`
+    /// again [`HELD_LINE_EVERY`] after the last line. `lease held` is said only while the shared
+    /// state, read now under its lock, holds the token the renewal took before its deadline;
+    /// `out` runs under that lock, so no drop comes between the reading and the line.
+    pub fn say(&self, renewal: &Renewal, out: impl FnOnce(&'static str)) {
+        let mut state = self.state();
+        let now = self.clock.now();
+        let line = match renewal {
+            Renewal::Taken { token, .. } => {
+                if state
+                    .held
+                    .filter(|held| now < held.deadline)
+                    .map(|held| held.token)
+                    != Some(*token)
+                {
+                    return;
+                }
+                "lease held"
+            }
+            Renewal::Standby => "lease standby",
+            Renewal::Late | Renewal::Failed(_) | Renewal::Superseded => "lease lost",
+        };
+        let again = line == "lease held" && now.saturating_sub(state.lines.at) >= HELD_LINE_EVERY;
+        if state.lines.said == Some(line) && !again {
+            return;
+        }
+        state.lines = LeaseLines {
+            said: Some(line),
+            at: now,
+        };
+        out(line);
+    }
+
+    /// Says `lease held` through `out` when it is due again: the last line said was `lease held`,
+    /// [`HELD_LINE_EVERY`] or more ago, and the shared state, read now under its lock, holds the
+    /// lease before its deadline. The binary calls it on its own timer, so a renewal in flight
+    /// does not delay the line.
+    pub fn say_held(&self, out: impl FnOnce(&'static str)) {
+        let mut state = self.state();
+        let now = self.clock.now();
+        if state.held.is_some_and(|held| now < held.deadline)
+            && state.lines.said == Some("lease held")
+            && now.saturating_sub(state.lines.at) >= HELD_LINE_EVERY
+        {
+            state.lines.at = now;
+            out("lease held");
         }
     }
 

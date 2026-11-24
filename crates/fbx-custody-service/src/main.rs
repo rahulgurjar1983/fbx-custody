@@ -5,8 +5,7 @@ use std::process::ExitCode;
 use fbx_custody_node::{BitcoinNode, Rpc};
 use fbx_custody_service::pass::{Page, Rail, Service};
 use fbx_custody_service::{
-    EXIT_REFUSED, Exchange, FIRST_CALL_BOUND, Holder, Lease, LeaseLines, Settings, SystemClock,
-    TICK,
+    EXIT_REFUSED, Exchange, FIRST_CALL_BOUND, Holder, Lease, Settings, SystemClock, TICK,
 };
 
 #[tokio::main]
@@ -64,6 +63,7 @@ async fn main() -> ExitCode {
     }
     let lease = Lease::new(Holder::random(), SystemClock::new());
     tokio::spawn(keep(lease.clone(), exchange.clone()));
+    tokio::spawn(remind(lease.clone()));
     let mut service = Service::new(exchange, lease, rails, settings.watch_blocks)
         .fee_cap(settings.bitcoin_fee_cap);
     loop {
@@ -81,16 +81,21 @@ async fn main() -> ExitCode {
     }
 }
 
-/// The lease task: a renewal every tick, whatever the passes do, saying each change of state and
-/// `lease held` again once a minute while held.
+/// The lease task: a renewal every tick, whatever the passes do, saying each change of state.
 async fn keep(mut lease: Lease<SystemClock>, exchange: Exchange) {
-    let mut lines = LeaseLines::new();
     loop {
         let renewal = lease.renew(&exchange).await;
-        if let Some(line) = lines.line(&renewal, lease.now()) {
-            println!("{line}");
-        }
+        lease.say(&renewal, |line| println!("{line}"));
         tokio::time::sleep(TICK).await;
+    }
+}
+
+/// The line timer: every tick, `lease held` again when it is due, whether or not a renewal is in
+/// flight.
+async fn remind(lease: Lease<SystemClock>) {
+    loop {
+        tokio::time::sleep(TICK).await;
+        lease.say_held(|line| println!("{line}"));
     }
 }
 
