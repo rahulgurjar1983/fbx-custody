@@ -6,6 +6,8 @@ for t in docker cargo python3 tee tar grep od tr tail rm mktemp dirname; do
 done
 docker info >/dev/null 2>&1 || { echo "FAIL: the docker daemon does not answer: the image cannot be run" >&2; exit 1; }
 root="$(cd "$(dirname "$0")/.." && pwd)"
+[ -f "$root/check/ca_store.sh" ] || { echo "FAIL: $root/check/ca_store.sh is missing" >&2; exit 1; }
+. "$root/check/ca_store.sh"
 [ -f "$root/Dockerfile" ] || { echo "FAIL: $root/Dockerfile is missing" >&2; exit 1; }
 tag="fbx-custody:run-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
 work="$(mktemp -d)"
@@ -24,9 +26,9 @@ docker build --progress plain --build-arg CARGO_BUILD_JOBS="${FBX_DOCKER_JOBS:-2
 container="$(docker create "$tag")"
 docker export "$container" | tar -t > "$work/files"
 [ -s "$work/files" ] || { echo "FAIL: the image's file list is empty" >&2; exit 1; }
-store='^(etc/ssl/certs/.*[^/]|etc/ssl/cert\.pem|etc/pki/.*[^/]|usr/share/ca-certificates/.*[^/])$'
-if grep -Eq "$store" "$work/files"; then
-  echo "FAIL: the image holds a CA store: $(grep -E "$store" "$work/files" | head -n 5 | tr '\n' ' ')" >&2
+store="$(ca_store_files "$work/files")"
+if [ -n "$store" ]; then
+  echo "FAIL: the image holds a CA store: $(head -n 5 <<<"$store" | tr '\n' ' ')" >&2
   exit 1
 fi
 rc=0
