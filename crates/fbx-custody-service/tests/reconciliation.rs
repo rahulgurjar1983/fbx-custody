@@ -163,10 +163,10 @@ impl World {
         (user, address)
     }
 
-    async fn withdraw(&self, user: &User) -> u64 {
+    async fn withdraw(&self, user: &User, client_id: u64) -> u64 {
         self.server.may_withdraw(user).await;
         let to = self.chain.miner_address().to_string();
-        user.withdraw(&to, AMOUNT).await
+        user.withdraw_with(&to, AMOUNT, client_id).await
     }
 
     /// A fresh address of the service's own wallet, given to no account.
@@ -175,6 +175,31 @@ impl World {
             .wallet("fbx")
             .call("getnewaddress", &[])
             .expect("an address of the service's wallet")
+    }
+
+    /// Spends `OUTSIDE` from the service's wallet with the wallet's own `sendtoaddress`, outside
+    /// the journal, and makes it final; gives its fee.
+    fn spend_outside(&self) -> u64 {
+        let wallet = self.chain.wallet("fbx");
+        let to = self.chain.miner_address().to_string();
+        let spent: String = wallet
+            .call(
+                "sendtoaddress",
+                &[
+                    json!(to),
+                    json!(bitcoin::Amount::from_sat(OUTSIDE).to_btc()),
+                ],
+            )
+            .expect("a coin spent outside the journal");
+        self.chain.settle();
+        self.chain.mine(6);
+        let tx: Value = wallet
+            .call("gettransaction", &[json!(spent)])
+            .expect("the outflow");
+        bitcoin::SignedAmount::from_btc(tx["fee"].as_f64().expect("a fee"))
+            .expect("a fee")
+            .unsigned_abs()
+            .to_sat()
     }
 }
 
@@ -271,7 +296,7 @@ async fn reconciliation_differences() {
         "a final deposit not yet credited is listed as such"
     );
     let record = world.last().await;
-    assert_eq!(txids(&record["final_unjournaled_in"]), [late.clone()]);
+    assert_eq!(txids(&record["final_unjournaled_in"]), [late]);
     assert_eq!(record["owed"], json!(FUNDS.to_string()));
     tick_until(&mut service, "the late credit", async || {
         world.watch().await["dispositions"]
@@ -308,25 +333,7 @@ async fn reconciliation_differences() {
         json!((FUNDS + PAID + STRANGER).to_string())
     );
 
-    let wallet = world.chain.wallet("fbx");
-    let to = world.chain.miner_address().to_string();
-    let spent: String = wallet
-        .call(
-            "sendtoaddress",
-            &[
-                json!(to),
-                json!(bitcoin::Amount::from_sat(OUTSIDE).to_btc()),
-            ],
-        )
-        .expect("a coin spent outside the journal");
-    world.chain.settle();
-    world.chain.mine(6);
-    let tx: Value = wallet
-        .call("gettransaction", &[json!(spent)])
-        .expect("the outflow");
-    let fee = bitcoin::Amount::from_btc(-tx["fee"].as_f64().expect("a fee"))
-        .expect("a fee")
-        .to_sat();
+    let fee = world.spend_outside();
     let reconciled = service.reconcile().await;
     let shortage = -i128::from(OUTSIDE + fee);
     assert_eq!(
@@ -347,7 +354,7 @@ async fn reconciliation_is_zero_through_a_send_and_a_bump() {
     let mut service = world.service().await;
     let (user, _) = world.funded(&mut service, 2).await;
 
-    let id = world.withdraw(&user).await;
+    let id = world.withdraw(&user, 1).await;
     tick_until(&mut service, "the send sent", async || {
         world
             .attempts(id)
@@ -384,7 +391,7 @@ async fn reconciliation_is_zero_through_a_send_and_a_bump() {
     assert_eq!(answered(&service.reconcile().await), 0, "a completed send");
     assert_eq!(world.last().await["final_unjournaled_out"], json!([]));
 
-    let id = world.withdraw(&user).await;
+    let id = world.withdraw(&user, 2).await;
     tick_until(&mut service, "the second send sent", async || {
         world
             .attempts(id)
