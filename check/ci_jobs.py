@@ -14,6 +14,7 @@ SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"@sha256:[0-9a-f]{64}")
 SECRET = re.compile(r"\bsecrets\s*[.[]", re.IGNORECASE)
 FETCH_ONLY = "check/exchange.sh fetch"
+SECRET_NAME = re.compile(r"passphrase|password|secret|token|key", re.IGNORECASE)
 
 
 def step_problems(steps, where):
@@ -106,6 +107,56 @@ def action_problems(action, name):
     return step_problems(runs.get("steps"), name)
 
 
+def instructions(text):
+    lines, current = [], ""
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if not current and (not stripped or stripped.startswith("#")):
+            continue
+        if stripped.endswith("\\"):
+            current += stripped[:-1] + " "
+            continue
+        lines.append(current + stripped)
+        current = ""
+    if current:
+        lines.append(current)
+    for line in lines:
+        word, _, rest = line.partition(" ")
+        yield word.upper(), rest.split()
+
+
+def dockerfile_problems(text, name):
+    found, stages, user, started = [], set(), None, False
+    for word, args in instructions(text):
+        if word == "FROM":
+            words = [a for a in args if not a.startswith("--")]
+            image = words[0] if words else ""
+            if image.lower() not in stages and not DIGEST.search(image):
+                found.append(f"{name}: FROM {image!r} is not pinned to a digest")
+            if len(words) >= 3 and words[1].lower() == "as":
+                stages.add(words[2].lower())
+            user, started = None, True
+        elif word == "COPY":
+            for a in args:
+                if a.startswith("--from="):
+                    source = a[len("--from="):]
+                    if source.lower() not in stages and not source.isdigit() and not DIGEST.search(source):
+                        found.append(f"{name}: COPY --from={source} is not an earlier stage or an image pinned to a digest")
+        elif word == "USER":
+            user = args[0] if args else ""
+        elif word in ("ARG", "ENV"):
+            if word == "ENV" and args and "=" not in args[0]:
+                names = args[:1]
+            else:
+                names = [a.split("=", 1)[0] for a in args if word == "ARG" or "=" in a]
+            found += [f"{name}: {word} {n} is named like a secret, which a layer keeps" for n in names if SECRET_NAME.search(n)]
+    if not started:
+        found.append(f"{name}: no FROM")
+    elif user is None or user.split(":")[0] in ("", "0", "root"):
+        found.append(f"{name}: the last stage runs as {user or 'root'}, not as a user other than root")
+    return found
+
+
 def load(path):
     try:
         return yaml.safe_load(path.read_text()), None
@@ -133,13 +184,16 @@ def main():
     for path in actions:
         data, error = load(path)
         fails += [error] if error else action_problems(data, str(path.relative_to(args.root)))
+    dockerfiles = [] if args.files else [p for p in [args.root / "Dockerfile"] if p.is_file()]
+    for path in dockerfiles:
+        fails += dockerfile_problems(path.read_text(), path.name)
     for f in fails:
         print(f"FAIL {f}")
     if fails:
         sys.exit(f"{len(fails)} failed")
     print(
         f"PASS: every job in {len(workflows)} workflow file(s) runs on the fleet, and no step there or in "
-        f"{len(actions)} local action(s) uses a setup or cache action or an unpinned action, and every step, service and job image is pinned, and a secret is only in the env of a step that runs {FETCH_ONLY!r} alone"
+        f"{len(actions)} local action(s) uses a setup or cache action or an unpinned action, and every step, service and job image is pinned, and a secret is only in the env of a step that runs {FETCH_ONLY!r} alone, and {len(dockerfiles)} Dockerfile(s) pin every base image by digest, end as a user other than root and name no secret"
     )
 
 
