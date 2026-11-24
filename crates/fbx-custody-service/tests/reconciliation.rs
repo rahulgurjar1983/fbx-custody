@@ -14,7 +14,7 @@ use chain::Chain;
 use chain::proxy::{Proxy as NodeProxy, Step as NodeStep};
 use common::{Loser, Pki, REGTEST, Server, User};
 use fbx_custody_node::BitcoinNode;
-use fbx_custody_service::pass::{End, Rail, Reconciliation, Service, Step};
+use fbx_custody_service::pass::{End, RECONCILE_BOUND, Rail, Reconciliation, Service, Step};
 use fbx_custody_service::{Clock, Exchange, Holder, Lease, Renewal, SystemClock, TICK, TestClock};
 use serde_json::{Value, json};
 
@@ -598,4 +598,58 @@ async fn a_credited_deposit_past_the_cursor_is_not_listed() {
         (&record["final_unjournaled_in"], &record["owed"]),
         (&json!([]), &json!(PAID.to_string()))
     );
+}
+
+#[tokio::test]
+async fn a_reconciliation_over_its_bound_is_dropped() {
+    let world = World::new().await;
+    let proxy = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let backend = BitcoinNode::connect(world.chain.rpc_at(&proxy.url, "fbx"))
+        .await
+        .expect("the backend connects through the proxy");
+    let clock = TestClock::default();
+    let mut service = World::custodian(world.client(), clock.clone(), backend);
+    take_over(&mut service).await;
+    proxy.hold("listsinceblock");
+    for (try_, pages) in [(1, 0), (2, 1)] {
+        let arrived = proxy.count("listsinceblock", NodeStep::Arrived);
+        let (reconciled, ()) = tokio::join!(service.reconcile(), async {
+            proxy
+                .reached("listsinceblock", NodeStep::Arrived, arrived + 1)
+                .await;
+            clock.advance(RECONCILE_BOUND);
+        });
+        assert_eq!(
+            proxy.count("listsinceblock", NodeStep::Answered),
+            0,
+            "try {try_}: the call returned while the node call is still held"
+        );
+        assert_eq!(reconciled.len(), 1, "{reconciled:?}");
+        assert_eq!(
+            (&reconciled[0].end, reconciled[0].difference),
+            (&End::OverBound, None),
+            "try {try_}: dropped at its bound"
+        );
+        assert_eq!(
+            pages_of(&reconciled, "reconciliation"),
+            pages,
+            "try {try_}: a page only when the next one is dropped too: {reconciled:?}"
+        );
+        assert_eq!(
+            world.reconciliations().await.len(),
+            0,
+            "try {try_}: nothing is sent"
+        );
+        assert!(
+            matches!(service.renew().await, Renewal::Taken { .. }),
+            "the lease is still held"
+        );
+    }
+    proxy.release("listsinceblock");
+    assert_eq!(
+        answered(&service.reconcile().await),
+        0,
+        "released, the next one answers"
+    );
+    assert_eq!(world.reconciliations().await.len(), 1);
 }
