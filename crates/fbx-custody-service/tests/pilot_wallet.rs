@@ -214,13 +214,35 @@ impl Binary {
         .await
     }
 
-    /// The bytes of the process's argv and environment, as the kernel shows them to its owner.
-    fn argv_and_environment(&self) -> Vec<u8> {
+    /// The process's directory in `/proc`.
+    fn proc(&self) -> PathBuf {
         let pid = self.child.id().expect("a running service");
-        let proc = PathBuf::from(format!("/proc/{pid}"));
-        let mut bytes = std::fs::read(proc.join("cmdline")).expect("the argv");
-        bytes.extend(std::fs::read(proc.join("environ")).expect("the environment"));
-        bytes
+        PathBuf::from(format!("/proc/{pid}"))
+    }
+
+    /// The bytes of the process's argv, as the kernel shows them to its owner.
+    fn argv(&self) -> Vec<u8> {
+        std::fs::read(self.proc().join("cmdline")).expect("the argv")
+    }
+
+    /// What the kernel answers the process's owner who reads its environment: a process that is
+    /// not dumpable refuses it.
+    fn environment(&self) -> std::io::Result<Vec<u8>> {
+        std::fs::read(self.proc().join("environ"))
+    }
+
+    /// The soft and hard core size limits, as `/proc/<pid>/limits` gives them.
+    fn core_limits(&self) -> (String, String) {
+        let limits = std::fs::read_to_string(self.proc().join("limits")).expect("the limits");
+        let line = limits
+            .lines()
+            .find(|l| l.starts_with("Max core file size"))
+            .expect("a core size line");
+        let mut fields = line["Max core file size".len()..].split_whitespace();
+        (
+            fields.next().expect("a soft limit").to_owned(),
+            fields.next().expect("a hard limit").to_owned(),
+        )
     }
 
     /// Runs to its exit within `limit` and gives the exit code and every line.
@@ -323,7 +345,8 @@ async fn the_pilot_flag_signs_with_the_operators_wallet() {
     world.operators_wallet();
     let before = world.chain.wallets_on_disk();
     let dir = tempfile::tempdir().expect("a directory");
-    let binary = Binary::start(&world.settings(dir.path(), PASSPHRASE).await);
+    let settings = world.settings(dir.path(), PASSPHRASE).await;
+    let binary = Binary::start(&settings);
     binary
         .until("lease held", Duration::from_mins(1), |l| l == "lease held")
         .await;
@@ -361,19 +384,44 @@ async fn the_pilot_flag_signs_with_the_operators_wallet() {
         "the service made no wallet"
     );
     assert_eq!(binary.pages(), Vec::<String>::new(), "no page");
-    let process = binary.argv_and_environment();
     assert!(
-        contains(&process, "FBX_BITCOIN_PASSPHRASE_FILE="),
-        "the environment is read"
+        !contains(&binary.argv(), PASSPHRASE),
+        "the passphrase is not in argv"
     );
     assert!(
-        !contains(&process, PASSPHRASE),
-        "the passphrase is in neither argv nor the environment"
+        settings.iter().all(|(_, v)| !v.contains(PASSPHRASE)),
+        "the environment the test gives holds only the passphrase file's path"
+    );
+    assert_eq!(
+        binary.environment().map(|b| b.len()).map_err(|e| e.kind()),
+        Err(std::io::ErrorKind::PermissionDenied),
+        "no other process of its user reads the environment it holds now"
     );
     let said = binary.said();
     assert!(
         !said.iter().any(|l| l.contains(PASSPHRASE)),
         "the passphrase is in no output line: {said:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_binary_can_dump_no_core() {
+    let world = World::new().await;
+    world.operators_wallet();
+    let dir = tempfile::tempdir().expect("a directory");
+    let binary = Binary::start(&world.settings(dir.path(), PASSPHRASE).await);
+    binary
+        .until("lease held", Duration::from_mins(1), |l| l == "lease held")
+        .await;
+    assert_eq!(
+        binary.core_limits(),
+        ("0".to_owned(), "0".to_owned()),
+        "the core size limit is 0, soft and hard"
+    );
+    assert_eq!(
+        binary.environment().map(|b| b.len()).map_err(|e| e.kind()),
+        Err(std::io::ErrorKind::PermissionDenied),
+        "the process is not dumpable: the kernel refuses its owner its environment"
     );
 }
 
