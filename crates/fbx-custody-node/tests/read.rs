@@ -8,7 +8,7 @@ use fbx_custody_node::{BitcoinNode, Journal, POOL_IDLE, chain_network};
 use serde_json::{Value, json};
 
 mod common;
-use common::proxy::Proxy;
+use common::proxy::{Proxy, Step};
 use common::{Chain, account};
 
 fn amounts(deposits: &[Deposit]) -> Vec<(String, u64, u32)> {
@@ -300,7 +300,9 @@ fn refuses_a_chain_other_than_regtest_and_testnet4() {
 /// The one node test that waits in real time: the pool's idle bound runs on the HTTP client's own
 /// `Instant`, which no test clock moves, so the only honest proof is a quiet of [`POOL_IDLE`] and a
 /// second. Bitcoin Core closes a connection idle for 30 s (`custody-s4r1-spike-idle.txt`); a call
-/// after a quiet longer than [`POOL_IDLE`] must not go out on the old connection.
+/// after a quiet longer than [`POOL_IDLE`] must not go out on an older connection. Whether a call
+/// right after another reuses its connection is a race in the client (it puts a connection back
+/// in its pool from a task of its own, `custody-img-pool-fix.txt`), so the test claims nothing of it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_connection_idle_past_the_pool_bound_is_not_reused() {
     let chain = Chain::start();
@@ -310,18 +312,18 @@ async fn a_connection_idle_past_the_pool_bound_is_not_reused() {
         .await
         .expect("the backend connects through the proxy");
     custody.tip().await.expect("a tip");
-    let open = proxy.connections();
     custody.tip().await.expect("a tip right after");
-    assert_eq!(
-        proxy.connections(),
-        open,
-        "a call right after another reuses its connection"
-    );
     tokio::time::sleep(POOL_IDLE + std::time::Duration::from_secs(1)).await;
+    let older = proxy.connections();
+    let seen = proxy.events().len();
     custody.tip().await.expect("a tip after the quiet");
-    assert_eq!(
-        proxy.connections(),
-        open + 1,
-        "a call after a quiet past POOL_IDLE opens a new connection"
+    let after: Vec<usize> = proxy.events()[seen..]
+        .iter()
+        .filter(|e| e.step == Step::Arrived)
+        .map(|e| e.connection)
+        .collect();
+    assert!(
+        !after.is_empty() && after.iter().all(|c| *c > older),
+        "after a quiet past POOL_IDLE no request goes out on any of the {older} older connections: {after:?}"
     );
 }
