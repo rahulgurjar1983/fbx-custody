@@ -566,3 +566,36 @@ async fn reconciliation_runs_once_a_minute() {
     assert_eq!(answered(&service.reconcile_due().await), 0, "one at 60 s");
     assert_eq!(world.reconciliations().await.len(), 2);
 }
+
+#[tokio::test]
+async fn a_credited_deposit_past_the_cursor_is_not_listed() {
+    let world = World::new().await;
+    let mut first = world.service().await;
+    let (user, address) = world.account(&mut first).await;
+    world.chain.pay(&address, PAID);
+    world.chain.mine(6);
+    drop(first);
+    let mut killed = world.service().await;
+    take_over(&mut killed).await;
+    let reports = killed.pass().await;
+    assert_eq!(
+        reports.iter().map(|r| &r.end).collect::<Vec<_>>(),
+        [&End::NewGeneration],
+        "a new process's first gate check ends the pass after the credit: {reports:?}"
+    );
+    assert_eq!(user.btc().await, PAID.to_string(), "credited");
+    let cursors = world
+        .read(&format!("/internal/v1/cursors?rail={RAIL}"))
+        .await;
+    assert_eq!(cursors["cursors"], json!([]), "the cursor did not move");
+    assert_eq!(
+        answered(&killed.reconcile().await),
+        0,
+        "the credited deposit past the cursor is not listed"
+    );
+    let record = world.last().await;
+    assert_eq!(
+        (&record["final_unjournaled_in"], &record["owed"]),
+        (&json!([]), &json!(PAID.to_string()))
+    );
+}
