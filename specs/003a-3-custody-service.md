@@ -1350,7 +1350,9 @@ final and not completed with its out entry, completed; the same for a bump);
 mined, the read goes on: a second try sends `"0"`; three such moves: no `reconcile` call, one
 page); `a_lost_reconcile_answer_is_not_repeated` (the exchange proxy loses the answer: one record,
 and the next call takes a new cut); `reconciliation_runs_once_a_minute` (the test clock: a run at
-the first call, none 59 s later, one at 60 s).
+the first call, none 59 s later, one at 60 s); `a_credited_deposit_past_the_cursor_is_not_listed`
+(row 24: a deposit credited by a pass a new process's first gate check ended before its cursor
+moved is not listed in `final_unjournaled_in`, and the answer is `"0"`).
 
 **Build or buy.** Searched on 2026-11-24, "Bitcoin Core RPC wallet balance at a block height":
 Core has no balance-at-height call (`getbalances` gives the balances at the wallet's last
@@ -1400,7 +1402,7 @@ waits for (section 8) and counts as not done until then.
 | 21 | A `broadcast` held at the node proxy across a takeover sends only journaled bytes; a `relock` held across a takeover and then the new holder's plan: no shared coin is authorized or signed | `a_held_broadcast_across_a_takeover_sends_journaled_bytes`, `a_held_relock_shares_no_coin` | 3 |
 | 22 | Two signatures over the same terms share every input; a `prepared` that loses the race (the test journals a second signature of the same terms first, under the service's lease, at a stop point after point 4) is answered with the first record, and the service broadcasts the first bytes | `two_signatures_of_one_terms_share_every_input`, `a_lost_prepared_race_broadcasts_the_journaled_bytes` | 3 |
 | 23 | `sign` spends exactly its terms; change pays the rail's journaled house address and no other address of the wallet; a fee above the cap is refused before the wallet signs, and nothing is journaled or broadcast | `sign_spends_exactly_its_terms`, `change_pays_the_journaled_house_address`, `a_fee_above_the_cap_is_not_signed` | 3 |
-| 24 | A tip that moves during a step's reads discards them and writes nothing; reconciliation answers `"0"` after deposits (a coin to an address of no account among them, which goes to suspense), a send and a bump, and a coin that leaves outside the journal gives a difference (measured, slice 4 plan) | `a_moving_tip_discards_the_steps_reads`, `reconciliation_differences`, `reconciliation_is_zero_through_a_send_and_a_bump` | 2, 4 |
+| 24 | A tip that moves during a step's reads discards them and writes nothing; reconciliation answers `"0"` after deposits (a coin to an address of no account among them, which goes to suspense), a send and a bump, and a coin that leaves outside the journal gives a difference (measured, slice 4 plan) | `a_moving_tip_discards_the_steps_reads`, `reconciliation_differences`, `reconciliation_is_zero_through_a_send_and_a_bump`, `a_credited_deposit_past_the_cursor_is_not_listed` | 2, 4 |
 | 25 | A bump and a cancel each share a coin with every live earlier attempt; no new `send` is planned while an earlier attempt is live; on a test journal a reorganisation that leaves two live attempts with no shared coin gets one cancel over both | `a_later_attempt_conflicts_with_every_live_attempt`, `no_new_send_while_an_attempt_is_live` | 3 |
 | 26 | Terms that share an outpoint with another withdrawal's live attempt are not signed | `no_coin_is_shared_with_another_withdrawal` | 3, 6 |
 | 27 | An attempt spent by another withdrawal's journaled attempt is `Dead`; on a test journal a stranger's spend that pays the destination is never failed and pages; a coin revived by a reorganisation between two acts is live at the next act | `spenders_are_classified_before_any_plan`, `a_revived_coin_is_live_at_the_next_act` | 3 |
