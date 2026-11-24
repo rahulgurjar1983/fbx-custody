@@ -121,6 +121,14 @@ sent. The exchange's `difference` is `"0"` through deposits, a coin to an addres
 a page. A refusal pages, a `409 lease` drops the lease, and a lost answer is not repeated: the next
 minute takes a new cut (row 24).
 
+For the pilot's certification host (fbx-exchange plan 1zb), `FBX_BITCOIN_PILOT=1` puts a test
+rail under the pilot's wallet rules: the binary opens the operator's encrypted descriptor wallet
+with `connect_pilot`, makes no wallet and no house address, and unlocks the wallet for one signing
+call at a time. `FBX_BITCOIN_PASSPHRASE_FILE` must then be set, owner-only and not empty; it is
+read once at the start (one trailing newline dropped) and its text is kept in memory only, never in
+argv, the environment or any output line. A wrong passphrase pages and sends nothing. The flag is
+`1` or unset; a passphrase file on a test journal without it exits 2 (row 47).
+
 - Verify: `check/exchange.sh fetch` (it clones fbx-exchange at its pinned commit, with
   `FBX_EXCHANGE_DEPLOY_KEY` through a short-lived `ssh-agent` when set) and
   `check/exchange_selftest.sh`: `PASS`; then `eval "$(check/exchange.sh)"` (it builds that commit
@@ -128,7 +136,7 @@ minute takes a new cut (row 24).
   deploy key) and `eval "$(check/bitcoind.sh)"`,
   `cargo test -p fbx-custody-service --locked > test.log 2>&1 && python3 check/test_inventory.py
   test.log --require tests/service.rs tests/clock.rs tests/deposits.rs tests/recovery.rs
-  tests/withdrawals.rs tests/reconciliation.rs`: `PASS`; then
+  tests/withdrawals.rs tests/reconciliation.rs tests/pilot_wallet.rs`: `PASS`; then
   `check/exchange.sh stop`.
 - Verify: `python3 check/test_hooks.py`: `PASS`. The stop point the tests end a pass with
   (`Service::stop_after`) and the clock they move by hand (`TestClock`) build only in the dev
