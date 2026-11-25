@@ -13,6 +13,9 @@ with no `setup-*` or cache action, its own Cargo and rustup homes under
 - Verify: `python3 check/ci_jobs.py && python3 check/ci_jobs_selftest.py` (needs PyYAML, which
   `check/ci_tools.sh` provides), then `check/ci_cleanup_selftest.sh && check/bitcoind_selftest.sh`:
   four `PASS` lines.
+- Verify: `git ls-files -z '*.sh' | xargs -0 shellcheck -S warning` with shellcheck 0.11.0 from
+  the hash-pinned shellcheck-py in `check/ci-requirements.txt` (`check/ci_tools.sh` installs it):
+  exit 0, no finding.
 - Verify: `eval "$(check/anvil.sh)"`, then `check/token_artifact.sh` and
   `cargo test -p fbx-custody-ethereum`.
 - The service's image (`Dockerfile`, spec 3a-3 deployment need B3, row 49) builds on
@@ -171,6 +174,9 @@ server and a custody leaf from `openssl` CSRs. The real exchange serves its cust
 the server leaf and takes the custody CA and the custody leaf's printed SPKI. The service's client
 and binary, given the server CA, the custody leaf and its key, read the journal. Given the custody
 CA or the operator CA instead, the binary is refused the server's certificate and never reads it.
+With the server CA configured, the binary is also refused a server leaf of the custody CA, of the
+operator CA, and of a CA that `SSL_CERT_FILE` and `SSL_CERT_DIR` name; the listener, every SPKI
+listed, refuses the operator leaf and a client leaf of the server CA.
 `check/exchange.sh` exports `FBX_PILOT_CERT_CA` and fails without the script or `openssl`.
 
 - Verify: `eval "$(check/bitcoind.sh)" && eval "$(check/exchange.sh)"`, then `cargo test -p
