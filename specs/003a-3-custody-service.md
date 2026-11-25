@@ -1641,6 +1641,33 @@ asserts `POOL_IDLE` under Bitcoin Core's 30 s `-rpcservertimeout`. Wrong builds:
 bytes to its end, decodes them lossily to look for pages, and fails on a read error instead of
 taking it as the end.
 
+### The pin to 29649ea4 and plan 1zb's check C.5, planned 2026-11-26
+
+**The pin moves** to fbx-exchange `29649ea4037364c863f654496cb5be905f7dac60` (main on 2026-11-26:
+`gh api repos/rahulgurjar1983/fbx-exchange/commits/main -q .sha`). Since `b4330885` the exchange
+gained an optional `expect_account` on a withdrawal's POST and cancel, an `account` field in
+withdrawals, deposits and deposit-address answers, and `GET /v1/rails` (plans 1zb, 1zc, 1zd). The
+service sends none of the new fields and reads none, so every test that starts the exchange runs
+again at the new pin, unchanged; a test the exchange's change turns red stops the move.
+
+**Check C.5 moves here** (owner ruling: into fbx-custody CI once `deploy/pilot-cert/cert-ca.sh` is
+on exchange main, which it is at the new pin). Plan 1zb slice 3 words it
+`the_custody_binary_trusts_only_the_server_ca`, red "one CA for both". The test
+(`tests/pilot_certs.rs`) runs the pinned exchange's own `cert-ca.sh`: `init` in a fresh
+`FBX_PILOT_CONFIG`, P-256 keys and CSRs made with `openssl` as plan 1zb's C.1 makes them, `sign
+server` and `sign custody`, and `ca server|custody|operator`. The real exchange takes the server
+leaf as `FBX_INTERNAL_CERT`/`FBX_INTERNAL_KEY`, the custody CA as `FBX_CUSTODY_CA` and the printed
+custody SPKI as `FBX_CUSTODY_LEAF_KEYS`. The service's client (`Exchange::connect`) with the server
+CA and the custody leaf reads the journal at `https://127.0.0.1` (the server leaf's only local
+SAN); the binary with those files reads it and refuses a wrong launch hash (exit 2); the binary
+given the custody CA or the operator CA as `FBX_CUSTODY_CA` keeps waiting on a certificate error
+and never reads the journal. `check/exchange.sh` exports `FBX_PILOT_CERT_CA`, the script's path in
+the pinned checkout, and fails hard when the script is not there or `openssl` is missing; the test
+fails naming `FBX_PILOT_CERT_CA` when it is not set (its red before the code commit).
+
+Build or buy: no tool to search for. The check runs the exchange's own `cert-ca.sh` (openssl) and
+this repo's own client and binary; nothing is hand-rolled.
+
 ## 9. Done when
 
 Every test runs the real service library, or the binary where the outcome is a start or an exit,
@@ -1710,6 +1737,7 @@ waits for (section 8) and counts as not done until then.
 | 49 | The service's image builds in CI on digest-pinned bases, runs as a user other than root, holds no file named like a secret and no secret argument, and its binary answers; a repository with no Dockerfile fails the rules; the check fails hard without Docker | `check/ci_jobs.py` and `check/ci_jobs_selftest.py` (the Dockerfile rules, a missing Dockerfile among them), `check/docker_build.sh`, `check/docker_build_selftest.sh` | deployment needs (B3) |
 | 50 | The image as built, with no system CA store, run against a real regtest node and the test exchange, says `lease held` and completes a pass with no `cause=node` page; the node client loads no platform roots and refuses a node URL other than `http`; the check fails hard without Docker | `the_image_holds_the_lease_and_passes` (`check/image_run.sh`), `an_https_node_url_is_refused` (both crates), `check/docker_build_selftest.sh` | the image's trust |
 | 51 | The node client follows no redirect, so no RPC body reaches another host; the image's file list holds no CA store file | `a_node_redirect_is_not_followed`, `check/image_run.sh` (the file list) | the image's trust, review round 1 |
+| 52 | The certificates the pinned exchange's `cert-ca.sh` makes are taken by the service's client and binary and by the exchange's custody listener; the binary given the custody or the operator CA as `FBX_CUSTODY_CA` is refused the server's certificate (plan 1zb C.5) | `the_custody_binary_trusts_only_the_server_ca` | the pin to 29649ea4 and C.5 |
 
 Verify: `eval "$(check/bitcoind.sh)" && eval "$(check/exchange.sh)"`, then `cargo test --workspace
 --locked > test.log 2>&1 && python3 check/test_inventory.py test.log`: `PASS`, with the service's
