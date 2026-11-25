@@ -40,7 +40,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: nightly-2026-08-04
-      - name: uv, Python and PyYAML, pinned and hash-checked (spec 1)
+      - name: uv, Python, PyYAML and shellcheck-py, pinned and hash-checked (spec 1)
         run: check/ci_tools.sh
         env:
           FBX_CI_TARGET: ${{ github.event_name == 'push' && 'main' || 'pr' }}
@@ -49,6 +49,10 @@ jobs:
           python3 check/ci_jobs.py
           python3 check/ci_jobs_selftest.py
           python3 check/test_inventory_selftest.py
+      - name: shellcheck 0.11.0 from the hash-checked shellcheck-py finds nothing at warning level in this repo's scripts
+        run: |
+          shellcheck --version | grep -qx 'version: 0.11.0'
+          git ls-files -z '*.sh' | xargs -0 shellcheck -S warning
       - name: the cleanup touches only this run's regtest nodes (spec 1)
         run: check/ci_cleanup_selftest.sh
       - name: the image checks fail, never skip, without Docker (spec 3a-3, deployment need B3, row 50)
