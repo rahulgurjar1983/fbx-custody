@@ -40,7 +40,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: nightly-2026-08-04
-      - name: uv, Python and PyYAML, pinned and hash-checked (spec 1)
+      - name: uv, Python, PyYAML and shellcheck-py, pinned and hash-checked (spec 1)
         run: check/ci_tools.sh
         env:
           FBX_CI_TARGET: ${{ github.event_name == 'push' && 'main' || 'pr' }}
@@ -49,6 +49,10 @@ jobs:
           python3 check/ci_jobs.py
           python3 check/ci_jobs_selftest.py
           python3 check/test_inventory_selftest.py
+      - name: shellcheck 0.11.0 from the hash-checked shellcheck-py finds nothing at warning level in this repo's scripts
+        run: |
+          shellcheck --version | grep -qx 'version: 0.11.0'
+          git ls-files -z '*.sh' | xargs -0 shellcheck -S warning
       - name: the cleanup touches only this run's regtest nodes (spec 1)
         run: check/ci_cleanup_selftest.sh
       - name: the image checks fail, never skip, without Docker (spec 3a-3, deployment need B3, row 50)
@@ -97,7 +101,7 @@ jobs:
         run: |
           set -o pipefail
           cargo +1.96.0 test --workspace --locked 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"
-          python3 check/test_inventory.py "$RUNNER_TEMP/cargo-test.log" --require tests/plan.rs tests/provider_urls_never_print.rs tests/url_secrets_never_print.rs tests/service.rs tests/harness.rs tests/clock.rs tests/deposits.rs tests/recovery.rs tests/withdrawals.rs tests/reconciliation.rs tests/pilot_wallet.rs | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 check/test_inventory.py "$RUNNER_TEMP/cargo-test.log" --require tests/plan.rs tests/provider_urls_never_print.rs tests/url_secrets_never_print.rs tests/service.rs tests/harness.rs tests/clock.rs tests/deposits.rs tests/recovery.rs tests/withdrawals.rs tests/reconciliation.rs tests/pilot_wallet.rs tests/pilot_certs.rs | tee -a "$GITHUB_STEP_SUMMARY"
       - name: cargo-hack
         run: cargo +1.96.0 hack check --workspace --each-feature --locked
       - name: cargo-udeps

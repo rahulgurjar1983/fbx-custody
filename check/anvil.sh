@@ -25,7 +25,7 @@ fi
 echo "$solc_sha256  $solc" | sha256sum -c --quiet - \
   || { rm -f "$solc"; echo "solc $solc_version does not have the pinned SHA-256" >&2; exit 1; }
 chmod 755 "$solc"
-rm -rf "$dir/bin"
+rm -rf "${dir:?}/bin"
 mkdir -p "$dir/bin"
 tar -xzf "$dir/$file" -C "$dir/bin"
 "$dir/bin/anvil" --version | head -n 1 | grep -qF "$version" || { echo "$dir/bin/anvil is not Foundry $version" >&2; exit 1; }
