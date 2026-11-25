@@ -164,6 +164,20 @@ timer and only while the shared lease state holds the lease, so two lines are at
   (`Service::stop_after`) and the clock they move by hand (`TestClock`) build only in the dev
   profile with the feature `test-util`; a release build with that feature has neither.
 
+## The pilot's certificates (fbx-exchange plan 1zb, check C.5)
+
+The pinned exchange's `deploy/pilot-cert/cert-ca.sh` makes the pilot's three CAs and signs a
+server and a custody leaf from `openssl` CSRs. The real exchange serves its custody listener with
+the server leaf and takes the custody CA and the custody leaf's printed SPKI. The service's client
+and binary, given the server CA, the custody leaf and its key, read the journal. Given the custody
+CA or the operator CA instead, the binary is refused the server's certificate and never reads it.
+`check/exchange.sh` exports `FBX_PILOT_CERT_CA` and fails without the script or `openssl`.
+
+- Verify: `eval "$(check/bitcoind.sh)" && eval "$(check/exchange.sh)"`, then `cargo test -p
+  fbx-custody-service --test pilot_certs --locked > test.log 2>&1 && python3
+  check/test_inventory.py test.log --require tests/pilot_certs.rs`: `PASS`; then
+  `check/exchange.sh stop`.
+
 ## URLs never print (spec 4)
 
 A `Debug`, `Display` or error text in any crate shows a provider or node URL's scheme, host and
