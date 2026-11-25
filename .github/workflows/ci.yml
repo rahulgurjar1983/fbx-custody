@@ -97,7 +97,7 @@ jobs:
         run: |
           set -o pipefail
           cargo +1.96.0 test --workspace --locked 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"
-          python3 check/test_inventory.py "$RUNNER_TEMP/cargo-test.log" --require tests/plan.rs tests/provider_urls_never_print.rs tests/url_secrets_never_print.rs tests/service.rs tests/harness.rs tests/clock.rs tests/deposits.rs tests/recovery.rs tests/withdrawals.rs tests/reconciliation.rs tests/pilot_wallet.rs | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 check/test_inventory.py "$RUNNER_TEMP/cargo-test.log" --require tests/plan.rs tests/provider_urls_never_print.rs tests/url_secrets_never_print.rs tests/service.rs tests/harness.rs tests/clock.rs tests/deposits.rs tests/recovery.rs tests/withdrawals.rs tests/reconciliation.rs tests/pilot_wallet.rs tests/pilot_certs.rs | tee -a "$GITHUB_STEP_SUMMARY"
       - name: cargo-hack
         run: cargo +1.96.0 hack check --workspace --each-feature --locked
       - name: cargo-udeps

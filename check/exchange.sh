@@ -64,6 +64,7 @@ case "${1:-}" in
 esac
 unset FBX_EXCHANGE_DEPLOY_KEY SSH_AUTH_SOCK SSH_AGENT_PID
 command -v cargo >/dev/null || { echo "cargo is required" >&2; exit 1; }
+command -v openssl >/dev/null || { echo "openssl is required: plan 1zb's check C.5 runs cert-ca.sh" >&2; exit 1; }
 [ -d "$src/.git" ] || { echo "$src is missing: run $0 fetch first" >&2; exit 1; }
 [ "$(git -C "$src" rev-parse HEAD)" = "$commit" ] || { echo "$src is not at fbx-exchange $commit" >&2; exit 1; }
 [ -z "$(git -C "$src" status --porcelain)" ] || { echo "$src has changes; remove $dir" >&2; exit 1; }
@@ -71,7 +72,10 @@ command -v cargo >/dev/null || { echo "cargo is required" >&2; exit 1; }
   || { echo "fbx-exchange $commit did not build" >&2; exit 1; }
 [ -x "$exe" ] || { echo "$exe was not built" >&2; exit 1; }
 [ -x "$recover" ] || { echo "$recover was not built" >&2; exit 1; }
+cert_ca="$src/deploy/pilot-cert/cert-ca.sh"
+[ -x "$cert_ca" ] || { echo "$cert_ca is missing or not executable at fbx-exchange $commit" >&2; exit 1; }
 envs="$("$src/check/test_env.sh")" || { echo "the exchange's test environment did not start" >&2; exit 1; }
 echo "export FBX_EXCHANGE_EXE=$exe"
 echo "export FBX_RECOVER_AT_EXE=$recover"
+echo "export FBX_PILOT_CERT_CA=$cert_ca"
 printf '%s\n' "$envs"
