@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-commit=b43308851f279b8b2454e571bca50d306b1fc6b3
+commit=29649ea4037364c863f654496cb5be905f7dac60
 repo="${FBX_EXCHANGE_REPO:-https://github.com/rahulgurjar1983/fbx-exchange.git}"
 dir="${XDG_CACHE_HOME:-$HOME/.cache}/fbx/fbx-exchange-$commit"
 src="$dir/src"
