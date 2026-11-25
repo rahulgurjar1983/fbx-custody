@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-for t in pgrep; do
-  command -v "$t" >/dev/null || { echo "$t is required" >&2; exit 1; }
-done
+command -v pgrep >/dev/null || { echo "pgrep is required" >&2; exit 1; }
 root="${TEMPDIR_ROOT:?TEMPDIR_ROOT is required: the directory the tests make their regtest nodes in}"
 case "$root" in
   */../* | */.. | */./* | */.) echo "TEMPDIR_ROOT $root is not a plain path" >&2; exit 1 ;;
