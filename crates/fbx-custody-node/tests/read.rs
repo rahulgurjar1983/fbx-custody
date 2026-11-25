@@ -4,10 +4,11 @@ use std::str::FromStr;
 
 use bitcoin::{Amount, BlockHash};
 use fbx_custody_api::{Cursor, Custody, CustodyError, Deposit, Network};
-use fbx_custody_node::{Journal, chain_network};
+use fbx_custody_node::{BitcoinNode, Journal, POOL_IDLE, chain_network};
 use serde_json::{Value, json};
 
 mod common;
+use common::proxy::{Proxy, Step};
 use common::{Chain, account};
 
 fn amounts(deposits: &[Deposit]) -> Vec<(String, u64, u32)> {
@@ -294,4 +295,64 @@ fn refuses_a_chain_other_than_regtest_and_testnet4() {
     for other in ["main", "test", "signet", "", "REGTEST"] {
         assert_eq!(chain_network(other, Journal::Test), None, "{other}");
     }
+}
+
+/// The connections the requests that arrived after the first `seen` events came on.
+fn arrived_on(proxy: &Proxy, seen: usize) -> Vec<usize> {
+    proxy.events()[seen..]
+        .iter()
+        .filter(|e| e.step == Step::Arrived)
+        .map(|e| e.connection)
+        .collect()
+}
+
+/// The one node test that waits in real time: the pool's idle bound runs on the HTTP client's own
+/// `Instant`, which no test clock moves, so the only honest proof is a quiet of [`POOL_IDLE`] and a
+/// second. Bitcoin Core closes a connection idle for 30 s (`custody-s4r1-spike-idle.txt`); a call
+/// after a quiet longer than [`POOL_IDLE`] must not go out on an older connection. The client puts
+/// a connection back in its pool from a task of its own (`custody-img-pool-fix.txt`), so a call
+/// right after another may or may not reuse it: the test first makes calls until one does, which
+/// proves a pooled, reusable connection, so the new connection after the quiet is its eviction.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_idle_past_the_pool_bound_is_not_reused() {
+    let chain = Chain::start();
+    chain.backend().await;
+    let proxy = Proxy::start(&chain.node.rpc_url()).await;
+    let custody = BitcoinNode::connect(chain.rpc_at(&proxy.url, "fbx"))
+        .await
+        .expect("the backend connects through the proxy");
+    custody.tip().await.expect("a tip");
+    let mut reused = None;
+    for call in 1..=20 {
+        tokio::task::yield_now().await;
+        let earlier = proxy.connections();
+        let seen = proxy.events().len();
+        custody.tip().await.expect("a tip right after");
+        if arrived_on(&proxy, seen).iter().any(|c| *c <= earlier) {
+            reused = Some(call);
+            break;
+        }
+    }
+    assert!(
+        reused.is_some(),
+        "in 20 calls none went out on a connection accepted before it: nothing is pooled"
+    );
+    tokio::time::sleep(POOL_IDLE + std::time::Duration::from_secs(1)).await;
+    let older = proxy.connections();
+    let seen = proxy.events().len();
+    custody.tip().await.expect("a tip after the quiet");
+    let after = arrived_on(&proxy, seen);
+    assert!(
+        !after.is_empty() && after.iter().all(|c| *c > older),
+        "after a quiet past POOL_IDLE no request goes out on any of the {older} older connections: {after:?}"
+    );
+}
+
+#[test]
+fn pool_idle_is_below_cores_keep_alive() {
+    let core_rpc_server_timeout = std::time::Duration::from_secs(30);
+    assert!(
+        POOL_IDLE < core_rpc_server_timeout,
+        "POOL_IDLE {POOL_IDLE:?} must be under Bitcoin Core's {core_rpc_server_timeout:?} -rpcservertimeout, after which Core closes an idle connection"
+    );
 }

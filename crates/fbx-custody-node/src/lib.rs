@@ -28,6 +28,12 @@ use serde_json::{Value, json};
 /// The longest one RPC call may take before it fails.
 pub const RPC_BOUND: Duration = Duration::from_secs(10);
 
+/// How long an idle RPC connection is kept for the next call.
+///
+/// Bitcoin Core closes a connection idle for 30 s (its default `-rpcservertimeout`); a call sent
+/// on one it is closing fails. Below that, a call after a longer quiet opens a new connection.
+pub const POOL_IDLE: Duration = Duration::from_secs(20);
+
 /// The confirmations that make a Bitcoin block final (spec 3, "Finality").
 pub const FINAL_CONFIRMATIONS: u64 = 6;
 
@@ -68,6 +74,7 @@ pub fn chain_network(chain: &str, journal: Journal) -> Option<Network> {
 }
 
 /// The wallet's passphrase, which the backend sends only to open the wallet for one signing call.
+#[derive(Clone)]
 pub struct Passphrase(String);
 
 impl Passphrase {
@@ -559,8 +566,22 @@ impl BitcoinNode {
         journal: Journal,
         pilot: Option<(Passphrase, u64)>,
     ) -> Result<Self, CustodyError> {
+        if let Ok(url) = reqwest::Url::parse(&rpc.url)
+            && url.scheme() != "http"
+        {
+            return Err(CustodyError::Transport {
+                method: "connect",
+                detail: format!(
+                    "the node URL has the scheme {}, not http: the node is spoken to in plain HTTP on this host, and no TLS root is trusted for it",
+                    url.scheme()
+                ),
+            });
+        }
         let http = reqwest::Client::builder()
             .timeout(RPC_BOUND)
+            .pool_idle_timeout(POOL_IDLE)
+            .redirect(reqwest::redirect::Policy::none())
+            .tls_certs_only(std::iter::empty())
             .build()
             .map_err(|e| CustodyError::Transport {
                 method: "connect",

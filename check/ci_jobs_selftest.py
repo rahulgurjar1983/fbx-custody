@@ -17,6 +17,12 @@ jobs:
       - run: true
 """
 
+SECRET = "${{ secrets.FBX_EXCHANGE_DEPLOY_KEY }}"
+FETCH = GOOD + f"""      - env:
+          FBX_EXCHANGE_DEPLOY_KEY: {SECRET}
+        run: check/exchange.sh fetch
+"""
+
 PLANTS = {
     "a hosted runner": GOOD.replace("[self-hosted, fbx-custody]", "ubuntu-24.04"),
     "the fleet without its label": GOOD.replace("[self-hosted, fbx-custody]", "[self-hosted]"),
@@ -37,6 +43,20 @@ PLANTS = {
     "a service with no image": GOOD.replace("    steps:\n", "    services:\n      postgres:\n        env: {}\n    steps:\n"),
     "a job container by tag": GOOD.replace("    steps:\n", "    container: alpine:3.20\n    steps:\n"),
     "a job container mapping by tag": GOOD.replace("    steps:\n", "    container:\n      image: alpine:3.20\n    steps:\n"),
+    "a secret in the workflow's env": FETCH.replace("jobs:\n", f"env:\n  K: {SECRET}\njobs:\n", 1),
+    "a secret in a job's env": FETCH.replace("    steps:\n", f"    env:\n      K: {SECRET}\n    steps:\n", 1),
+    "a secret in a with": GOOD + f"      - uses: actions/checkout@{PIN}\n        with:\n          ssh-key: {SECRET}\n",
+    "a secret in run text": GOOD + f"      - run: echo {SECRET}\n",
+    "a secret beside the fetch": FETCH.replace("run: check/exchange.sh fetch", "run: check/exchange.sh fetch && check/exchange.sh"),
+    "a secret in the start step": FETCH.replace("run: check/exchange.sh fetch", "run: check/exchange.sh"),
+    "a secret in a multi-line run": FETCH.replace("run: check/exchange.sh fetch", "run: |\n          check/exchange.sh fetch\n          check/exchange.sh"),
+    "a secret in a uses step's env": GOOD + f"      - uses: actions/checkout@{PIN}\n        env:\n          K: {SECRET}\n",
+    "a secret in a step name": GOOD + f"      - name: {SECRET}\n        run: true\n",
+    "a mixed-case secret in a build step": GOOD + "      - env:\n          K: ${{ SeCrEtS.FBX_EXCHANGE_DEPLOY_KEY }}\n        run: check/exchange.sh\n",
+    "an upper-case secret in run text": GOOD + "      - run: echo ${{ SECRETS.x }}\n",
+    "a spaced secret in run text": GOOD + "      - run: echo ${{secrets . X}}\n",
+    "a bracketed secret in run text": GOOD + "      - run: echo ${{ secrets['X'] }}\n",
+    "a bracketed upper-case secret in a job's env": GOOD.replace("    steps:\n", "    env:\n      K: ${{ SECRETS['X'] }}\n    steps:\n", 1),
 }
 
 COMPOSITE_GOOD = f"""
@@ -54,7 +74,38 @@ COMPOSITE_PLANTS = {
 }
 
 
-def run_tree(workflow, composite, yaml_suffix, tmp):
+BASE = "rust:1.96.0-slim-trixie@sha256:" + "c" * 64
+RUN_BASE = "debian:trixie-slim@sha256:" + "d" * 64
+DOCKERFILE_GOOD = f"""FROM {BASE} AS build
+ARG CARGO_BUILD_JOBS
+RUN cargo build --release --locked
+FROM build AS again
+FROM {RUN_BASE}
+COPY --from=build /src/target/release/fbx-custody-service /usr/local/bin/fbx-custody-service
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/fbx-custody-service"]
+"""
+
+DOCKERFILE_PLANTS = {
+    "a Dockerfile base by tag": DOCKERFILE_GOOD.replace(BASE, "rust:1.96.0-slim-trixie"),
+    "a Dockerfile run stage by tag": DOCKERFILE_GOOD.replace(RUN_BASE, "debian:trixie-slim"),
+    "a lower-case from by tag": DOCKERFILE_GOOD.replace(f"FROM {RUN_BASE}", "from debian:trixie-slim"),
+    "a platform flag before a tag": DOCKERFILE_GOOD.replace(f"FROM {RUN_BASE}", "FROM --platform=linux/amd64 debian:trixie-slim"),
+    "a copy from an image by tag": DOCKERFILE_GOOD.replace("COPY --from=build", "COPY --from=alpine:3.20"),
+    "no user in the last stage": DOCKERFILE_GOOD.replace("USER 65532:65532\n", ""),
+    "a user only in the build stage": DOCKERFILE_GOOD.replace("USER 65532:65532\n", "").replace("ARG CARGO_BUILD_JOBS\n", "ARG CARGO_BUILD_JOBS\nUSER 65532\n"),
+    "user root": DOCKERFILE_GOOD.replace("USER 65532:65532", "USER root"),
+    "user 0": DOCKERFILE_GOOD.replace("USER 65532:65532", "USER 0:0"),
+    "root after a user": DOCKERFILE_GOOD.replace("USER 65532:65532", "USER 65532:65532\nUSER 0"),
+    "a passphrase build argument": DOCKERFILE_GOOD.replace("ARG CARGO_BUILD_JOBS", "ARG WALLET_PASSPHRASE"),
+    "a token in the environment": DOCKERFILE_GOOD.replace("USER 65532", "ENV GITHUB_TOKEN=x\nUSER 65532"),
+    "a key in the environment": DOCKERFILE_GOOD.replace("USER 65532", "ENV FBX_CUSTODY_KEY=/k\nUSER 65532"),
+    "a password argument with a default": DOCKERFILE_GOOD.replace("ARG CARGO_BUILD_JOBS", "ARG db_password=x"),
+    "a secret in the environment": DOCKERFILE_GOOD.replace("USER 65532", "ENV A=1 SECRET_FILE=/s\nUSER 65532"),
+}
+
+
+def run_tree(workflow, composite, yaml_suffix, tmp, dockerfile=DOCKERFILE_GOOD):
     root = Path(tmp) / "tree"
     if root.exists():
         import shutil
@@ -64,6 +115,8 @@ def run_tree(workflow, composite, yaml_suffix, tmp):
     if composite is not None:
         (root / ".github" / "actions" / "tools").mkdir(parents=True)
         (root / ".github" / "actions" / "tools" / "action.yml").write_text(composite)
+    if dockerfile is not None:
+        (root / "Dockerfile").write_text(dockerfile)
     return subprocess.run([sys.executable, "-I", str(CHECK), "--root", str(root)], capture_output=True, text=True)
 
 
@@ -80,6 +133,10 @@ def main():
         if good.returncode != 0:
             fails += 1
             print(f"FAIL a fleet workflow is refused: {good.stdout}{good.stderr}")
+        fetch = run(FETCH, tmp, "fetch")
+        if fetch.returncode != 0:
+            fails += 1
+            print(f"FAIL a secret in the env of the step that only runs check/exchange.sh fetch is refused: {fetch.stdout}{fetch.stderr}")
         for i, (what, text) in enumerate(PLANTS.items()):
             r = run(text, tmp, f"plant{i}")
             if r.returncode == 0:
@@ -92,10 +149,11 @@ def main():
             COMPOSITE_GOOD,
             "yml",
             tmp,
+            DOCKERFILE_GOOD,
         )
         if good_tree.returncode != 0:
             fails += 1
-            print(f"FAIL a fleet tree with pinned images and a clean composite action is refused: {good_tree.stdout}{good_tree.stderr}")
+            print(f"FAIL a fleet tree with pinned images, a clean composite action and a pinned Dockerfile is refused: {good_tree.stdout}{good_tree.stderr}")
         hidden = run_tree(GOOD.replace("[self-hosted, fbx-custody]", "ubuntu-24.04"), None, "yaml", tmp)
         if hidden.returncode == 0:
             fails += 1
@@ -105,10 +163,19 @@ def main():
             if r.returncode == 0:
                 fails += 1
                 print(f"FAIL {what} is taken")
+        missing = run_tree(GOOD, None, "yml", tmp, None)
+        if missing.returncode == 0 or "Dockerfile" not in missing.stdout + missing.stderr:
+            fails += 1
+            print(f"FAIL a tree with no Dockerfile is taken or not named: {missing.stdout}{missing.stderr}")
+        for what, text in DOCKERFILE_PLANTS.items():
+            r = run_tree(GOOD, None, "yml", tmp, text)
+            if r.returncode == 0:
+                fails += 1
+                print(f"FAIL {what} is taken")
     if fails:
         sys.exit(f"{fails} failed")
-    total = len(PLANTS) + len(COMPOSITE_PLANTS) + 1
-    print(f"PASS: the CI job check refuses {total} planted workflows and actions and passes two fleet trees")
+    total = len(PLANTS) + len(COMPOSITE_PLANTS) + len(DOCKERFILE_PLANTS) + 2
+    print(f"PASS: the CI job check refuses {total} planted workflows, actions and Dockerfiles and passes two fleet trees and a fetch step with its secret")
 
 
 if __name__ == "__main__":

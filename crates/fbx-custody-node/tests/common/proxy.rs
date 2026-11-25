@@ -1,7 +1,8 @@
 //! The node RPC proxy (spec 3a-3 section 9): a pass-through HTTP proxy in front of a real
 //! bitcoind's RPC port. It forwards every request to bitcoind unchanged and decides nothing; a test
-//! can hold a named method until it releases it or lets one request of it through, or drop it
-//! unanswered, and wait for each request to arrive or be answered. One hook changes an answer:
+//! can hold a named method until it releases it or lets one request of it through, drop it
+//! unanswered before bitcoind sees it, or let bitcoind answer it and lose the answer, and wait for
+//! each request to arrive or be answered. One hook changes an answer:
 //! `mark_incomplete` sets `completed` false in the next real answer of a method, as Core's answer
 //! for an aborted `scanblocks` reads.
 
@@ -22,6 +23,7 @@ pub enum Step {
     Arrived,
     Answered,
     Dropped,
+    Lost,
 }
 
 #[derive(Debug, Clone)]
@@ -30,6 +32,9 @@ pub struct Event {
     pub params: Value,
     pub step: Step,
     pub at: Instant,
+    /// The proxy's count of accepted connections when the one this event came on was accepted:
+    /// 1 for the first.
+    pub connection: usize,
 }
 
 #[derive(Default)]
@@ -38,7 +43,9 @@ struct State {
     held: BTreeSet<String>,
     turns: BTreeMap<String, usize>,
     dropped: BTreeSet<String>,
+    lost: BTreeSet<String>,
     incomplete: BTreeSet<String>,
+    connections: usize,
 }
 
 #[derive(Default)]
@@ -48,7 +55,7 @@ struct Shared {
 }
 
 impl Shared {
-    fn record(&self, method: &str, params: &Value, step: Step) {
+    fn record(&self, connection: usize, method: &str, params: &Value, step: Step) {
         self.state
             .lock()
             .expect("the proxy state")
@@ -58,6 +65,7 @@ impl Shared {
                 params: params.clone(),
                 step,
                 at: Instant::now(),
+                connection,
             });
         self.changed.notify_waiters();
     }
@@ -117,7 +125,13 @@ impl Proxy {
                 let Ok((stream, _)) = listener.accept().await else {
                     return;
                 };
+                let connection = {
+                    let mut state = serving.state.lock().expect("the proxy state");
+                    state.connections += 1;
+                    state.connections
+                };
                 tokio::spawn(serve(
+                    connection,
                     stream,
                     target.clone(),
                     http.clone(),
@@ -178,13 +192,19 @@ impl Proxy {
             .insert(method.to_owned());
     }
 
-    pub fn forward(&self, method: &str) {
+    pub fn lose_answer(&self, method: &str) {
         self.shared
             .state
             .lock()
             .expect("the proxy state")
-            .dropped
-            .remove(method);
+            .lost
+            .insert(method.to_owned());
+    }
+
+    pub fn forward(&self, method: &str) {
+        let mut state = self.shared.state.lock().expect("the proxy state");
+        state.dropped.remove(method);
+        state.lost.remove(method);
     }
 
     pub fn count(&self, method: &str, step: Step) -> usize {
@@ -193,6 +213,15 @@ impl Proxy {
             method,
             step,
         )
+    }
+
+    /// The TCP connections it has accepted.
+    pub fn connections(&self) -> usize {
+        self.shared
+            .state
+            .lock()
+            .expect("the proxy state")
+            .connections
     }
 
     pub fn events(&self) -> Vec<Event> {
@@ -227,7 +256,13 @@ fn count(state: &State, method: &str, step: Step) -> usize {
         .count()
 }
 
-async fn serve(stream: TcpStream, target: String, http: reqwest::Client, shared: Arc<Shared>) {
+async fn serve(
+    connection: usize,
+    stream: TcpStream,
+    target: String,
+    http: reqwest::Client,
+    shared: Arc<Shared>,
+) {
     let mut reader = BufReader::new(stream);
     loop {
         let mut request = String::new();
@@ -265,7 +300,7 @@ async fn serve(stream: TcpStream, target: String, http: reqwest::Client, shared:
         let call: Value = serde_json::from_slice(&body).expect("a JSON-RPC request");
         let method = call["method"].as_str().expect("a method").to_owned();
         let params = call["params"].clone();
-        shared.record(&method, &params, Step::Arrived);
+        shared.record(connection, &method, &params, Step::Arrived);
         shared.take_turn(&method).await;
         if shared
             .state
@@ -274,7 +309,7 @@ async fn serve(stream: TcpStream, target: String, http: reqwest::Client, shared:
             .dropped
             .contains(&method)
         {
-            shared.record(&method, &params, Step::Dropped);
+            shared.record(connection, &method, &params, Step::Dropped);
             return;
         }
         let mut forwarded = http
@@ -287,6 +322,16 @@ async fn serve(stream: TcpStream, target: String, http: reqwest::Client, shared:
         let answer = forwarded.send().await.expect("bitcoind answers");
         let status = answer.status();
         let mut bytes = answer.bytes().await.expect("bitcoind's answer").to_vec();
+        if shared
+            .state
+            .lock()
+            .expect("the proxy state")
+            .lost
+            .contains(&method)
+        {
+            shared.record(connection, &method, &params, Step::Lost);
+            return;
+        }
         if shared
             .state
             .lock()
@@ -310,6 +355,6 @@ async fn serve(stream: TcpStream, target: String, http: reqwest::Client, shared:
         {
             return;
         }
-        shared.record(&method, &params, Step::Answered);
+        shared.record(connection, &method, &params, Step::Answered);
     }
 }

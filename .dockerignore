@@ -1,0 +1,9 @@
+target
+.git
+**/*.env
+**/*.pem
+**/*.key
+**/secrets
+**/passphrase
+**/cookie
+**/.cookie

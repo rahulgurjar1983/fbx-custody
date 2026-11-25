@@ -485,3 +485,91 @@ async fn origin_refuses_a_deposit_block_that_left_the_chain() {
         "the deposit's block left the chain while origin read it: {origin:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_https_node_url_is_refused() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
+    listener
+        .set_nonblocking(true)
+        .expect("a non-blocking listener");
+    let port = listener.local_addr().expect("its address").port();
+    let rpc = || fbx_custody_node::Rpc {
+        url: format!("https://127.0.0.1:{port}"),
+        user: "__cookie__".to_owned(),
+        password: "x".to_owned(),
+        wallet: "fbx".to_owned(),
+    };
+    let plain = fbx_custody_node::BitcoinNode::connect(rpc()).await;
+    let pilot = fbx_custody_node::BitcoinNode::connect_pilot(
+        rpc(),
+        fbx_custody_node::Journal::Test,
+        fbx_custody_node::Passphrase::new("p".to_owned()),
+    )
+    .await;
+    for (how, connected) in [("connect", plain), ("connect_pilot", pilot)] {
+        assert!(
+            matches!(&connected, Err(CustodyError::Transport { method: "connect", detail }) if detail.contains("scheme https, not http")),
+            "{how} to an https node URL: {:?}",
+            connected.err()
+        );
+    }
+    let pending = listener.accept();
+    assert!(
+        matches!(&pending, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "no connection reached the https URL: {pending:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_redirect_is_not_followed() {
+    for (status, scheme) in [
+        ("307 Temporary Redirect", "http"),
+        ("308 Permanent Redirect", "https"),
+    ] {
+        let target = std::net::TcpListener::bind("127.0.0.1:0").expect("a target listener");
+        target
+            .set_nonblocking(true)
+            .expect("a non-blocking listener");
+        let to = format!(
+            "{scheme}://127.0.0.1:{}/",
+            target.local_addr().expect("its address").port()
+        );
+        let node = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a node listener");
+        let port = node.local_addr().expect("its address").port();
+        let answer = format!("HTTP/1.1 {status}\r\nLocation: {to}\r\nContent-Length: 0\r\n\r\n");
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut stream, _)) = node.accept().await {
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                if stream.write_all(answer.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let connected = fbx_custody_node::BitcoinNode::connect(fbx_custody_node::Rpc {
+            url: format!("http://127.0.0.1:{port}"),
+            user: "__cookie__".to_owned(),
+            password: "x".to_owned(),
+            wallet: "fbx".to_owned(),
+        })
+        .await;
+        assert!(
+            connected.is_err(),
+            "a {status} to {scheme} is the call's answer, which fails"
+        );
+        let pending = target.accept();
+        assert!(
+            matches!(&pending, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "the {status} to {to} was not followed: {pending:?}"
+        );
+    }
+}

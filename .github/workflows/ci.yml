@@ -51,6 +51,10 @@ jobs:
           python3 check/test_inventory_selftest.py
       - name: the cleanup touches only this run's regtest nodes (spec 1)
         run: check/ci_cleanup_selftest.sh
+      - name: the image checks fail, never skip, without Docker (spec 3a-3, deployment need B3, row 50)
+        run: check/docker_build_selftest.sh
+      - name: the CA store matcher names a file at every standard place and none in a clean image (spec 3a-3, the image's trust, review round 2)
+        run: check/ca_store_selftest.sh
       - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2
         with:
           tool: cargo-audit@0.22.2,cargo-deny@0.20.2,cargo-hack@0.6.46,cargo-udeps@0.1.61
@@ -64,6 +68,8 @@ jobs:
           RUSTDOCFLAGS: -D warnings
       - name: lints stop a plain local build
         run: python3 check/lints_deny.py
+      - name: the stop point and the test clock exist only in a debug build with the feature test-util (spec 3a-3 slice 3)
+        run: python3 check/test_hooks.py
       - name: Bitcoin Core 30.2, hash-checked
         run: |
           out="$(check/bitcoind.sh)"
@@ -75,11 +81,23 @@ jobs:
           check/anvil.sh | sed "s/^export //" >> "$GITHUB_ENV"
       - name: reproducible test token artifact
         run: check/token_artifact.sh
+      - name: fetch fbx-exchange at its pinned commit, the only step with the deploy key (spec 3a-3 slice 1)
+        env:
+          FBX_EXCHANGE_DEPLOY_KEY: ${{ secrets.FBX_EXCHANGE_DEPLOY_KEY }}
+          FBX_EXCHANGE_REPO: git@github.com:rahulgurjar1983/fbx-exchange.git
+        run: check/exchange.sh fetch
+      - name: the deploy key reaches no agent, file or started service (spec 3a-3 slice 1)
+        run: check/exchange_selftest.sh
+      - name: build fbx-exchange and start its PostgreSQL and MinIO, with no deploy key (spec 3a-3 slice 1)
+        run: |
+          set -euo pipefail
+          out="$(check/exchange.sh)"
+          printf '%s\n' "$out" | sed 's/^export //' | tr ' ' '\n' | grep -v '^$' >> "$GITHUB_ENV"
       - name: test (against Bitcoin Core 30.2 on regtest), every binary reported and nothing failed, ignored or filtered out
         run: |
           set -o pipefail
           cargo +1.96.0 test --workspace --locked 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"
-          python3 check/test_inventory.py "$RUNNER_TEMP/cargo-test.log" --require tests/provider_urls_never_print.rs tests/url_secrets_never_print.rs | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 check/test_inventory.py "$RUNNER_TEMP/cargo-test.log" --require tests/plan.rs tests/provider_urls_never_print.rs tests/url_secrets_never_print.rs tests/service.rs tests/harness.rs tests/clock.rs tests/deposits.rs tests/recovery.rs tests/withdrawals.rs tests/reconciliation.rs tests/pilot_wallet.rs | tee -a "$GITHUB_STEP_SUMMARY"
       - name: cargo-hack
         run: cargo +1.96.0 hack check --workspace --each-feature --locked
       - name: cargo-udeps
@@ -88,6 +106,13 @@ jobs:
         run: cargo audit --deny warnings
       - name: cargo-deny (one version of each crate, licences, sources)
         run: cargo deny check
+      - name: the service image builds on pinned bases, runs as a user other than root and holds no secret (spec 3a-3, deployment need B3)
+        run: check/docker_build.sh
+      - name: the image as built, with no system CA store, holds the lease and passes against a real regtest node and the test exchange (spec 3a-3, the image's trust, row 50)
+        run: check/image_run.sh
+      - name: stop the exchange's PostgreSQL and MinIO, even when the run failed (spec 3a-3 slice 1)
+        if: always()
+        run: check/exchange.sh stop
       - name: stop what this run started, even when it was cancelled (spec 1)
         if: always()
         run: check/ci_cleanup.sh

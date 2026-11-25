@@ -15,6 +15,21 @@ with no `setup-*` or cache action, its own Cargo and rustup homes under
   four `PASS` lines.
 - Verify: `eval "$(check/anvil.sh)"`, then `check/token_artifact.sh` and
   `cargo test -p fbx-custody-ethereum`.
+- The service's image (`Dockerfile`, spec 3a-3 deployment need B3, row 49) builds on
+  fbx-exchange's digest-pinned Rust and Debian bases, copies only the binary into the run stage
+  and runs as `65532:65532`; it takes every setting and secret at `docker run`. `check/ci_jobs.py`
+  refuses a base or `COPY --from` image without a digest, a last stage running as root, and an
+  `ARG` or `ENV` named like a secret, and fails when the root `Dockerfile` is missing. Verify: `check/docker_build_selftest.sh` and
+  `check/docker_build.sh` (it needs Docker and fails without it): two `PASS` lines.
+- The image holds no system CA store, and each of the service's HTTP clients names its trust (row
+  50): the exchange client only `FBX_CUSTODY_CA`; the node client none, as it speaks plain HTTP to
+  the node on its own host, so a node URL other than `http` is refused, and it follows no
+  redirect, so no RPC body reaches another host (row 51). `check/image_run.sh` also fails when the
+  image's file list holds a CA store file at any standard place (`check/ca_store.sh`; its
+  selftest `check/ca_store_selftest.sh`: `PASS`). Verify:
+  `eval "$(check/bitcoind.sh)" && eval "$(check/exchange.sh)"`, then `check/image_run.sh` (it
+  builds the image and runs it against a real regtest node and the test exchange; it needs Docker
+  and fails without it): `PASS`, the image says `lease held` and completes a pass with no node page.
 - Tests make their regtest nodes under `TEMPDIR_ROOT` (default `/dev/shm`); CI sets it to
   `/dev/shm/fbx-custody-ci`.
 
@@ -25,11 +40,14 @@ journal it makes its wallet on first use. Under the pilot's rules (`connect_pilo
 journal, and certification on testnet4) it makes no wallet and no house address, refuses a
 missing, unencrypted or legacy wallet, and opens the wallet for one signing call at a time. It
 also gives the custody service a deposit's `origin`, the wallet's `holdings`, the `tip` and the
-final `spenders` of a set of coins.
+final `spenders` of a set of coins. For the custody service's withdrawals (spec 3a-3 slice 3) it
+`plan`s an attempt's coins without signing, `sign`s exactly those terms (the destination paid its
+amount once, change to the house, a fee at most the cap and above each attempt it replaces) or
+signs nothing, and `restore`s a journaled attempt from its bytes.
 
 - Verify: `eval "$(check/bitcoind.sh)"`, then `cargo test -p fbx-custody-node --locked > test.log
-  2>&1 && python3 check/test_inventory.py test.log`: `PASS`, with the `read`, `write`, `pilot`
-  and `service` test binaries in the inventory.
+  2>&1 && python3 check/test_inventory.py test.log --require tests/read.rs tests/write.rs
+  tests/pilot.rs tests/service.rs tests/plan.rs`: `PASS`.
 
 ## The custody drill (spec 3a-D, certification only)
 
@@ -44,6 +62,107 @@ reconciliation of what the wallet holds against what moved. It never runs in pro
 - Verify: `eval "$(check/bitcoind.sh)"`, then `cargo test --workspace --locked > test.log 2>&1 &&
   python3 check/test_inventory.py test.log`: `PASS`, with every test binary's count (CI writes the same
   table to its job summary).
+
+## The custody service (spec 3a-3, slices 1 and 2)
+
+`fbx-custody-service` reads its settings from the environment and exits 2 naming a missing or
+refused one, or a journal other than `FBX_CUSTODY_JOURNAL`. It speaks to the exchange's custody
+listener over mutual TLS, trusting only `FBX_CUSTODY_CA`, and holds the custody lease on an
+injected monotonic clock: an answer that arrives at or after `t0 + lease_ms` is dropped, and a
+second service stands by until the first's lease runs out. Against a test journal the exchange
+launches with a rail (`FBX_LAUNCH_TERMS`), the binary reaches its lease loop, prints `lease held`,
+and prints `lease lost` when the exchange goes; a rail the journal does not have stops it, exit 2
+(spec 3a-3, "Slice 1, part b").
+
+On a test journal it runs one pass per rail each tick beside its lease task (slice 2): a live
+deposit whose block left the chain is reported removed first, each waiting account gets the
+backend's one address, each final deposit is credited, the deposits cursor moves only once every
+credit of its batch is inside the verified run, and deposits not yet final are sent as
+`pending`. Steps that write from chain reads discard them when the tip moved. A pass that fails
+pages one `page rail=… cause=… detail=…` line on standard error, and the lease is renewed
+whatever the passes do. It reaches every rail's node before it asks for the lease, so one that
+cannot reach its node leaves the lease to a standby; a renewal answer that arrives after a pass
+dropped the lease holds nothing. Across a recovery (fbx-exchange's test fixture `fbx-recover-at`,
+plan 1y) a record that survived passes the verified-run gate again once its write is repeated, and
+an orphaned one never passes on its old position (row 6).
+
+A withdrawal on a test journal goes through the points of spec 3a-3 section 6d (slice 3): the
+backend plans its coins, signs exactly those terms under the fee cap (`FBX_BITCOIN_FEE_CAP`), the
+signed attempt is journaled with `prepared`, and only the journal's bytes are broadcast, once that
+record is inside the verified run; a `broadcast` result is recorded only when it differs from the
+newest in `watch`, then `sent` once the node has it and `completed` at 6 confirmations. The
+withdrawal's change to the house is neither credited nor sent as `pending`. A service stopped
+after any point of 6d, or inside a signing or broadcast call, or a binary killed with SIGKILL once
+`prepared` is journaled, is followed by one that pays the address exactly once and signs nothing
+once `prepared` is journaled; across a recovery between the gate check and the broadcast the
+`prepared` record the broadcast relied on survives (rows 7, 13, 14). After `prepared` each pass
+acts by the newest journaled result and the node's status (row 15): bytes not on the network go
+again each pass while the newest result is none or `unknown`, and once at each new block after
+`broadcast` or `refused`; after 6 blocks of refusals, with `refused` newest, the withdrawal is
+given up with a cancel over the live attempts' coins to the house; an older attempt that is final
+completes the withdrawal with no `sent`. Spenders first (rows 25 to 27): a dead attempt's final
+spender is named as one of the withdrawal's own attempts, another withdrawal's journaled attempt,
+or a stranger; a stranger that pays the destination its amount (`pays`) holds the withdrawal with
+a page; otherwise, once every attempt is dead, the dead bytes go once more and a new `send`
+follows. No new `send` while an attempt is live; two live attempts that share no coin get one
+cancel over both; and terms over another withdrawal's live coin, by `watch`, are never signed. Two
+live attempts that share no coin, while the writer takes no cancel yet, page and are held. A send
+unconfirmed for 6 blocks is bumped over the same coins, signed without the wallet's funding
+(rows 16 and 25); a second final paying attempt is journaled `paid_twice` once, with the amount
+its own bytes pay, and pages (row 17); a final give-up cancel with every send and bump dead ends
+the withdrawal `failed`, its spenders the proof (row 18); a completion, a paid-twice record or a
+failure whose block left the chain is reopened or reversed, with a page, and settles again (rows
+18 and 19). Every attempt in flight goes to `pending` with its confirmations. Each pass reads
+every attempt's status, and classifies each withdrawal's spenders, between two reads of the tip,
+and decides nothing when it moved; paid twice reads its attempts' statuses between two tip reads
+of its own. A `prepared` that loses the race to another signature of the same terms broadcasts
+the journal's bytes, never its own (row 22). A `plan`, bump, cancel or broadcast starts only with 10 s of
+lease left and is abandoned at 10 s; a signature needs 10 s left and is abandoned at 5 s, and
+nothing from it is journaled or broadcast; a broadcast or a lock release that lands after a
+takeover sends only journaled bytes and shares no coin (rows 20 and 21). A refused `address`,
+`credit`, `removed` or `cursor` ends its own step, not the pass, and pages, with the exchange's
+reason, only when the next pass is refused the same way. The reason shows only when it is 1 to
+120 lower-case letters, digits, spaces and `. _ : -`; any other is `reason withheld`.
+
+Once a minute of the injected clock, after a tick's passes, the service reconciles each asset it
+runs (slice 4, spec 3a-3 section 6f): `cut`, then per rail, between two reads of the tip, the
+deposit feed to its next cursor's block `H`, the wallet's `balance(H)` and the status of every
+journaled withdrawal's attempts, then `reconcile` with `holdings`, the final deposits with no live
+disposition (own change left out, a credited one past the cursor too) and the final attempts with
+no live completion (a send or bump at what it pays plus its fee, a cancel at its fee). A moved tip
+starts the reads over, three tries at most, then the minute is skipped with a page and nothing is
+sent. The exchange's `difference` is `"0"` through deposits, a coin to an address of no account
+(suspense), a send and a bump; a coin that leaves outside the journal gives `-(amount + fee)` and
+a page. A refusal pages, a `409 lease` drops the lease, and a lost answer is not repeated: the next
+minute takes a new cut. One reconciliation of every asset has 20 s of the service's clock
+(`RECONCILE_BOUND`); past it, it is dropped where it is and nothing more is sent that minute, so the
+passes never wait longer; the second such minute in a row pages (row 24).
+
+For the pilot's certification host (fbx-exchange plan 1zb), `FBX_BITCOIN_PILOT=1` puts a test
+rail under the pilot's wallet rules: the binary opens the operator's encrypted descriptor wallet
+with `connect_pilot`, makes no wallet and no house address, and unlocks the wallet for one signing
+call at a time. `FBX_BITCOIN_PASSPHRASE_FILE` must then be set, owner-only and not empty; it is
+read once at the start (one trailing newline dropped) and its text is kept in memory only, never in
+argv, the environment or any output line. A wrong passphrase pages and sends nothing. The flag is
+`1` or unset; a passphrase file on a test journal without it exits 2, and so does the flag on a
+mainnet journal, before any node or lease call. Before it reads any setting the binary makes itself
+not dumpable and sets its core size limit to 0, so no core dump holds a secret (row 47). While it
+holds the lease the binary says `lease held` again 45 s of its clock after its last line, on its own
+timer and only while the shared lease state holds the lease, so two lines are at most 50 s apart;
+`lease standby` and `lease lost` are said on change only (row 48).
+
+- Verify: `check/exchange.sh fetch` (it clones fbx-exchange at its pinned commit, with
+  `FBX_EXCHANGE_DEPLOY_KEY` through a short-lived `ssh-agent` when set) and
+  `check/exchange_selftest.sh`: `PASS`; then `eval "$(check/exchange.sh)"` (it builds that commit
+  and `fbx-recover-at` with the feature `test-util`, and starts its PostgreSQL and MinIO, with no
+  deploy key) and `eval "$(check/bitcoind.sh)"`,
+  `cargo test -p fbx-custody-service --locked > test.log 2>&1 && python3 check/test_inventory.py
+  test.log --require tests/service.rs tests/clock.rs tests/deposits.rs tests/recovery.rs
+  tests/withdrawals.rs tests/reconciliation.rs tests/pilot_wallet.rs`: `PASS`; then
+  `check/exchange.sh stop`.
+- Verify: `python3 check/test_hooks.py`: `PASS`. The stop point the tests end a pass with
+  (`Service::stop_after`) and the clock they move by hand (`TestClock`) build only in the dev
+  profile with the feature `test-util`; a release build with that feature has neither.
 
 ## URLs never print (spec 4)
 

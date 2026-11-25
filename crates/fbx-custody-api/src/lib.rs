@@ -313,6 +313,24 @@ pub enum AttemptKind {
     Cancel,
 }
 
+/// An unsigned attempt: what spec 1c's `attempt_authorized` names, chosen by `plan` before any
+/// signature exists (spec 3a-3 section 6).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Terms {
+    /// The withdrawal's id.
+    pub withdrawal: String,
+    /// The attempt's number within its withdrawal.
+    pub attempt: u32,
+    /// What it does.
+    pub kind: AttemptKind,
+    /// The address it pays: the withdrawal's destination, or the house for a cancel.
+    pub to: Address,
+    /// What it pays `to`, in base units; 0 for a cancel.
+    pub amount: u64,
+    /// The coins it may spend and no others.
+    pub reserved: Reserved,
+}
+
 /// A signed attempt, made before any broadcast and kept in the journal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Signed {
@@ -420,6 +438,71 @@ pub trait CustodyWrite: Custody {
         next: u32,
     ) -> impl Future<Output = Result<Signed, CustodyError>> + Send;
 
+    /// Chooses and locks the coins of one sending attempt and signs nothing. `live` is every coin
+    /// the journal's live attempts spend; the backend's coin locks become exactly that first.
+    fn plan(
+        &self,
+        withdrawal: &str,
+        attempt: u32,
+        to: &Address,
+        amount: u64,
+        live: &[Outpoint],
+    ) -> impl Future<Output = Result<Terms, CustodyError>> + Send;
+
+    /// The terms of a cancel of every attempt in `live`, all of one withdrawal's, as attempt
+    /// `next`: the coins of theirs still unspent in the chain, all paid to the house, amount 0. A
+    /// cancel takes terms, so an attempt never prepared can be cancelled. An attempt whose every
+    /// coin is spent in the chain is an error: no cancel would conflict with it. Signs nothing.
+    fn plan_cancel(
+        &self,
+        live: &[Terms],
+        next: u32,
+    ) -> impl Future<Output = Result<Terms, CustodyError>> + Send;
+
+    /// The terms of a bump of the live attempt `live` as attempt `next`: the same coins, `to` and
+    /// `amount`, kind `bump`. An attempt whose every coin is spent in the chain is an error: no
+    /// bump would conflict with it. Signs nothing.
+    fn plan_bump(
+        &self,
+        live: &Terms,
+        next: u32,
+    ) -> impl Future<Output = Result<Terms, CustodyError>> + Send;
+
+    /// The address and amount a send or a bump pays: its one output beside the change, read from
+    /// its own bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`CustodyError::Decode`] for a cancel, bytes that are no transaction of the network, or
+    /// outputs other than one payment beside the named change.
+    fn payment(&self, signed: &Signed) -> Result<(Address, u64), CustodyError>;
+
+    /// Signs exactly `terms`: its coins and no other, `to` paid exactly `amount`, any other output
+    /// to the house, and a fee at most `fee_cap` and above each of `replaces` by the BIP 125
+    /// minimum. Any term it cannot meet is an error before the wallet signs. Not broadcast.
+    fn sign(
+        &self,
+        terms: &Terms,
+        replaces: &[Signed],
+        fee_cap: u64,
+    ) -> impl Future<Output = Result<Signed, CustodyError>> + Send;
+
+    /// A journaled attempt as a [`Signed`]: its inputs and transaction id read from `tx`, the
+    /// journal's bytes, which name no inputs otherwise.
+    ///
+    /// # Errors
+    ///
+    /// [`CustodyError::Decode`] when `tx` is not one transaction of the network.
+    fn restore(
+        &self,
+        withdrawal: &str,
+        attempt: u32,
+        kind: AttemptKind,
+        tx: &str,
+        network_fee: u64,
+        change: Option<u32>,
+    ) -> Result<Signed, CustodyError>;
+
     /// Makes the backend's coin locks exactly `live`.
     fn relock(&self, live: &[Outpoint]) -> impl Future<Output = Result<(), CustodyError>> + Send;
 
@@ -441,6 +524,16 @@ pub trait CustodyWrite: Custody {
 
     /// The house address of this rail: change and cancels go there.
     fn house(&self) -> impl Future<Output = Result<Address, CustodyError>> + Send;
+
+    /// Whether the final transaction `spender` pays `to` exactly `amount` in one of its outputs:
+    /// on a test journal a stranger's spend that does has paid the withdrawal (spec 3a-3 section
+    /// 6d, "Spenders first"). A spender not in the block it names is an error, never false.
+    fn pays(
+        &self,
+        spender: &Spender,
+        to: &Address,
+        amount: u64,
+    ) -> impl Future<Output = Result<bool, CustodyError>> + Send;
 
     /// Every final transaction that spends one of the reserved coins, or a coin they came from.
     /// A spend in the mempool or under finality is not one.
