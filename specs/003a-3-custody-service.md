@@ -1661,7 +1661,15 @@ custody SPKI as `FBX_CUSTODY_LEAF_KEYS`. The service's client (`Exchange::connec
 CA and the custody leaf reads the journal at `https://127.0.0.1` (the server leaf's only local
 SAN); the binary with those files reads it and refuses a wrong launch hash (exit 2); the binary
 given the custody CA or the operator CA as `FBX_CUSTODY_CA` keeps waiting on a certificate error
-and never reads the journal. `check/exchange.sh` exports `FBX_PILOT_CERT_CA`, the script's path in
+and never reads the journal. Review round 1 (Codex, three findings, all taken): one CA per
+purpose is proven in both directions. With the server CA configured, the binary is refused a
+server leaf of the custody CA, of the operator CA, and of a CA outside `cert-ca.sh` that
+`SSL_CERT_FILE` and `SSL_CERT_DIR` name for its process (the platform's root route); each leaf has
+the server profile's names and `serverAuth`, signed with `openssl` by that CA's key, and a client
+trusting its own CA reads the journal through it. The custody listener, with every leaf's SPKI in
+`FBX_CUSTODY_LEAF_KEYS` so only the CA check decides, takes the custody leaf and refuses the
+operator leaf and a client leaf of the server CA. Each new case is red on a wrong build
+(`custody-c5-wrong-builds.txt`). `check/exchange.sh` exports `FBX_PILOT_CERT_CA`, the script's path in
 the pinned checkout, and fails hard when the script is not there or `openssl` is missing; the test
 fails naming `FBX_PILOT_CERT_CA` when it is not set (its red before the code commit).
 
@@ -1737,7 +1745,7 @@ waits for (section 8) and counts as not done until then.
 | 49 | The service's image builds in CI on digest-pinned bases, runs as a user other than root, holds no file named like a secret and no secret argument, and its binary answers; a repository with no Dockerfile fails the rules; the check fails hard without Docker | `check/ci_jobs.py` and `check/ci_jobs_selftest.py` (the Dockerfile rules, a missing Dockerfile among them), `check/docker_build.sh`, `check/docker_build_selftest.sh` | deployment needs (B3) |
 | 50 | The image as built, with no system CA store, run against a real regtest node and the test exchange, says `lease held` and completes a pass with no `cause=node` page; the node client loads no platform roots and refuses a node URL other than `http`; the check fails hard without Docker | `the_image_holds_the_lease_and_passes` (`check/image_run.sh`), `an_https_node_url_is_refused` (both crates), `check/docker_build_selftest.sh` | the image's trust |
 | 51 | The node client follows no redirect, so no RPC body reaches another host; the image's file list holds no CA store file | `a_node_redirect_is_not_followed`, `check/image_run.sh` (the file list) | the image's trust, review round 1 |
-| 52 | The certificates the pinned exchange's `cert-ca.sh` makes are taken by the service's client and binary and by the exchange's custody listener; the binary given the custody or the operator CA as `FBX_CUSTODY_CA` is refused the server's certificate (plan 1zb C.5) | `the_custody_binary_trusts_only_the_server_ca` | the pin to 29649ea4 and C.5 |
+| 52 | The certificates the pinned exchange's `cert-ca.sh` makes are taken by the service's client and binary and by the exchange's custody listener; one CA per purpose both ways: the binary trusts only the server CA (not the custody, the operator or a platform root's CA, configured or serving), and the listener only the custody CA, SPKIs listed (plan 1zb C.5) | `the_custody_binary_trusts_only_the_server_ca`, `a_server_leaf_of_another_pilot_ca_is_refused`, `a_server_leaf_of_a_platform_root_is_refused`, `the_custody_listener_takes_only_the_custody_ca` | the pin to 29649ea4 and C.5 |
 
 Verify: `eval "$(check/bitcoind.sh)" && eval "$(check/exchange.sh)"`, then `cargo test --workspace
 --locked > test.log 2>&1 && python3 check/test_inventory.py test.log`: `PASS`, with the service's
