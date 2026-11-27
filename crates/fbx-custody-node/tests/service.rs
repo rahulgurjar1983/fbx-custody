@@ -389,7 +389,7 @@ async fn a_pruned_block_is_an_error_for_origin_and_spenders() {
     let chain = Chain::start();
     let proxy = Proxy::start(&chain.node.rpc_url()).await;
     let custody = std::sync::Arc::new(
-        fbx_custody_node::BitcoinNode::connect(chain.rpc_at(&proxy.url, "fbx"))
+        fbx_custody_node::BitcoinNode::connect(chain.rpc_at(&proxy.url, &chain.wallet_name))
             .await
             .expect("a backend through the node RPC proxy"),
     );
@@ -456,7 +456,7 @@ async fn origin_refuses_a_deposit_block_that_left_the_chain() {
     let chain = Chain::start();
     let proxy = Proxy::start(&chain.node.rpc_url()).await;
     let custody = std::sync::Arc::new(
-        fbx_custody_node::BitcoinNode::connect(chain.rpc_at(&proxy.url, "fbx"))
+        fbx_custody_node::BitcoinNode::connect(chain.rpc_at(&proxy.url, &chain.wallet_name))
             .await
             .expect("a backend through the node RPC proxy"),
     );

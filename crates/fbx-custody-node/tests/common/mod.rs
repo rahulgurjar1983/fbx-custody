@@ -6,6 +6,7 @@ pub mod proxy;
 
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bitcoin::{Amount, Network as BtcNetwork};
 use corepc_node::{Conf, Node};
@@ -15,6 +16,16 @@ use serde_json::{Value, json};
 
 pub struct Chain {
     pub node: Node,
+    /// This chain's plain wallet, a name no other chain in the process has: a backend's wallet
+    /// exclusion is shared by every backend in the process on one wallet name, so worlds that
+    /// share a name wait on each other's signatures (issue #27).
+    pub wallet_name: String,
+}
+
+/// A plain wallet name not given to any other chain in this process.
+fn fresh_wallet_name() -> String {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    format!("fbx-{}", NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
 impl Chain {
@@ -29,7 +40,10 @@ impl Chain {
             &conf,
         )
         .expect("bitcoind starts");
-        Self { node }
+        Self {
+            node,
+            wallet_name: fresh_wallet_name(),
+        }
     }
 
     pub fn bare() -> Self {
@@ -44,7 +58,10 @@ impl Chain {
             &conf,
         )
         .expect("bitcoind starts");
-        Self { node }
+        Self {
+            node,
+            wallet_name: fresh_wallet_name(),
+        }
     }
 
     pub fn start() -> Self {
@@ -81,7 +98,10 @@ impl Chain {
             indexes.get("txindex").is_none() && indexes.get("basic block filter index").is_some(),
             "the tests run with block filters and no transaction index: {indexes}"
         );
-        let chain = Self { node };
+        let chain = Self {
+            node,
+            wallet_name: fresh_wallet_name(),
+        };
         chain.mine(101);
         chain
     }
@@ -264,7 +284,7 @@ impl Chain {
     }
 
     pub async fn backend(&self) -> BitcoinNode {
-        BitcoinNode::connect(self.rpc("fbx"))
+        BitcoinNode::connect(self.rpc(&self.wallet_name))
             .await
             .expect("the backend connects")
     }
@@ -350,7 +370,7 @@ impl Chain {
     }
 
     pub fn fbx(&self) -> corepc_node::Client {
-        self.wallet("fbx")
+        self.wallet(&self.wallet_name)
     }
 
     pub fn miner_address(&self) -> bitcoin::Address {
@@ -358,7 +378,7 @@ impl Chain {
     }
 
     pub fn locked(&self) -> Vec<fbx_custody_api::Outpoint> {
-        self.locked_in("fbx")
+        self.locked_in(&self.wallet_name)
     }
 
     pub fn locked_in(&self, wallet: &str) -> Vec<fbx_custody_api::Outpoint> {

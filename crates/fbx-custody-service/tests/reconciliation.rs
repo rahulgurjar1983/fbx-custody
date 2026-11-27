@@ -172,7 +172,7 @@ impl World {
     /// A fresh address of the service's own wallet, given to no account.
     fn wallet_address(&self) -> String {
         self.chain
-            .wallet("fbx")
+            .wallet(&self.chain.wallet_name)
             .call("getnewaddress", &[])
             .expect("an address of the service's wallet")
     }
@@ -180,7 +180,7 @@ impl World {
     /// Spends `OUTSIDE` from the service's wallet with the wallet's own `sendtoaddress`, outside
     /// the journal, and makes it final; gives its fee.
     fn spend_outside(&self) -> u64 {
-        let wallet = self.chain.wallet("fbx");
+        let wallet = self.chain.wallet(&self.chain.wallet_name);
         let to = self.chain.miner_address().to_string();
         let spent: String = wallet
             .call(
@@ -446,7 +446,7 @@ async fn reconciliation_is_zero_through_a_send_and_a_bump() {
 async fn a_moving_tip_starts_reconciliation_over() {
     let world = World::new().await;
     let proxy = NodeProxy::start(&world.chain.node.rpc_url()).await;
-    let backend = BitcoinNode::connect(world.chain.rpc_at(&proxy.url, "fbx"))
+    let backend = BitcoinNode::connect(world.chain.rpc_at(&proxy.url, &world.chain.wallet_name))
         .await
         .expect("the backend connects through the proxy");
     let mut service = World::custodian(world.client(), SystemClock::new(), backend);
@@ -604,7 +604,7 @@ async fn a_credited_deposit_past_the_cursor_is_not_listed() {
 async fn a_reconciliation_over_its_bound_is_dropped() {
     let world = World::new().await;
     let proxy = NodeProxy::start(&world.chain.node.rpc_url()).await;
-    let backend = BitcoinNode::connect(world.chain.rpc_at(&proxy.url, "fbx"))
+    let backend = BitcoinNode::connect(world.chain.rpc_at(&proxy.url, &world.chain.wallet_name))
         .await
         .expect("the backend connects through the proxy");
     let clock = TestClock::default();

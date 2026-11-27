@@ -75,7 +75,7 @@ impl World {
 
     /// A service as `holder`, its backend through the node RPC proxy `proxy`.
     async fn service_through(&self, holder: Holder, proxy: &NodeProxy) -> Custodian {
-        let backend = BitcoinNode::connect(self.chain.rpc_at(&proxy.url, "fbx"))
+        let backend = BitcoinNode::connect(self.chain.rpc_at(&proxy.url, &self.chain.wallet_name))
             .await
             .expect("the backend connects through the proxy");
         Self::custodian(self.client(), holder, backend)
@@ -774,7 +774,7 @@ async fn binary(world: &World, node_url: &str, dir: &std::path::Path) -> tokio::
             "FBX_BITCOIN_RPC_COOKIE",
             path(&world.chain.node.params.cookie_file),
         )
-        .env("FBX_BITCOIN_WALLET", "fbx")
+        .env("FBX_BITCOIN_WALLET", &world.chain.wallet_name)
         .env("FBX_BITCOIN_FEE_CAP", FEE_CAP.to_string())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -2178,7 +2178,7 @@ async fn timed(
     proxy: &NodeProxy,
     clock: &TestClock,
 ) -> Service<TestClock, BitcoinNode> {
-    let backend = BitcoinNode::connect(world.chain.rpc_at(&proxy.url, "fbx"))
+    let backend = BitcoinNode::connect(world.chain.rpc_at(&proxy.url, &world.chain.wallet_name))
         .await
         .expect("the backend connects through the proxy");
     Service::new(

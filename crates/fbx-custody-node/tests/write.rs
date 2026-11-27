@@ -30,7 +30,7 @@ async fn funded(coins: &[u64]) -> (Chain, BitcoinNode) {
 async fn through_proxy(coins: &[u64]) -> (Chain, Proxy, Arc<BitcoinNode>) {
     let chain = Chain::start();
     let proxy = Proxy::start(&chain.node.rpc_url()).await;
-    let custody = BitcoinNode::connect(chain.rpc_at(&proxy.url, "fbx"))
+    let custody = BitcoinNode::connect(chain.rpc_at(&proxy.url, &chain.wallet_name))
         .await
         .expect("a backend through the node RPC proxy");
     let to = custody.address(account(1)).await.expect("an address");
@@ -165,11 +165,11 @@ async fn a_node_restart_keeps_the_locks_the_journal_names() {
         .expect("a coin the attempt does not spend");
     let _: Value = chain
         .base()
-        .call("unloadwallet", &[json!("fbx")])
+        .call("unloadwallet", &[json!(chain.wallet_name)])
         .expect("the wallet unloads, and its locks with it");
     let _: Value = chain
         .base()
-        .call("loadwallet", &[json!("fbx")])
+        .call("loadwallet", &[json!(chain.wallet_name)])
         .expect("the wallet loads");
     assert_eq!(
         chain.locked(),
@@ -898,7 +898,7 @@ async fn a_cancel_refuses_to_leave_out_an_attempt_whose_bump_is_mined() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_without_a_block_filter_index_is_refused() {
     let chain = Chain::without_index();
-    let refused = BitcoinNode::connect(chain.rpc("fbx"))
+    let refused = BitcoinNode::connect(chain.rpc(&chain.wallet_name))
         .await
         .expect_err("the backend needs -blockfilterindex to find spenders");
     assert!(
@@ -920,12 +920,12 @@ async fn a_wallet_born_before_the_pruned_blocks_is_refused() {
     chain.mine(BURY);
     let first_kept = chain.prune_below(chain.tip() - 300);
     let newest = chain.time_at(first_kept - 1);
-    let birth = chain.birth_time("fbx");
+    let birth = chain.birth_time(&chain.wallet_name);
     assert!(
         birth <= base && newest >= base + DAY,
         "born at {birth}, the newest pruned block at {newest}"
     );
-    let refused = BitcoinNode::connect(chain.rpc("fbx"))
+    let refused = BitcoinNode::connect(chain.rpc(&chain.wallet_name))
         .await
         .expect_err("blocks since the wallet's birth are pruned");
     assert!(
@@ -1044,7 +1044,7 @@ async fn a_backend_refuses_once_its_wallets_blocks_are_pruned() {
     chain.mine(BURY);
     let first_kept = chain.prune_below(chain.tip() - 300);
     let newest = chain.time_at(first_kept - 1);
-    let birth = chain.birth_time("fbx");
+    let birth = chain.birth_time(&chain.wallet_name);
     assert!(
         birth <= base && newest >= base + DAY,
         "born at {birth}, the newest pruned block at {newest}"
