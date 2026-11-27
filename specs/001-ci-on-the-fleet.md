@@ -11,10 +11,14 @@ spending limit needs to be increased". `main` needs a green `check`, so nothing 
 the custody drill (PR #3) included. Self-hosted jobs are not billed. fbx-exchange moved to the
 fleet the same way (its spec 1f), and this spec follows it.
 
+Since 2026-11-27 the job runs on the HP DL380 server 2 instead, runner `fbx-custody-dl380-2`
+(labels `self-hosted`, `Linux`, `X64`, `dl380`), so m93p-3 can be switched off. Its setup is in
+`~/claude/fbx-next/dl380-usb/RUNNERS.md`.
+
 ## 1. Where the job runs
 
-- `check` runs on `[self-hosted, fbx-custody]`. The runner is `fbx-custody-m93p-3` on m93p-3
-  (labels `self-hosted`, `Linux`, `X64`, `fbx-custody`), registered for this repo alone, as a
+- `check` runs on `[self-hosted, dl380]`. The runner is `fbx-custody-dl380-2` on DL380 server 2
+  (labels `self-hosted`, `Linux`, `X64`, `dl380`), registered for this repo alone, as a
   systemd service of its own, so one job of this repo runs at a time. m93p-3's fbx-exchange
   runner is stopped (its disk is too slow for fbx-exchange's Compose bounds); this job has no
   such bound, and its time limit is 60 minutes, since the box's first build is cold.
