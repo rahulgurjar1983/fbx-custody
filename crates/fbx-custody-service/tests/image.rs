@@ -126,7 +126,7 @@ async fn the_image_holds_the_lease_and_passes() {
         ("FBX_CUSTODY_RAILS", RAIL.to_owned()),
         ("FBX_BITCOIN_RPC_URL", chain.node.rpc_url()),
         ("FBX_BITCOIN_RPC_COOKIE", path(&cookie)),
-        ("FBX_BITCOIN_WALLET", "fbx".to_owned()),
+        ("FBX_BITCOIN_WALLET", chain.wallet_name.clone()),
         ("FBX_BITCOIN_FEE_CAP", "100000".to_owned()),
     ];
     let mut run = docker_run(&name, dir.path(), &cookie, &settings);

@@ -61,7 +61,7 @@ impl Service {
         self.set("FBX_BITCOIN_RPC_URL", &chain.node.rpc_url());
         let cookie = chain.node.params.cookie_file.display().to_string();
         self.set("FBX_BITCOIN_RPC_COOKIE", &cookie);
-        self.set("FBX_BITCOIN_WALLET", "fbx");
+        self.set("FBX_BITCOIN_WALLET", &chain.wallet_name);
     }
 
     fn set(&mut self, name: &str, value: &str) {

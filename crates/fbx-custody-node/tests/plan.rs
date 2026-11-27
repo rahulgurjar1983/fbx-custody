@@ -20,7 +20,7 @@ const PAID: u64 = 300_000;
 async fn funded(coins: &[u64]) -> (Chain, Proxy, BitcoinNode) {
     let chain = Chain::start();
     let proxy = Proxy::start(&chain.node.rpc_url()).await;
-    let custody = BitcoinNode::connect(chain.rpc_at(&proxy.url, "fbx"))
+    let custody = BitcoinNode::connect(chain.rpc_at(&proxy.url, &chain.wallet_name))
         .await
         .expect("a backend through the node RPC proxy");
     let to = custody.address(account(1)).await.expect("an address");

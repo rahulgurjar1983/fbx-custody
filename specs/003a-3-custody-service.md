@@ -1676,6 +1676,19 @@ fails naming `FBX_PILOT_CERT_CA` when it is not set (its red before the code com
 Build or buy: no tool to search for. The check runs the exchange's own `cert-ca.sh` (openssl) and
 this repo's own client and binary; nothing is hand-rolled.
 
+### The pin to 1e431f8c, planned 2026-11-27
+
+**The pin moves** to fbx-exchange `1e431f8c5dfdccbc0901af0c1aa334351397554c` (main on 2026-11-27,
+PR #217: `gh api repos/rahulgurjar1983/fbx-exchange/commits/main -q .sha`). At the old pin
+`key create --account new` could draw an account starting with `ff`, the ledgers' prefix, so a
+test's faucet claim was refused `ledger_id` (fbx-exchange issues #193 and #206); on the 16-thread
+runner that turned 2 of 5 full runs red. Since `29649ea4` the exchange's Rust changed only there
+(`crates/fbx-api/src/main.rs`, `keys.rs`: `gh api
+repos/rahulgurjar1983/fbx-exchange/compare/29649ea4...1e431f8c -q '.files[].filename'`); its
+answers and CLI output keep their form. The service changes nothing, so every test that starts
+the exchange runs again at the new pin, unchanged; a test the exchange's change turns red stops
+the move.
+
 ## 9. Done when
 
 Every test runs the real service library, or the binary where the outcome is a start or an exit,

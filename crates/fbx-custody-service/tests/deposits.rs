@@ -553,7 +553,7 @@ async fn reorg_removes_and_recredits() {
 async fn a_moving_tip_discards_the_steps_reads() {
     let world = World::new().await;
     let proxy = NodeProxy::start(&world.chain.node.rpc_url()).await;
-    let backend = BitcoinNode::connect(world.chain.rpc_at(&proxy.url, "fbx"))
+    let backend = BitcoinNode::connect(world.chain.rpc_at(&proxy.url, &world.chain.wallet_name))
         .await
         .expect("the backend connects through the proxy");
     let mut service = World::custodian(world.client(), backend);
@@ -623,7 +623,7 @@ impl Binary {
                 "FBX_BITCOIN_RPC_COOKIE",
                 path(&world.chain.node.params.cookie_file),
             )
-            .env("FBX_BITCOIN_WALLET", "fbx")
+            .env("FBX_BITCOIN_WALLET", &world.chain.wallet_name)
             .env("FBX_BITCOIN_FEE_CAP", "100000")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

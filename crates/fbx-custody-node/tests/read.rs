@@ -216,7 +216,7 @@ async fn balance_counts_only_blocks_up_to_its_height() {
         1_250_000
     );
     assert_eq!(chain.block_at(funded).len(), 64);
-    let wallet = chain.wallet("fbx");
+    let wallet = chain.wallet(&chain.wallet_name);
     let back = chain.node.client.new_address().expect("a miner address");
     let payment_txid: String = wallet
         .call(
@@ -318,7 +318,7 @@ async fn a_connection_idle_past_the_pool_bound_is_not_reused() {
     let chain = Chain::start();
     chain.backend().await;
     let proxy = Proxy::start(&chain.node.rpc_url()).await;
-    let custody = BitcoinNode::connect(chain.rpc_at(&proxy.url, "fbx"))
+    let custody = BitcoinNode::connect(chain.rpc_at(&proxy.url, &chain.wallet_name))
         .await
         .expect("the backend connects through the proxy");
     custody.tip().await.expect("a tip");

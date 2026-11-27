@@ -75,7 +75,7 @@ impl World {
 
     /// A service as `holder`, its backend through the node RPC proxy `proxy`.
     async fn service_through(&self, holder: Holder, proxy: &NodeProxy) -> Custodian {
-        let backend = BitcoinNode::connect(self.chain.rpc_at(&proxy.url, "fbx"))
+        let backend = BitcoinNode::connect(self.chain.rpc_at(&proxy.url, &self.chain.wallet_name))
             .await
             .expect("the backend connects through the proxy");
         Self::custodian(self.client(), holder, backend)
@@ -774,7 +774,7 @@ async fn binary(world: &World, node_url: &str, dir: &std::path::Path) -> tokio::
             "FBX_BITCOIN_RPC_COOKIE",
             path(&world.chain.node.params.cookie_file),
         )
-        .env("FBX_BITCOIN_WALLET", "fbx")
+        .env("FBX_BITCOIN_WALLET", &world.chain.wallet_name)
         .env("FBX_BITCOIN_FEE_CAP", FEE_CAP.to_string())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -2178,7 +2178,7 @@ async fn timed(
     proxy: &NodeProxy,
     clock: &TestClock,
 ) -> Service<TestClock, BitcoinNode> {
-    let backend = BitcoinNode::connect(world.chain.rpc_at(&proxy.url, "fbx"))
+    let backend = BitcoinNode::connect(world.chain.rpc_at(&proxy.url, &world.chain.wallet_name))
         .await
         .expect("the backend connects through the proxy");
     Service::new(
@@ -2371,6 +2371,31 @@ async fn a_slow_signature_is_discarded() {
     );
     assert_eq!(world.paid_to(&to), [AMOUNT], "paid once");
     assert_eq!(user.btc().await, (FUNDS - AMOUNT).to_string());
+}
+
+#[tokio::test]
+async fn a_signature_held_in_one_world_never_delays_another_worlds() {
+    let held = World::new().await;
+    let other = World::new().await;
+    let held_holder = Holder::random();
+    let held_node = NodeProxy::start(&held.chain.node.rpc_url()).await;
+    requested(&held, held_holder, &held_node).await;
+    let other_holder = Holder::random();
+    let other_node = NodeProxy::start(&other.chain.node.rpc_url()).await;
+    requested(&other, other_holder, &other_node).await;
+    let mut slow = held.service_through(held_holder, &held_node).await;
+    slow.renew().await;
+    let mut service = other.service_through(other_holder, &other_node).await;
+    service.stop_after(Point::Signed);
+    let signatures = held_node.count("walletprocesspsbt", NodeStep::Arrived);
+    held_node.hold("walletprocesspsbt");
+    let (_, ()) = tokio::join!(slow.pass(), async {
+        held_node
+            .reached("walletprocesspsbt", NodeStep::Arrived, signatures + 1)
+            .await;
+        tick_until_stopped(&mut service, Point::Signed).await;
+        held_node.release("walletprocesspsbt");
+    });
 }
 
 /// Renews `service` until it takes the lease, once the earlier holder's has run out.
