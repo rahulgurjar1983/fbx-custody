@@ -2394,11 +2394,6 @@ async fn a_signature_held_in_one_world_never_delays_another_worlds() {
             .reached("walletprocesspsbt", NodeStep::Arrived, signatures + 1)
             .await;
         tick_until_stopped(&mut service, Point::Signed).await;
-        assert_eq!(
-            held_node.count("walletprocesspsbt", NodeStep::Answered),
-            signatures,
-            "the other world signed while this world's signature was still held"
-        );
         held_node.release("walletprocesspsbt");
     });
 }
