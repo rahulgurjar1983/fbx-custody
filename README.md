@@ -6,7 +6,7 @@ matters anywhere else.
 
 ## CI
 
-`check` runs on the self-hosted fleet (`[self-hosted, fbx-custody]`, runner `fbx-custody-m93p-3`),
+`check` runs on the self-hosted fleet (`[self-hosted, dl380]`, runner `fbx-custody-dl380-2`),
 with no `setup-*` or cache action, its own Cargo and rustup homes under
 `~/.cache/fbx-custody-ci`, and a cleanup of regtest nodes left by a cancelled run (spec 1).
 
