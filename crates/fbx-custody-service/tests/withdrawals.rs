@@ -2373,6 +2373,36 @@ async fn a_slow_signature_is_discarded() {
     assert_eq!(user.btc().await, (FUNDS - AMOUNT).to_string());
 }
 
+#[tokio::test]
+async fn a_signature_held_in_one_world_never_delays_another_worlds() {
+    let held = World::new().await;
+    let other = World::new().await;
+    let held_holder = Holder::random();
+    let held_node = NodeProxy::start(&held.chain.node.rpc_url()).await;
+    requested(&held, held_holder, &held_node).await;
+    let other_holder = Holder::random();
+    let other_node = NodeProxy::start(&other.chain.node.rpc_url()).await;
+    requested(&other, other_holder, &other_node).await;
+    let mut slow = held.service_through(held_holder, &held_node).await;
+    slow.renew().await;
+    let mut service = other.service_through(other_holder, &other_node).await;
+    service.stop_after(Point::Signed);
+    let signatures = held_node.count("walletprocesspsbt", NodeStep::Arrived);
+    held_node.hold("walletprocesspsbt");
+    let (_, ()) = tokio::join!(slow.pass(), async {
+        held_node
+            .reached("walletprocesspsbt", NodeStep::Arrived, signatures + 1)
+            .await;
+        tick_until_stopped(&mut service, Point::Signed).await;
+        assert_eq!(
+            held_node.count("walletprocesspsbt", NodeStep::Answered),
+            signatures,
+            "the other world signed while this world's signature was still held"
+        );
+        held_node.release("walletprocesspsbt");
+    });
+}
+
 /// Renews `service` until it takes the lease, once the earlier holder's has run out.
 async fn takes_over(service: &mut Custodian) {
     for _ in 0..PASSES {
