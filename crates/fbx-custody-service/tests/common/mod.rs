@@ -427,6 +427,8 @@ impl Server {
                 ("FBX_LISTEN", "127.0.0.1:0".to_owned()),
                 ("FBX_SEAL_INTERVAL_MS", "1000".to_owned()),
                 ("FBX_BACKUP_POSITION", "primary".to_owned()),
+                ("FBX_RETENTION_DAYS", "1".to_owned()),
+                ("FBX_ARCHIVE_EXPIRY_DAYS", "2".to_owned()),
                 (
                     "FBX_FEED_URL",
                     "https://127.0.0.1:1/products/BTC-USDT/book?level=1".to_owned(),
