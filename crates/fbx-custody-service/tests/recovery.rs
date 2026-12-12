@@ -166,6 +166,8 @@ impl World {
             .env("FBX_ADMIN_URL", &self.server.admin_url)
             .env("FBX_BUCKET", &self.server.bucket)
             .env("FBX_BACKUP_POSITION", "verifier")
+            .env("FBX_RETENTION_DAYS", "1")
+            .env("FBX_ARCHIVE_EXPIRY_DAYS", "2")
             .output()
             .await
             .expect("fbx-recover-at runs");
