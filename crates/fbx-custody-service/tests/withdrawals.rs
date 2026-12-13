@@ -3190,7 +3190,8 @@ async fn unknown_withdrawal_state_stops_dispatch() {
     let mut service = World::custodian(world.client(), holder, world.chain.backend().await);
     let (user, _) = world.funded_coins(&mut service, 2).await;
     let (id, _) = world.withdraw(&user).await;
-    let (other, _) = world.withdraw(&user).await;
+    let to = world.chain.miner_address().to_string();
+    let other = user.withdraw_with(&to, AMOUNT, 2).await;
     let held = user.btc().await;
     drop(service);
     let mut faulty = through_report(&world, holder, id, "teleported", true).await;
