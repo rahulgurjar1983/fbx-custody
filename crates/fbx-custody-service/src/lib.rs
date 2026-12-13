@@ -1057,6 +1057,47 @@ pub struct Watched {
     pub outcomes: Vec<Outcome>,
     /// Its failures.
     pub failures: Vec<Failure>,
+    /// Both operators' resolutions, live or ended (plan 1zo, "The rule", 3).
+    pub resolutions: Vec<Resolution>,
+}
+
+/// One `attempt_resolved` of a withdrawal, as `watch` shows it (plan 1zo, "The rule", 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolution {
+    /// The attempt it names.
+    pub attempt: u32,
+    /// Whether it says the attempt paid.
+    pub paid: bool,
+    /// The state it was made from: `ambiguous` for the two-key resolution.
+    pub before: WithdrawalState,
+    /// Whether it is live: no reopening or reversal ended it.
+    pub live: bool,
+}
+
+impl Watched {
+    /// Whether `failure` is the live failure both operators' `not_paid` resolution made from
+    /// `ambiguous` (plan 1zo, "The rule", 3): the withdrawal is `failed` and the resolution names
+    /// an attempt of the failure's proof. A journal that reports no resolutions leaves the
+    /// `failed` state and a proof that does not relate as the record. That failure's proof does
+    /// not relate, and §4 says a custody report never reverses it.
+    #[must_use]
+    pub fn resolved_not_paid(&self, failure: &Failure, pilot_rules: bool, relates: bool) -> bool {
+        if !pilot_rules || relates || self.state != WithdrawalState::Failed {
+            return false;
+        }
+        if self.resolutions.is_empty() {
+            return true;
+        }
+        self.resolutions.iter().any(|resolution| {
+            !resolution.paid
+                && resolution.live
+                && resolution.before == WithdrawalState::Ambiguous
+                && failure
+                    .proof
+                    .iter()
+                    .any(|proven| proven.attempt == resolution.attempt)
+        })
+    }
 }
 
 /// A withdrawal's state as `watch` and `withdrawals` give it (record format 2, section 5).
@@ -1285,12 +1326,25 @@ struct FailureBody {
 }
 
 #[derive(Deserialize)]
+struct ResolutionBody {
+    attempt: u32,
+    #[serde(default)]
+    outcome: String,
+    #[serde(default)]
+    before: String,
+    #[serde(default)]
+    live: bool,
+}
+
+#[derive(Deserialize)]
 struct WatchedBody {
     id: u64,
     state: String,
     attempts: Vec<AttemptBody>,
     outcomes: Vec<OutcomeBody>,
     failures: Vec<FailureBody>,
+    #[serde(default)]
+    resolutions: Vec<ResolutionBody>,
     #[serde(default)]
     authorizations: Option<serde_json::Value>,
 }
@@ -1513,7 +1567,15 @@ impl Exchange {
     /// # Errors
     /// As [`Exchange::address_requests`].
     pub async fn watch(&self, rail: &str, bound: Duration) -> Result<Watch, CallError> {
-        let body: WatchBody = decode(self.read_rail("/internal/v1/watch", rail, bound).await?)?;
+        Self::watch_from(self.read_rail("/internal/v1/watch", rail, bound).await?)
+    }
+
+    /// The [`Watch`] an answer to `watch` decodes to.
+    ///
+    /// # Errors
+    /// The answer is not one `watch` gives.
+    pub(crate) fn watch_from(body: serde_json::Value) -> Result<Watch, CallError> {
+        let body: WatchBody = decode(body)?;
         let pilot_rules = body.withdrawals.iter().any(|w| w.authorizations.is_some());
         Ok(Watch {
             pilot_rules,
@@ -1572,6 +1634,16 @@ impl Exchange {
                                     })
                                     .collect(),
                                 live: f.live,
+                            })
+                            .collect(),
+                        resolutions: w
+                            .resolutions
+                            .into_iter()
+                            .map(|r| Resolution {
+                                attempt: r.attempt,
+                                paid: r.outcome == "paid",
+                                before: WithdrawalState::parse(&r.before),
+                                live: r.live,
                             })
                             .collect(),
                     })
