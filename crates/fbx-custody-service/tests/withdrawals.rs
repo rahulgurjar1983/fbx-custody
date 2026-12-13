@@ -1464,6 +1464,19 @@ fn final_stranger(world: &World, attempt: &Value, pays: Option<(&str, u64)>) -> 
     (txid, block)
 }
 
+/// A transaction's bytes, by its txid and the block that holds it.
+fn raw_tx(world: &World, txid: &str, block: &str) -> String {
+    world
+        .chain
+        .node
+        .client
+        .call(
+            "getrawtransaction",
+            &[json!(txid), json!(false), json!(block)],
+        )
+        .expect("the transaction's bytes")
+}
+
 /// Ticks until withdrawal `id` has `n` journaled attempts.
 async fn until_attempts(world: &World, service: &mut Custodian, id: u64, n: usize) -> Vec<Report> {
     tick_until(service, &format!("{n} attempts of {id}"), async || {
@@ -2838,8 +2851,11 @@ async fn a_lost_prepared_race_broadcasts_the_journaled_bytes() {
 /// Two attempts of one withdrawal, both final, as [`a_second_final_attempt_is_paid_twice`]
 /// makes them, the service through `node` having completed one again after the reorganisation
 /// and written no paid twice yet. Gives the withdrawal, its destination, the block that holds
-/// both attempts, the service and the attempt that is not the live completion.
-async fn both_final(world: &World, node: &NodeProxy) -> (u64, String, String, Custodian, Value) {
+/// both attempts, the service, the attempt that is not the live completion, and its holder.
+async fn both_final(
+    world: &World,
+    node: &NodeProxy,
+) -> (u64, String, String, Custodian, Value, Holder) {
     let holder = Holder::random();
     let (id, to, _user, first) = prepared_and_stopped(world, holder, 2).await;
     let (_, conflict) = final_stranger(world, &first, None);
@@ -2890,7 +2906,7 @@ async fn both_final(world: &World, node: &NodeProxy) -> (u64, String, String, Cu
         .into_iter()
         .find(|a| a["attempt"] != done)
         .expect("the other attempt");
-    (id, to, both, next, other)
+    (id, to, both, next, other, holder)
 }
 
 /// One pass of `service`; the node RPC proxy holds the first tip read (`getblockchaininfo`)
@@ -2945,7 +2961,7 @@ async fn tick_with_a_reorg_after_status(
 async fn a_reorg_between_paid_twice_reads_writes_nothing() {
     let world = World::new().await;
     let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
-    let (id, to, both, mut next, other) = both_final(&world, &node).await;
+    let (id, to, both, mut next, other, _holder) = both_final(&world, &node).await;
     let other_txid = other["txid"].clone();
     let (reports, reorged) =
         tick_with_a_reorg_after_status(&world, &node, &mut next, &other_txid).await;
@@ -3293,6 +3309,171 @@ async fn an_ambiguous_failure_is_never_reversed() {
         listed_of(&world, id, "failures").await[0]["live"],
         json!(true),
         "the failure stays live"
+    );
+}
+
+#[tokio::test]
+async fn a_resolved_failure_is_never_reversed() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let (id, mut next, _user) = given_up(&world, holder).await;
+    world.chain.mine(6);
+    tick_until(&mut next, "the failure", async || {
+        world.state(id).await.as_deref() == Some("failed")
+    })
+    .await;
+    let block =
+        listed_of(&world, id, "failures").await[0]["proof"][0]["spenders"][0]["block"]["hash"]
+            .as_str()
+            .expect("the proof's block")
+            .to_owned();
+    drop(next);
+    let rewriter = Rewriter::start(&world.pki, world.server.custody_port).await;
+    rewriter.rewrite("/internal/v1/watch", move |body| {
+        let Some(listed) = body["withdrawals"].as_array_mut() else {
+            return;
+        };
+        let Some(withdrawal) = listed.iter_mut().find(|w| w["id"] == id) else {
+            return;
+        };
+        withdrawal["state"] = json!("failed");
+        for failure in withdrawal["failures"].as_array_mut().into_iter().flatten() {
+            for proven in failure["proof"].as_array_mut().into_iter().flatten() {
+                for spender in proven["spenders"].as_array_mut().into_iter().flatten() {
+                    spender["txid"] = json!("00".repeat(32));
+                }
+            }
+        }
+    });
+    let mut reported = World::custodian(
+        world.pki.client_of(rewriter.port),
+        holder,
+        world.chain.backend().await,
+    );
+    world.chain.replace(&block);
+    let reports = ticks(&mut reported, 2).await;
+    assert!(
+        pages(&reports).iter().all(|p| p.cause != "reversed"),
+        "a failure both operators made is never reversed: {reports:?}"
+    );
+    assert_eq!(
+        listed_of(&world, id, "failures").await[0]["live"],
+        json!(true),
+        "the resolved failure stays live"
+    );
+}
+
+#[tokio::test]
+async fn a_known_spender_that_paid_names_the_paid_attempt() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let (id, to, user, first) = prepared_and_stopped(&world, holder, 1).await;
+    let held = user.btc().await;
+    let (txid, block) = final_stranger(&world, &first, Some((&to, AMOUNT)));
+    let raw = raw_tx(&world, &txid, &block);
+    let rewriter = Rewriter::start(&world.pki, world.server.custody_port).await;
+    rewriter.rewrite("/internal/v1/withdrawals", move |body| {
+        let Some(listed) = body["withdrawals"].as_array_mut() else {
+            return;
+        };
+        let Some(withdrawal) = listed.iter_mut().find(|w| w["id"] == id) else {
+            return;
+        };
+        withdrawal["state"] = json!("ambiguous");
+        withdrawal["may_prepare"] = json!(false);
+    });
+    rewriter.rewrite("/internal/v1/watch", move |body| {
+        let Some(listed) = body["withdrawals"].as_array_mut() else {
+            return;
+        };
+        let Some(withdrawal) = listed.iter_mut().find(|w| w["id"] == id) else {
+            return;
+        };
+        withdrawal["state"] = json!("ambiguous");
+        if let Some(attempts) = withdrawal["attempts"].as_array_mut() {
+            attempts.push(json!({
+                "attempt": 2,
+                "kind": "send",
+                "tx": raw.clone(),
+                "txid": txid.clone(),
+                "network_fee": "0",
+                "change": null,
+                "sent": true,
+                "broadcasts": [],
+            }));
+        }
+    });
+    let mut reported = World::custodian(
+        world.pki.client_of(rewriter.port),
+        holder,
+        world.chain.backend().await,
+    );
+    let reports = ticks(&mut reported, 2).await;
+    assert!(
+        pages(&reports).iter().any(|p| {
+            p.cause == "ambiguous"
+                && p.detail.contains("Resolve")
+                && p.detail.contains("paid: true")
+        }),
+        "a known spender that paid is named: {reports:?}"
+    );
+    assert_eq!(world.attempts(id).await.len(), 1, "zero new sends");
+    assert_eq!(user.btc().await, held, "the hold stays");
+}
+
+#[tokio::test]
+async fn unknown_state_reverses_nothing() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let mut service = World::custodian(world.client(), holder, world.chain.backend().await);
+    let (user, _) = world.funded(&mut service).await;
+    let (id, _to) = world.withdraw(&user).await;
+    until_sent(&world, &mut service, id, 0).await;
+    world.chain.mine(6);
+    tick_until(&mut service, "the completion", async || {
+        world.state(id).await.as_deref() == Some("completed")
+    })
+    .await;
+    let held = user.btc().await;
+    let block = listed_of(&world, id, "outcomes").await[0]["block"]["hash"]
+        .as_str()
+        .expect("the completion's block")
+        .to_owned();
+    drop(service);
+    let mut reported = through_report(&world, holder, id, "teleported", false).await;
+    world.chain.replace(&block);
+    let reports = ticks(&mut reported, 2).await;
+    assert!(
+        pages(&reports).iter().all(|p| p.cause != "reversed"),
+        "an unknown state is never reversed: {reports:?}"
+    );
+    assert_eq!(world.state(id).await.as_deref(), Some("completed"));
+    assert_eq!(
+        listed_of(&world, id, "outcomes").await[0]["live"],
+        json!(true),
+        "the completion stays live"
+    );
+    assert_eq!(user.btc().await, held, "the hold stays");
+}
+
+#[tokio::test]
+async fn unknown_state_journals_no_paid_twice() {
+    let world = World::new().await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let (id, _to, _both, next, _other, holder) = both_final(&world, &node).await;
+    drop(next);
+    let mut reported = through_report(&world, holder, id, "teleported", false).await;
+    let reports = ticks(&mut reported, 2).await;
+    assert!(
+        pages(&reports).iter().all(|p| p.cause != "paid_twice"),
+        "an unknown state journals no paid twice: {reports:?}"
+    );
+    assert!(
+        listed_of(&world, id, "outcomes")
+            .await
+            .iter()
+            .all(|o| o["paid_twice"] == false),
+        "no paid-twice record"
     );
 }
 
