@@ -1138,15 +1138,14 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                 .collect();
             mine.sort_by_key(|(_, attempt, _, _)| attempt.attempt);
             if matches!(withdrawal.state, WithdrawalState::Unknown(_)) {
-                let detail = format!(
-                    "withdrawal {}: state {:?} is not one this service dispatches",
-                    withdrawal.id, withdrawal.state
+                self.page(
+                    "unknown_state",
+                    format!(
+                        "withdrawal {}: its state is not one this service dispatches",
+                        withdrawal.id
+                    ),
                 );
-                self.page("unknown_state", detail.clone());
-                return Err(End::Failed {
-                    step: Step::Withdrawals,
-                    detail,
-                });
+                continue;
             }
             if withdrawal.state == WithdrawalState::Ambiguous {
                 self.ambiguous(withdrawal, &mine, &watch, &pinned).await?;
