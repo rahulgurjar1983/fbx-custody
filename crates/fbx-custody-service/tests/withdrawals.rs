@@ -3258,6 +3258,37 @@ async fn an_ambiguous_strangers_spend_waits_for_both_operators() {
 }
 
 #[tokio::test]
+async fn an_ambiguous_failure_is_never_reversed() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let (id, mut next, _user) = given_up(&world, holder).await;
+    world.chain.mine(6);
+    tick_until(&mut next, "the failure", async || {
+        world.state(id).await.as_deref() == Some("failed")
+    })
+    .await;
+    let failures = listed_of(&world, id, "failures").await;
+    let block = failures[0]["proof"][0]["spenders"][0]["block"]["hash"]
+        .as_str()
+        .expect("the proof's block")
+        .to_owned();
+    drop(next);
+    let mut reported = through_report(&world, holder, id, "ambiguous", false).await;
+    world.chain.replace(&block);
+    let reports = ticks(&mut reported, 3).await;
+    assert!(
+        pages(&reports).iter().all(|p| p.cause != "reversed"),
+        "an ambiguous failure is never reversed: {reports:?}"
+    );
+    assert_eq!(world.state(id).await.as_deref(), Some("failed"));
+    assert_eq!(
+        listed_of(&world, id, "failures").await[0]["live"],
+        json!(true),
+        "the failure stays live"
+    );
+}
+
+#[tokio::test]
 async fn related_final_proof_or_two_keys_ends_ambiguity_once() {
     ambiguity_decisions();
     a_proved_payment_ends_ambiguity_once().await;
