@@ -3109,6 +3109,28 @@ fn ambiguity_decisions() {
     );
     assert_eq!(terminals(&resolved), 1, "one resolution");
 
+    assert_eq!(
+        dispatch(
+            &WithdrawalState::parse("failed"),
+            &[evidence(
+                1,
+                Status::Dead {
+                    spenders: Vec::new()
+                }
+            )],
+            false
+        ),
+        Dispatch::Proceed,
+        "a resolved withdrawal takes no second terminal act"
+    );
+}
+
+fn resolution_decisions() {
+    let ambiguous = WithdrawalState::parse("ambiguous");
+    let block = BlockRef {
+        hash: "ab".repeat(32),
+        height: 10,
+    };
     let dead = |number: u32, txid: &str| {
         evidence(
             number,
@@ -3138,20 +3160,6 @@ fn ambiguity_decisions() {
             paid: false,
         },
         "with no spender paying, the first attempt is named"
-    );
-    assert_eq!(
-        dispatch(
-            &WithdrawalState::parse("failed"),
-            &[evidence(
-                1,
-                Status::Dead {
-                    spenders: Vec::new()
-                }
-            )],
-            false
-        ),
-        Dispatch::Proceed,
-        "a resolved withdrawal takes no second terminal act"
     );
 }
 
@@ -3312,6 +3320,7 @@ async fn an_ambiguous_prepared_attempt_is_broadcast() {
 #[tokio::test]
 async fn related_final_proof_or_two_keys_ends_ambiguity_once() {
     ambiguity_decisions();
+    resolution_decisions();
     a_proved_payment_ends_ambiguity_once().await;
 }
 
