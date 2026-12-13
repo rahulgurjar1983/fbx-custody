@@ -1515,11 +1515,16 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
 
     /// Reversals (6a) of withdrawals, under the tip rule: inside the window, a live paid-twice
     /// record whose block left the chain is reversed, then a live completion so is reopened, then
-    /// a live failure with a proof block gone whose sends and bumps are no longer all `Dead`.
+    /// a live failure with a proof block gone whose sends and bumps are no longer all `Dead`. A
+    /// live failure of an ambiguous withdrawal is never reversed (plan 1zo).
     async fn reversals(&mut self, watch: &Watch) -> Result<(), End> {
         let mut failing = Vec::new();
         for watched in &watch.withdrawals {
-            for failure in watched.failures.iter().filter(|f| f.live) {
+            for failure in watched
+                .failures
+                .iter()
+                .filter(|f| f.live && watched.state != WithdrawalState::Ambiguous)
+            {
                 let mut attempts = Vec::new();
                 for attempt in watched
                     .attempts
