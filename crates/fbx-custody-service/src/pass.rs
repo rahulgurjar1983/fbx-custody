@@ -1186,7 +1186,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             .map(|(_, attempt, _, status)| Evidence {
                 attempt: (**attempt).clone(),
                 status: status.clone(),
-                paid,
+                paid: paid.contains(&attempt.attempt),
             })
             .collect();
         let decision = dispatch(&withdrawal.state, &evidence, relates);
@@ -1227,16 +1227,16 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         }
     }
 
-    /// Whether every spender of every `Dead` attempt relates (plan 1zo, "The rule"), and whether
-    /// one pays the destination. A spender relates when it is a journaled prepared attempt on
-    /// this network that is not a send or bump of this withdrawal and shares an outpoint with
-    /// the entry attempt.
+    /// Whether every spender of every `Dead` attempt relates (plan 1zo, "The rule"), and which
+    /// attempts' stranger spenders pay the destination. A spender relates when it is a journaled
+    /// prepared attempt on this network that is not a send or bump of this withdrawal and shares
+    /// an outpoint with the entry attempt.
     async fn ambiguous_proof(
         &mut self,
         withdrawal: &Withdrawal,
         mine: &[&(u64, &Attempt, Signed, Status)],
         watch: &Watch,
-    ) -> Result<(bool, bool), End> {
+    ) -> Result<(bool, HashSet<u32>), End> {
         let mut journaled: HashMap<String, (u64, AttemptKind, Vec<Outpoint>)> = HashMap::new();
         for (_, attempt, signed, _) in mine {
             journaled.insert(
@@ -1268,8 +1268,8 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             }
         }
         let mut relates = true;
-        let mut paid = false;
-        for (_, _, signed, status) in mine {
+        let mut paid = HashSet::new();
+        for (_, attempt, signed, status) in mine {
             let Status::Dead { spenders } = status else {
                 continue;
             };
@@ -1288,7 +1288,9 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                         .pays(spender, &withdrawal.to, withdrawal.amount)
                         .await
                     {
-                        Ok(true) => paid = true,
+                        Ok(true) => {
+                            paid.insert(attempt.attempt);
+                        }
                         Ok(false) => {}
                         Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
                     }

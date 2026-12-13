@@ -1173,10 +1173,15 @@ pub fn dispatch(state: &WithdrawalState, evidence: &[Evidence], relates: bool) -
                     .collect();
                 return Dispatch::Fail { proof };
             }
-            let paid = paying.iter().any(|e| e.paid);
-            Dispatch::Resolve {
-                attempt: paying[0].attempt.attempt,
-                paid,
+            match paying.iter().find(|e| e.paid) {
+                Some(paid) => Dispatch::Resolve {
+                    attempt: paid.attempt.attempt,
+                    paid: true,
+                },
+                None => Dispatch::Resolve {
+                    attempt: paying[0].attempt.attempt,
+                    paid: false,
+                },
             }
         }
         _ => Dispatch::Proceed,
