@@ -14,8 +14,9 @@ use fbx_custody_api::{
 };
 
 use crate::{
-    Attempt, CallError, Clock, Disposition, Exchange, Fenced, Gate, Landing, Learned, Lease,
-    Proven, Reading, Recorded, Renewal, Reversal, Verdict, Watch, Watched, Withdrawal,
+    Attempt, CallError, Clock, Dispatch, Disposition, Evidence, Exchange, Fenced, Gate, Landing,
+    Learned, Lease, Proven, Reading, Recorded, Renewal, Reversal, Verdict, Watch, Watched,
+    Withdrawal, WithdrawalState, dispatch,
 };
 
 /// Confirmations that make a block final (spec 3, "Finality").
@@ -1136,6 +1137,21 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                 .filter(|(id, _, _, _)| *id == withdrawal.id)
                 .collect();
             mine.sort_by_key(|(_, attempt, _, _)| attempt.attempt);
+            if matches!(withdrawal.state, WithdrawalState::Unknown(_)) {
+                let detail = format!(
+                    "withdrawal {}: state {:?} is not one this service dispatches",
+                    withdrawal.id, withdrawal.state
+                );
+                self.page("unknown_state", detail.clone());
+                return Err(End::Failed {
+                    step: Step::Withdrawals,
+                    detail,
+                });
+            }
+            if withdrawal.state == WithdrawalState::Ambiguous {
+                self.ambiguous(withdrawal, &mine, &watch, &pinned).await?;
+                continue;
+            }
             if let Some((_, attempt, signed, status)) = mine
                 .iter()
                 .find(|(_, a, _, s)| {
@@ -1151,6 +1167,136 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                 .await?;
         }
         Ok(())
+    }
+
+    /// An `ambiguous` withdrawal (plan 1zo, "The rule", 3): page, keep the hold, and take only a
+    /// completion of a final prepared send or bump, or a failure whose whole proof relates.
+    /// Anything else waits for the chain or for both operators, and the manual adapter's
+    /// [`crate::Dispatch`] says which.
+    async fn ambiguous(
+        &mut self,
+        withdrawal: &Withdrawal,
+        mine: &[&(u64, &Attempt, Signed, Status)],
+        watch: &Watch,
+        pinned: &Tip,
+    ) -> Result<(), End> {
+        let (relates, paid) = self.ambiguous_proof(withdrawal, mine, watch).await?;
+        let evidence: Vec<Evidence> = mine
+            .iter()
+            .copied()
+            .map(|(_, attempt, _, status)| Evidence {
+                attempt: (**attempt).clone(),
+                status: status.clone(),
+                paid,
+            })
+            .collect();
+        let decision = dispatch(&withdrawal.state, &evidence, relates);
+        self.unmoved(pinned).await?;
+        self.page(
+            "ambiguous",
+            format!(
+                "withdrawal {}: state {:?}, decision {:?}; the hold stays unless the chain proves a completion or a related failure",
+                withdrawal.id, withdrawal.state, decision
+            ),
+        );
+        match decision {
+            Dispatch::Complete { attempt } => {
+                let Some((_, attempt, signed, status)) = mine
+                    .iter()
+                    .find(|(_, a, _, s)| a.attempt == attempt && matches!(s, Status::Final { .. }))
+                    .copied()
+                else {
+                    return Err(self.refuse(
+                        "ambiguous",
+                        format!(
+                            "withdrawal {}: attempt {attempt} is not final",
+                            withdrawal.id
+                        ),
+                    ));
+                };
+                self.complete(withdrawal.id, attempt, signed, status).await
+            }
+            Dispatch::Fail { proof } => self.fail_proof(withdrawal.id, &proof, mine).await,
+            Dispatch::Hold | Dispatch::Resolve { .. } => Ok(()),
+            Dispatch::Stop | Dispatch::Proceed => Err(self.refuse(
+                "ambiguous",
+                format!(
+                    "withdrawal {}: state {:?} reached an act it does not take",
+                    withdrawal.id, withdrawal.state
+                ),
+            )),
+        }
+    }
+
+    /// Whether every spender of every `Dead` attempt relates (plan 1zo, "The rule"), and whether
+    /// one pays the destination. A spender relates when it is a journaled prepared attempt on
+    /// this network that is not a send or bump of this withdrawal and shares an outpoint with
+    /// the entry attempt.
+    async fn ambiguous_proof(
+        &mut self,
+        withdrawal: &Withdrawal,
+        mine: &[&(u64, &Attempt, Signed, Status)],
+        watch: &Watch,
+    ) -> Result<(bool, bool), End> {
+        let mut journaled: HashMap<String, (u64, AttemptKind, Vec<Outpoint>)> = HashMap::new();
+        for (_, attempt, signed, _) in mine {
+            journaled.insert(
+                attempt.txid.clone(),
+                (withdrawal.id, attempt.kind, signed.inputs.clone()),
+            );
+        }
+        for watched in &watch.withdrawals {
+            for attempt in &watched.attempts {
+                if attempt.tx.is_empty() {
+                    continue;
+                }
+                let signed = match self.rail.backend.restore(
+                    &watched.id.to_string(),
+                    attempt.attempt,
+                    attempt.kind,
+                    &attempt.tx,
+                    attempt.network_fee,
+                    attempt.change,
+                ) {
+                    Ok(signed) => signed,
+                    Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
+                };
+                journaled.entry(attempt.txid.clone()).or_insert((
+                    watched.id,
+                    attempt.kind,
+                    signed.inputs,
+                ));
+            }
+        }
+        let mut relates = true;
+        let mut paid = false;
+        for (_, _, signed, status) in mine {
+            let Status::Dead { spenders } = status else {
+                continue;
+            };
+            for spender in spenders {
+                if let Some((id, kind, inputs)) = journaled.get(&spender.txid) {
+                    let same = *id == withdrawal.id;
+                    let excluded = same && matches!(*kind, AttemptKind::Send | AttemptKind::Bump);
+                    if excluded || inputs.iter().all(|coin| !signed.inputs.contains(coin)) {
+                        relates = false;
+                    }
+                } else {
+                    relates = false;
+                    match self
+                        .rail
+                        .backend
+                        .pays(spender, &withdrawal.to, withdrawal.amount)
+                        .await
+                    {
+                        Ok(true) => paid = true,
+                        Ok(false) => {}
+                        Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
+                    }
+                }
+            }
+        }
+        Ok((relates, paid))
     }
 
     /// One listed withdrawal with no final paying attempt: a first `send`, spenders first, after
@@ -1318,7 +1464,6 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         mine: &[&(u64, &Attempt, Signed, Status)],
     ) -> Result<(), End> {
         let mut proof = Vec::new();
-        let mut spent = BTreeSet::new();
         for (_, attempt, _, status) in mine {
             if attempt.kind == AttemptKind::Cancel {
                 continue;
@@ -1329,13 +1474,27 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             let mut spenders = spenders.clone();
             spenders.sort_by(|a, b| a.txid.cmp(&b.txid));
             spenders.dedup_by(|a, b| a.txid == b.txid);
-            spent.extend(spenders.iter().map(|s| s.txid.clone()));
             proof.push(Proven {
                 attempt: attempt.attempt,
                 spenders,
             });
         }
         proof.sort_by_key(|p| p.attempt);
+        self.fail_proof(id, &proof, mine).await
+    }
+
+    /// The write of a failure: its proof and the network fee of the journal's attempts among its
+    /// spenders, as 1c checks it.
+    async fn fail_proof(
+        &mut self,
+        id: u64,
+        proof: &[Proven],
+        mine: &[&(u64, &Attempt, Signed, Status)],
+    ) -> Result<(), End> {
+        let spent: BTreeSet<String> = proof
+            .iter()
+            .flat_map(|p| p.spenders.iter().map(|s| s.txid.clone()))
+            .collect();
         let mut network_fee = 0u64;
         for (_, attempt, _, _) in mine {
             if spent.contains(&attempt.txid) {
@@ -1345,7 +1504,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         let fenced = self.fenced()?;
         match self
             .exchange
-            .failed(fenced, id, &proof, network_fee, self.lease.bound())
+            .failed(fenced, id, proof, network_fee, self.lease.bound())
             .await
         {
             Ok(_) => Ok(()),

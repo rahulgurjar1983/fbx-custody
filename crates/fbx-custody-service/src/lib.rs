@@ -15,7 +15,7 @@ use std::time::Duration;
 pub mod pass;
 
 use fbx_custody_api::{
-    AccountId, Address, AttemptKind, BlockRef, Broadcast, Deposit, Pending, Signed, Spender,
+    AccountId, Address, AttemptKind, BlockRef, Broadcast, Deposit, Pending, Signed, Spender, Status,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -1050,13 +1050,147 @@ pub struct Watched {
     /// Its id.
     pub id: u64,
     /// Its state.
-    pub state: String,
+    pub state: WithdrawalState,
     /// Its journaled attempts.
     pub attempts: Vec<Attempt>,
     /// Its completions and paid-twice records.
     pub outcomes: Vec<Outcome>,
     /// Its failures.
     pub failures: Vec<Failure>,
+}
+
+/// A withdrawal's state as `watch` and `withdrawals` give it (record format 2, section 5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WithdrawalState {
+    /// Requested, with no attempt yet.
+    Requested,
+    /// Cancelled before any attempt.
+    Cancelled,
+    /// An attempt prepared and not yet sent.
+    Sending,
+    /// An attempt sent.
+    InFlight,
+    /// An attempt final on chain.
+    Completed,
+    /// Every attempt dead, the hold returned.
+    Failed,
+    /// A failure whose proof the writer could not relate: the hold stays until a proof that
+    /// relates, a completion, or both operators' resolution (plan 1zo).
+    Ambiguous,
+    /// A state this service does not know: it dispatches nothing.
+    Unknown(String),
+}
+
+impl WithdrawalState {
+    /// The state an exchange answer's `state` names.
+    #[must_use]
+    pub fn parse(text: &str) -> Self {
+        match text {
+            "requested" => Self::Requested,
+            "cancelled" => Self::Cancelled,
+            "sending" => Self::Sending,
+            "in_flight" => Self::InFlight,
+            "completed" => Self::Completed,
+            "failed" => Self::Failed,
+            "ambiguous" => Self::Ambiguous,
+            other => Self::Unknown(other.to_owned()),
+        }
+    }
+}
+
+/// The chain's view of one journaled attempt, for [`dispatch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Evidence {
+    /// The journaled attempt.
+    pub attempt: Attempt,
+    /// What the chain says of it.
+    pub status: Status,
+    /// Whether a final spender of a dead attempt pays the destination its amount.
+    pub paid: bool,
+}
+
+/// The act plan 1zo permits on a withdrawal whose state the service reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dispatch {
+    /// Nothing: the hold stays.
+    Hold,
+    /// One completion of a final prepared attempt (plan 1zo, "The rule", 3).
+    Complete {
+        /// The attempt that is final.
+        attempt: u32,
+    },
+    /// One failure whose proof relates (plan 1zo, "The rule", 3).
+    Fail {
+        /// The proof, one entry per send and bump, by attempt rising.
+        proof: Vec<Proven>,
+    },
+    /// Both operators must decide; the manual adapter posts their `attempt_resolved`.
+    Resolve {
+        /// The attempt the evidence names.
+        attempt: u32,
+        /// Whether a final spender pays the destination.
+        paid: bool,
+    },
+    /// An unknown state: write nothing.
+    Stop,
+    /// Not ambiguous: the pass's own after-prepared table applies.
+    Proceed,
+}
+
+/// What plan 1zo permits for `state`, from the chain's view of `evidence` and whether the whole
+/// proof relates. The manual adapter uses the same decision before it asks the operators.
+#[must_use]
+pub fn dispatch(state: &WithdrawalState, evidence: &[Evidence], relates: bool) -> Dispatch {
+    match state {
+        WithdrawalState::Unknown(_) => Dispatch::Stop,
+        WithdrawalState::Ambiguous => {
+            if let Some(final_) = evidence.iter().find(|e| {
+                e.attempt.kind != AttemptKind::Cancel && matches!(e.status, Status::Final { .. })
+            }) {
+                return Dispatch::Complete {
+                    attempt: final_.attempt.attempt,
+                };
+            }
+            let mut paying: Vec<&Evidence> = evidence
+                .iter()
+                .filter(|e| e.attempt.kind != AttemptKind::Cancel)
+                .collect();
+            paying.sort_by_key(|e| e.attempt.attempt);
+            if paying.is_empty()
+                || !paying
+                    .iter()
+                    .all(|e| matches!(e.status, Status::Dead { .. }))
+            {
+                return Dispatch::Hold;
+            }
+            if relates {
+                let proof = paying
+                    .iter()
+                    .map(|e| Proven {
+                        attempt: e.attempt.attempt,
+                        spenders: dead_spenders(&e.status),
+                    })
+                    .collect();
+                return Dispatch::Fail { proof };
+            }
+            let paid = paying.iter().any(|e| e.paid);
+            Dispatch::Resolve {
+                attempt: paying[0].attempt.attempt,
+                paid,
+            }
+        }
+        _ => Dispatch::Proceed,
+    }
+}
+
+fn dead_spenders(status: &Status) -> Vec<Spender> {
+    let Status::Dead { spenders } = status else {
+        return Vec::new();
+    };
+    let mut spenders = spenders.clone();
+    spenders.sort_by(|a, b| a.txid.cmp(&b.txid));
+    spenders.dedup_by(|a, b| a.txid == b.txid);
+    spenders
 }
 
 /// What `watch` answers for a rail: its deposits' dispositions and its withdrawals.
@@ -1089,7 +1223,7 @@ pub struct Withdrawal {
     /// What it pays, in satoshis.
     pub amount: u64,
     /// Its state.
-    pub state: String,
+    pub state: WithdrawalState,
     /// Whether the writer takes a new attempt's `prepared` now.
     pub may_prepare: bool,
     /// Its journaled attempts.
@@ -1391,7 +1525,7 @@ impl Exchange {
                 .map(|w| {
                     Ok(Watched {
                         id: w.id,
-                        state: w.state,
+                        state: WithdrawalState::parse(&w.state),
                         attempts: attempts(w.attempts)?,
                         outcomes: w
                             .outcomes
@@ -1454,7 +1588,7 @@ impl Exchange {
                     id: w.id,
                     amount: sats("amount", &w.amount)?,
                     to: Address::new(w.to),
-                    state: w.state,
+                    state: WithdrawalState::parse(&w.state),
                     may_prepare: w.may_prepare,
                     attempts: attempts(w.attempts)?,
                 })
