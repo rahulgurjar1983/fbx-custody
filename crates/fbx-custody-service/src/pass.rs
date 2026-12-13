@@ -1169,9 +1169,10 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
     }
 
     /// An `ambiguous` withdrawal (plan 1zo, "The rule", 3): page, keep the hold, and take only a
-    /// completion of a final prepared send or bump, or a failure whose whole proof relates.
-    /// Anything else waits for the chain or for both operators, and the manual adapter's
-    /// [`crate::Dispatch`] says which.
+    /// completion of a final prepared send or bump, or a failure whose whole proof relates. A
+    /// prepared attempt not yet sent is broadcast, which 001zo takes from any state. Anything else
+    /// waits for the chain or for both operators, and the manual adapter's [`crate::Dispatch`]
+    /// says which.
     async fn ambiguous(
         &mut self,
         withdrawal: &Withdrawal,
@@ -1216,7 +1217,17 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                 self.complete(withdrawal.id, attempt, signed, status).await
             }
             Dispatch::Fail { proof } => self.fail_proof(withdrawal.id, &proof, mine).await,
-            Dispatch::Hold | Dispatch::Resolve { .. } => Ok(()),
+            Dispatch::Hold => {
+                if let Some((_, attempt, signed, _)) =
+                    mine.iter().copied().rev().find(|(_, a, _, s)| {
+                        a.kind != AttemptKind::Cancel && matches!(s, Status::NotSent)
+                    })
+                {
+                    self.retry(withdrawal.id, attempt, &signed).await?;
+                }
+                Ok(())
+            }
+            Dispatch::Resolve { .. } => Ok(()),
             Dispatch::Stop | Dispatch::Proceed => Err(self.refuse(
                 "ambiguous",
                 format!(
