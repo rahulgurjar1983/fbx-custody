@@ -950,8 +950,8 @@ fn stranger(world: &World, attempt: &Value, over: u64) -> String {
 }
 
 /// A withdrawal whose first service stopped right after `prepared` was journaled, then a
-/// stranger's spend of its coins in the mempool ([`stranger`]). Gives its id and attempt.
-async fn refused_setup(world: &World, holder: Holder) -> (u64, Value) {
+/// stranger's spend of its coins in the mempool ([`stranger`]). Gives its id, attempt and account.
+async fn refused_setup(world: &World, holder: Holder) -> (u64, Value, User) {
     let first_node = NodeProxy::start(&world.chain.node.rpc_url()).await;
     let mut first = world.service_through(holder, &first_node).await;
     let (user, _) = world.funded(&mut first).await;
@@ -961,7 +961,7 @@ async fn refused_setup(world: &World, holder: Holder) -> (u64, Value) {
     drop(first);
     let attempt = world.attempts(id).await[0].clone();
     stranger(world, &attempt, 200);
-    (id, attempt)
+    (id, attempt, user)
 }
 
 /// Where a cell of the after-prepared table finds the attempt on the chain.
@@ -1188,7 +1188,7 @@ async fn unknown_is_held() {
 async fn refused_is_retried() {
     let world = World::new().await;
     let holder = Holder::random();
-    let (id, attempt) = refused_setup(&world, holder).await;
+    let (id, attempt, _user) = refused_setup(&world, holder).await;
     let tx = attempt["tx"].as_str().expect("bytes").to_owned();
     let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
     let mut next = world.service_through(holder, &node).await;
@@ -1332,7 +1332,7 @@ async fn an_older_final_attempt_completes_without_sent() {
 async fn refused_unknown_refused_gives_up() {
     let world = World::new().await;
     let holder = Holder::random();
-    let (id, attempt) = refused_setup(&world, holder).await;
+    let (id, attempt, _user) = refused_setup(&world, holder).await;
     let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
     let mut next = world.service_through(holder, &node).await;
     tick_until(&mut next, "refused", async || {
@@ -1947,9 +1947,9 @@ async fn a_later_attempt_conflicts_with_every_live_attempt() {
 }
 
 /// A withdrawal given up after 6 blocks of refusals ([`refused_setup`]), its cancel sent, under
-/// a service as `holder`.
-async fn given_up(world: &World, holder: Holder) -> (u64, Custodian) {
-    let (id, _) = refused_setup(world, holder).await;
+/// a service as `holder`: its id, the service and its account.
+async fn given_up(world: &World, holder: Holder) -> (u64, Custodian, User) {
+    let (id, _, user) = refused_setup(world, holder).await;
     let mut next = World::custodian(world.client(), holder, world.chain.backend().await);
     tick_until(&mut next, "the give-up cancel", async || {
         if world.attempts(id).await.len() >= 2 {
@@ -1961,13 +1961,13 @@ async fn given_up(world: &World, holder: Holder) -> (u64, Custodian) {
     .await;
     until_sent(world, &mut next, id, 1).await;
     assert_eq!(world.attempts(id).await[1]["kind"], "cancel");
-    (id, next)
+    (id, next, user)
 }
 
 #[tokio::test]
 async fn fail_needs_a_final_cancel() {
     let world = World::new().await;
-    let (id, mut next) = given_up(&world, Holder::random()).await;
+    let (id, mut next, _user) = given_up(&world, Holder::random()).await;
     ticks(&mut next, 3).await;
     assert_ne!(
         world.state(id).await.as_deref(),
@@ -2010,7 +2010,7 @@ async fn fail_needs_a_final_cancel() {
 #[tokio::test]
 async fn a_replaced_spender_reverses_the_failure() {
     let world = World::new().await;
-    let (id, mut next) = given_up(&world, Holder::random()).await;
+    let (id, mut next, _user) = given_up(&world, Holder::random()).await;
     world.chain.mine(6);
     tick_until(&mut next, "the failure", async || {
         world.state(id).await.as_deref() == Some("failed")
@@ -2649,7 +2649,7 @@ async fn a_refusal_pages_only_when_the_next_pass_is_refused_the_same_way() {
 async fn a_moving_tip_between_status_reads_fails_nothing() {
     let world = World::new().await;
     let holder = Holder::random();
-    let (id, given) = given_up(&world, holder).await;
+    let (id, given, _user) = given_up(&world, holder).await;
     drop(given);
     let attempts = world.attempts(id).await;
     let send = attempts[0]["txid"].clone();
@@ -3001,7 +3001,7 @@ async fn through_report(
     may_prepare: bool,
 ) -> Custodian {
     let rewriter = Rewriter::start(&world.pki, world.server.custody_port).await;
-    rewriter.rewrite("/internal/v1/withdrawals", move |body| {
+    let patch = move |body: &mut Value| {
         let Some(listed) = body["withdrawals"].as_array_mut() else {
             return;
         };
@@ -3009,7 +3009,9 @@ async fn through_report(
             withdrawal["state"] = json!(state);
             withdrawal["may_prepare"] = json!(may_prepare);
         }
-    });
+    };
+    rewriter.rewrite("/internal/v1/withdrawals", patch);
+    rewriter.rewrite("/internal/v1/watch", patch);
     World::custodian(
         world.pki.client_of(rewriter.port),
         holder,
@@ -3195,6 +3197,64 @@ async fn a_proved_payment_ends_ambiguity_once() {
         (FUNDS - AMOUNT).to_string(),
         "exactly one terminal balance change"
     );
+}
+
+#[tokio::test]
+async fn an_ambiguous_failure_returns_the_hold_once() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let (id, next, user) = given_up(&world, holder).await;
+    let attempts = world.attempts(id).await.len();
+    drop(next);
+    let mut reported = through_report(&world, holder, id, "ambiguous", false).await;
+    world.chain.mine(6);
+    let reports = tick_until(&mut reported, "the failure", async || {
+        world.state(id).await.as_deref() == Some("failed")
+    })
+    .await;
+    assert!(
+        pages(&reports)
+            .iter()
+            .any(|p| p.cause == "ambiguous" && p.detail.contains("Fail")),
+        "the ambiguous decision is a failure once its proof relates: {reports:?}"
+    );
+    let failures = listed_of(&world, id, "failures").await;
+    assert_eq!(failures.len(), 1, "one failure: {failures:?}");
+    assert_eq!(failures[0]["live"], json!(true));
+    let cancel = world
+        .attempts(id)
+        .await
+        .get(attempts - 1)
+        .cloned()
+        .expect("the cancel");
+    assert_eq!(
+        failures[0]["proof"][0]["spenders"][0]["txid"], cancel["txid"],
+        "the service's own cancel is the failure's proof: {failures:?}"
+    );
+    assert_eq!(world.attempts(id).await.len(), attempts, "zero new sends");
+    assert_eq!(user.btc().await, FUNDS.to_string(), "the hold returns once");
+}
+
+#[tokio::test]
+async fn an_ambiguous_strangers_spend_waits_for_both_operators() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let (id, to, user, first) = prepared_and_stopped(&world, holder, 1).await;
+    let held = user.btc().await;
+    final_stranger(&world, &first, Some((&to, AMOUNT)));
+    let mut reported = through_report(&world, holder, id, "ambiguous", false).await;
+    let reports = ticks(&mut reported, 3).await;
+    assert!(
+        pages(&reports).iter().any(|p| p.cause == "ambiguous"
+            && p.detail.contains("Resolve")
+            && p.detail.contains("paid: true")),
+        "a stranger's spend that paid waits for both operators: {reports:?}"
+    );
+    assert_eq!(world.state(id).await.as_deref(), Some("sending"));
+    assert!(listed_of(&world, id, "failures").await.is_empty());
+    assert!(listed_of(&world, id, "outcomes").await.is_empty());
+    assert_eq!(world.attempts(id).await.len(), 1, "zero new sends");
+    assert_eq!(user.btc().await, held, "the hold stays");
 }
 
 #[tokio::test]
