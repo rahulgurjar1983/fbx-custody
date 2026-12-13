@@ -1573,7 +1573,9 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
     }
 
     /// The live failures of `watch` whose reversal a reorg may report: the withdrawal is neither
-    /// ambiguous nor of an unknown state, and the whole proof relates (plan 1zo, "The rule", 4).
+    /// ambiguous nor of an unknown state, and, on a pilot-rules journal, the whole proof relates
+    /// (plan 1zo, "The rule", 4). On a test journal every proof relates (the writer's own rule),
+    /// so a non-relating spender is a stranger's spend and the failure reverses as 6a has it.
     fn revivable<'w>(&mut self, watch: &'w Watch) -> Result<Vec<Revivable<'w>>, End> {
         let mut candidates: Vec<(u64, &crate::Failure)> = Vec::new();
         for watched in &watch.withdrawals {
@@ -1605,7 +1607,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         }
         let mut failing = Vec::new();
         for (id, failure) in candidates {
-            if !self.proof_relates(id, &failure.proof, watch, &journaled)? {
+            if watch.pilot_rules && !self.proof_relates(id, &failure.proof, watch, &journaled)? {
                 continue;
             }
             let Some(watched) = watch.withdrawals.iter().find(|w| w.id == id) else {
@@ -1627,9 +1629,9 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
     /// Reversals (6a) of withdrawals, under the tip rule: inside the window, a live paid-twice
     /// record whose block left the chain is reversed, then a live completion so is reopened, then
     /// a live failure with a proof block gone whose sends and bumps are no longer all `Dead`. A
-    /// live failure of an ambiguous withdrawal is never reversed, nor one whose proof does not
-    /// relate: both operators decided that one (plan 1zo, "The rule", 4). An unknown state is
-    /// never reversed (plan 1zo, "The rule", 3).
+    /// live failure of an ambiguous withdrawal is never reversed, nor, on a pilot-rules journal,
+    /// one whose proof does not relate: there both operators decided that one (plan 1zo, "The
+    /// rule", 4). An unknown state is never reversed (plan 1zo, "The rule", 3).
     async fn reversals(&mut self, watch: &Watch) -> Result<(), End> {
         let failing = self.revivable(watch)?;
         let outcomes: Vec<(u64, &crate::Outcome)> = watch

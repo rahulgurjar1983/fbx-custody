@@ -1201,6 +1201,9 @@ fn dead_spenders(status: &Status) -> Vec<Spender> {
 /// What `watch` answers for a rail: its deposits' dispositions and its withdrawals.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Watch {
+    /// Whether the journal runs the pilot rules: its withdrawals carry their authorizations
+    /// (`watch` names one only in a mainnet or rehearsal journal, plan 1zr section 2).
+    pub pilot_rules: bool,
     /// Every disposition of the rail's deposits.
     pub dispositions: Vec<Disposition>,
     /// The rail's withdrawals with their journaled attempts.
@@ -1288,6 +1291,8 @@ struct WatchedBody {
     attempts: Vec<AttemptBody>,
     outcomes: Vec<OutcomeBody>,
     failures: Vec<FailureBody>,
+    #[serde(default)]
+    authorizations: Option<serde_json::Value>,
 }
 
 impl From<BlockBody> for BlockRef {
@@ -1509,7 +1514,9 @@ impl Exchange {
     /// As [`Exchange::address_requests`].
     pub async fn watch(&self, rail: &str, bound: Duration) -> Result<Watch, CallError> {
         let body: WatchBody = decode(self.read_rail("/internal/v1/watch", rail, bound).await?)?;
+        let pilot_rules = body.withdrawals.iter().any(|w| w.authorizations.is_some());
         Ok(Watch {
+            pilot_rules,
             dispositions: body
                 .dispositions
                 .into_iter()
