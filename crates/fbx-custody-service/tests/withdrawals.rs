@@ -13,11 +13,16 @@ use std::time::Duration;
 
 use chain::Chain;
 use chain::proxy::{Proxy as NodeProxy, Step as NodeStep};
-use common::{Loser, Pki, REGTEST, Server, User, owner_file};
-use fbx_custody_api::{Address, AttemptKind, Broadcast, Custody, CustodyWrite, Signed};
+use common::{Loser, Pki, REGTEST, Rewriter, Server, User, owner_file};
+use fbx_custody_api::{
+    Address, AttemptKind, BlockRef, Broadcast, Custody, CustodyWrite, Signed, Spender, Status,
+};
 use fbx_custody_node::BitcoinNode;
 use fbx_custody_service::pass::{End, Page, Point, Rail, Report, Service};
-use fbx_custody_service::{Exchange, Fenced, Holder, Lease, Renewal, SystemClock, TICK, TestClock};
+use fbx_custody_service::{
+    Attempt, Dispatch, Evidence, Exchange, Fenced, Holder, Lease, Proven, Recorded, Renewal,
+    SystemClock, TICK, TestClock, WithdrawalState, dispatch,
+};
 use serde_json::{Value, json};
 
 const RAIL: &str = "BTC/bitcoin-regtest";
@@ -2984,4 +2989,234 @@ async fn a_reorg_between_paid_twice_reads_writes_nothing() {
     );
     assert!(pages_of(&reports, "paid_twice") >= 1, "{reports:?}");
     assert_eq!(world.paid_to(&to), [AMOUNT, AMOUNT], "the chain paid twice");
+}
+
+/// A service whose exchange reports withdrawal `id` in `state` with `may_prepare`, as a faulty
+/// custody report does (plan 1zo).
+async fn through_report(
+    world: &World,
+    holder: Holder,
+    id: u64,
+    state: &'static str,
+    may_prepare: bool,
+) -> Custodian {
+    let rewriter = Rewriter::start(&world.pki, world.server.custody_port).await;
+    rewriter.rewrite("/internal/v1/withdrawals", move |body| {
+        let Some(listed) = body["withdrawals"].as_array_mut() else {
+            return;
+        };
+        if let Some(withdrawal) = listed.iter_mut().find(|w| w["id"] == id) {
+            withdrawal["state"] = json!(state);
+            withdrawal["may_prepare"] = json!(may_prepare);
+        }
+    });
+    World::custodian(
+        world.pki.client_of(rewriter.port),
+        holder,
+        world.chain.backend().await,
+    )
+}
+
+/// One journaled attempt as [`dispatch`] takes it.
+fn evidence(number: u32, status: Status) -> Evidence {
+    Evidence {
+        attempt: Attempt {
+            attempt: number,
+            kind: AttemptKind::Send,
+            tx: String::new(),
+            txid: format!("{number:02}").repeat(32),
+            network_fee: 1_000,
+            change: None,
+            sent: true,
+            broadcasts: vec![Recorded::Broadcast],
+        },
+        status,
+        paid: false,
+    }
+}
+
+fn terminals(decision: &Dispatch) -> usize {
+    usize::from(matches!(
+        decision,
+        Dispatch::Complete { .. } | Dispatch::Fail { .. } | Dispatch::Resolve { .. }
+    ))
+}
+
+fn ambiguity_decisions() {
+    let ambiguous = WithdrawalState::parse("ambiguous");
+    assert_eq!(ambiguous, WithdrawalState::Ambiguous);
+    let block = BlockRef {
+        hash: "ab".repeat(32),
+        height: 10,
+    };
+    let completed = dispatch(
+        &ambiguous,
+        &[evidence(
+            1,
+            Status::Final {
+                txid: "01".repeat(32),
+                block: block.clone(),
+                network_fee: 1_000,
+            },
+        )],
+        false,
+    );
+    assert_eq!(completed, Dispatch::Complete { attempt: 1 });
+    assert_eq!(terminals(&completed), 1, "one terminal completion");
+
+    let spender = Spender {
+        txid: "02".repeat(32),
+        block: block.clone(),
+    };
+    let failed = dispatch(
+        &ambiguous,
+        &[evidence(
+            1,
+            Status::Dead {
+                spenders: vec![spender.clone()],
+            },
+        )],
+        true,
+    );
+    assert_eq!(
+        failed,
+        Dispatch::Fail {
+            proof: vec![Proven {
+                attempt: 1,
+                spenders: vec![spender.clone()],
+            }]
+        }
+    );
+    assert_eq!(terminals(&failed), 1, "one terminal failure");
+
+    let mut stranger_paid = evidence(
+        1,
+        Status::Dead {
+            spenders: vec![spender],
+        },
+    );
+    stranger_paid.paid = true;
+    let resolved = dispatch(&ambiguous, &[stranger_paid], false);
+    assert_eq!(
+        resolved,
+        Dispatch::Resolve {
+            attempt: 1,
+            paid: true,
+        },
+        "a proof that does not relate waits for both operators"
+    );
+    assert_eq!(terminals(&resolved), 1, "one resolution");
+    assert_eq!(
+        dispatch(
+            &WithdrawalState::parse("failed"),
+            &[evidence(
+                1,
+                Status::Dead {
+                    spenders: Vec::new()
+                }
+            )],
+            false
+        ),
+        Dispatch::Proceed,
+        "a resolved withdrawal takes no second terminal act"
+    );
+}
+
+async fn a_proved_payment_ends_ambiguity_once() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let mut service = World::custodian(world.client(), holder, world.chain.backend().await);
+    let (user, _) = world.funded(&mut service).await;
+    let (id, to) = world.withdraw(&user).await;
+    until_sent(&world, &mut service, id, 0).await;
+    drop(service);
+    let mut reported = through_report(&world, holder, id, "ambiguous", false).await;
+    let reports = ticks(&mut reported, 2).await;
+    assert!(
+        pages_of(&reports, "ambiguous") >= 1,
+        "an ambiguous report pages and holds: {reports:?}"
+    );
+    assert_eq!(
+        world.attempts(id).await.len(),
+        1,
+        "an ambiguous report is never replanned"
+    );
+    assert_eq!(
+        user.btc().await,
+        (FUNDS - AMOUNT).to_string(),
+        "the hold stays while the chain is not final"
+    );
+    world.chain.mine(6);
+    tick_until(&mut reported, "the proved payment", async || {
+        world.state(id).await.as_deref() == Some("completed")
+    })
+    .await;
+    let outcomes = listed_of(&world, id, "outcomes").await;
+    assert_eq!(
+        outcomes.len(),
+        1,
+        "exactly one terminal completion: {outcomes:?}"
+    );
+    assert_eq!(world.attempts(id).await.len(), 1, "zero new sends");
+    assert_eq!(world.paid_to(&to), [AMOUNT], "paid exactly once");
+    assert_eq!(
+        user.btc().await,
+        (FUNDS - AMOUNT).to_string(),
+        "exactly one terminal balance change"
+    );
+}
+
+#[tokio::test]
+async fn related_final_proof_or_two_keys_ends_ambiguity_once() {
+    ambiguity_decisions();
+    a_proved_payment_ends_ambiguity_once().await;
+}
+
+#[tokio::test]
+async fn unknown_withdrawal_state_stops_dispatch() {
+    let state = WithdrawalState::parse("teleported");
+    assert_eq!(state, WithdrawalState::Unknown("teleported".to_owned()));
+    assert_eq!(
+        dispatch(&state, &[evidence(1, Status::NotSent)], true),
+        Dispatch::Stop
+    );
+    assert_eq!(
+        WithdrawalState::parse("Ambiguous"),
+        WithdrawalState::Unknown("Ambiguous".to_owned())
+    );
+
+    let world = World::new().await;
+    let holder = Holder::random();
+    let mut service = World::custodian(world.client(), holder, world.chain.backend().await);
+    let (user, _) = world.funded(&mut service).await;
+    let (id, _) = world.withdraw(&user).await;
+    let held = user.btc().await;
+    drop(service);
+    let mut faulty = through_report(&world, holder, id, "teleported", true).await;
+    let mut seen = Vec::new();
+    let mut ends = Vec::new();
+    for _ in 0..3 {
+        let reports = faulty.tick().await;
+        seen.extend(pages(&reports));
+        ends.extend(reports.iter().map(|r| r.end.clone()));
+    }
+    assert!(
+        seen.iter().any(|p| p.cause == "unknown_state"),
+        "an unknown state pages: {seen:?}"
+    );
+    assert!(
+        ends.iter().any(|e| matches!(
+            e,
+            End::Failed {
+                step: fbx_custody_service::pass::Step::Withdrawals,
+                ..
+            }
+        )),
+        "an unknown state ends the withdrawals step: {ends:?}"
+    );
+    assert!(
+        world.attempts(id).await.is_empty(),
+        "nothing is planned for an unknown state"
+    );
+    assert_eq!(user.btc().await, held, "the hold stays");
 }

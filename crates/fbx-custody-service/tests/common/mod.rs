@@ -1195,3 +1195,118 @@ impl Loser {
         self.lost.load(Ordering::SeqCst)
     }
 }
+
+type Rewrite = dyn Fn(&mut serde_json::Value) + Send + Sync;
+type Rules = Vec<(String, Arc<Rewrite>)>;
+
+/// A pass-through HTTP proxy in front of the exchange's custody listener that rewrites the JSON
+/// of the answer to each chosen path, as a faulty custody report does (plan 1zo).
+pub struct Rewriter {
+    pub port: u16,
+    rules: Arc<std::sync::Mutex<Rules>>,
+}
+
+impl Rewriter {
+    pub async fn start(pki: &Pki, exchange: u16) -> Self {
+        let (cert, key) = pki.server.der();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .expect("a server config");
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let mut store = rustls::RootCertStore::empty();
+        for root in roots(&pki.server_ca.pem) {
+            store.add(root).expect("a root");
+        }
+        let (cert, key) = pki.client.der();
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .with_root_certificates(store)
+        .with_client_auth_cert(vec![cert], key)
+        .expect("a client identity");
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .tls_backend_preconfigured(tls)
+            .build()
+            .expect("a client");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a port");
+        let port = listener.local_addr().expect("an address").port();
+        let rules: Arc<std::sync::Mutex<Rules>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = Arc::clone(&rules);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                let http = http.clone();
+                let kept = Arc::clone(&kept);
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let Some(request) = request_of(&mut tls).await else {
+                        return;
+                    };
+                    let answer = http
+                        .request(
+                            reqwest::Method::from_bytes(request.method.as_bytes())
+                                .expect("a method"),
+                            format!("https://localhost:{exchange}{}", request.target),
+                        )
+                        .header("content-type", "application/json")
+                        .body(request.body)
+                        .send()
+                        .await
+                        .expect("the exchange answers");
+                    let status = answer.status();
+                    let mut bytes = answer
+                        .bytes()
+                        .await
+                        .expect("the exchange's answer")
+                        .to_vec();
+                    let path = request.target.split('?').next().unwrap_or_default();
+                    if let Ok(mut value) = serde_json::from_slice(&bytes) {
+                        for (wanted, rewrite) in kept.lock().expect("the rewrite rules").iter() {
+                            if wanted == path {
+                                rewrite(&mut value);
+                            }
+                        }
+                        bytes = serde_json::to_vec(&value).expect("JSON");
+                    }
+                    let head = format!(
+                        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        status.as_u16(),
+                        status.canonical_reason().unwrap_or("Status"),
+                        bytes.len()
+                    );
+                    if tls.write_all(head.as_bytes()).await.is_ok()
+                        && tls.write_all(&bytes).await.is_ok()
+                    {
+                        let _ = tls.shutdown().await;
+                    }
+                });
+            }
+        });
+        Self { port, rules }
+    }
+
+    /// Rewrites the JSON answer to `path` with `rewrite`, in the order added.
+    pub fn rewrite(
+        &self,
+        path: &str,
+        rewrite: impl Fn(&mut serde_json::Value) + Send + Sync + 'static,
+    ) {
+        let rewrite: Arc<Rewrite> = Arc::new(rewrite);
+        self.rules
+            .lock()
+            .expect("the rewrite rules")
+            .push((path.to_owned(), rewrite));
+    }
+}

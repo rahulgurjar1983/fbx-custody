@@ -12,7 +12,9 @@ mod chain;
 
 use std::time::Duration;
 
-use common::{Authority, Leaf, Pki, REGTEST, Server, User, env, owner_file, poll, s3_settings};
+use common::{
+    Authority, Leaf, Pki, REGTEST, Rewriter, Server, User, env, owner_file, poll, s3_settings,
+};
 use fbx_custody_api::{AccountId, Address, Custody};
 use fbx_custody_node::BitcoinNode;
 use fbx_custody_service::pass::{End, Point, Rail, Service};
@@ -644,4 +646,55 @@ async fn a_recovery_between_check_and_act_keeps_the_record() {
         1,
         "the address is paid once: {coins}"
     );
+}
+
+#[tokio::test]
+async fn ambiguous_is_watched_and_never_replanned() {
+    let chain = chain::Chain::start();
+    let world = World::new().await;
+    let holder = Holder::random();
+    let mut first = service(world.client(), holder, chain.backend().await);
+    let user = funded(&world, &chain, &mut first).await;
+    world.server.may_withdraw(&user).await;
+    let id = user
+        .withdraw(&chain.miner_address().to_string(), AMOUNT)
+        .await;
+    let held = user.btc().await;
+    drop(first);
+    let rewriter = Rewriter::start(&world.pki, world.server.custody_port).await;
+    rewriter.rewrite("/internal/v1/withdrawals", move |body| {
+        let Some(listed) = body["withdrawals"].as_array_mut() else {
+            return;
+        };
+        if let Some(withdrawal) = listed.iter_mut().find(|w| w["id"] == id) {
+            withdrawal["state"] = json!("ambiguous");
+            withdrawal["may_prepare"] = json!(true);
+        }
+    });
+    for restart in 0..2 {
+        let mut reported = service(
+            world.pki.client_of(rewriter.port),
+            holder,
+            chain.backend().await,
+        );
+        for _ in 0..2 {
+            let reports = reported.tick().await;
+            assert!(
+                reports
+                    .iter()
+                    .flat_map(|r| r.pages.iter())
+                    .any(|p| p.cause == "ambiguous"),
+                "restart {restart}: an ambiguous report pages: {reports:?}"
+            );
+        }
+        assert!(
+            world.attempts(id).await.is_empty(),
+            "restart {restart}: an ambiguous report is never replanned"
+        );
+        assert_eq!(
+            user.btc().await,
+            held,
+            "restart {restart}: the journal reread keeps the hold"
+        );
+    }
 }
