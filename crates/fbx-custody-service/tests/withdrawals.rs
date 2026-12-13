@@ -3337,6 +3337,7 @@ async fn a_resolved_failure_is_never_reversed() {
             return;
         };
         withdrawal["state"] = json!("failed");
+        withdrawal["authorizations"] = json!([]);
         for failure in withdrawal["failures"].as_array_mut().into_iter().flatten() {
             for proven in failure["proof"].as_array_mut().into_iter().flatten() {
                 for spender in proven["spenders"].as_array_mut().into_iter().flatten() {
@@ -3360,6 +3361,57 @@ async fn a_resolved_failure_is_never_reversed() {
         listed_of(&world, id, "failures").await[0]["live"],
         json!(true),
         "the resolved failure stays live"
+    );
+}
+
+#[tokio::test]
+async fn a_test_journal_failure_with_an_unrelated_spender_reverses() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let (id, mut next, _user) = given_up(&world, holder).await;
+    world.chain.mine(6);
+    tick_until(&mut next, "the failure", async || {
+        world.state(id).await.as_deref() == Some("failed")
+    })
+    .await;
+    let block =
+        listed_of(&world, id, "failures").await[0]["proof"][0]["spenders"][0]["block"]["hash"]
+            .as_str()
+            .expect("the proof's block")
+            .to_owned();
+    drop(next);
+    let rewriter = Rewriter::start(&world.pki, world.server.custody_port).await;
+    rewriter.rewrite("/internal/v1/watch", move |body| {
+        let Some(listed) = body["withdrawals"].as_array_mut() else {
+            return;
+        };
+        let Some(withdrawal) = listed.iter_mut().find(|w| w["id"] == id) else {
+            return;
+        };
+        withdrawal["state"] = json!("failed");
+        for failure in withdrawal["failures"].as_array_mut().into_iter().flatten() {
+            for proven in failure["proof"].as_array_mut().into_iter().flatten() {
+                for spender in proven["spenders"].as_array_mut().into_iter().flatten() {
+                    spender["txid"] = json!("ff".repeat(32));
+                }
+            }
+        }
+    });
+    let mut reported = World::custodian(
+        world.pki.client_of(rewriter.port),
+        holder,
+        world.chain.backend().await,
+    );
+    world.chain.replace(&block);
+    let reports = ticks(&mut reported, 3).await;
+    assert!(
+        pages_of(&reports, "reversed") >= 1,
+        "a test journal has no operator decision to protect: {reports:?}"
+    );
+    assert_eq!(
+        listed_of(&world, id, "failures").await[0]["live"],
+        json!(false),
+        "the failure is reversed"
     );
 }
 
