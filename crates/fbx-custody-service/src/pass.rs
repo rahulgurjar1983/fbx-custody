@@ -1223,7 +1223,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                         a.kind != AttemptKind::Cancel && matches!(s, Status::NotSent)
                     })
                 {
-                    self.retry(withdrawal.id, attempt, &signed).await?;
+                    self.retry(withdrawal.id, attempt, signed).await?;
                 }
                 Ok(())
             }
