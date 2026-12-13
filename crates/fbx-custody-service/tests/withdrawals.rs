@@ -3106,6 +3106,37 @@ fn ambiguity_decisions() {
         "a proof that does not relate waits for both operators"
     );
     assert_eq!(terminals(&resolved), 1, "one resolution");
+
+    let dead = |number: u32, txid: &str| {
+        evidence(
+            number,
+            Status::Dead {
+                spenders: vec![Spender {
+                    txid: txid.to_owned(),
+                    block: block.clone(),
+                }],
+            },
+        )
+    };
+    let first = dead(1, &"03".repeat(32));
+    let mut second = dead(2, &"04".repeat(32));
+    second.paid = true;
+    assert_eq!(
+        dispatch(&ambiguous, &[first.clone(), second], false),
+        Dispatch::Resolve {
+            attempt: 2,
+            paid: true,
+        },
+        "the resolution names the attempt whose spender paid"
+    );
+    assert_eq!(
+        dispatch(&ambiguous, &[first, dead(2, &"05".repeat(32))], false),
+        Dispatch::Resolve {
+            attempt: 1,
+            paid: false,
+        },
+        "with no spender paying, the first attempt is named"
+    );
     assert_eq!(
         dispatch(
             &WithdrawalState::parse("failed"),
