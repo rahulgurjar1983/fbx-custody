@@ -3188,8 +3188,9 @@ async fn unknown_withdrawal_state_stops_dispatch() {
     let world = World::new().await;
     let holder = Holder::random();
     let mut service = World::custodian(world.client(), holder, world.chain.backend().await);
-    let (user, _) = world.funded(&mut service).await;
+    let (user, _) = world.funded_coins(&mut service, 2).await;
     let (id, _) = world.withdraw(&user).await;
+    let (other, _) = world.withdraw(&user).await;
     let held = user.btc().await;
     drop(service);
     let mut faulty = through_report(&world, holder, id, "teleported", true).await;
@@ -3201,22 +3202,27 @@ async fn unknown_withdrawal_state_stops_dispatch() {
         ends.extend(reports.iter().map(|r| r.end.clone()));
     }
     assert!(
-        seen.iter().any(|p| p.cause == "unknown_state"),
-        "an unknown state pages: {seen:?}"
+        seen.iter()
+            .any(|p| p.cause == "unknown_state" && !p.detail.contains("teleported")),
+        "an unknown state pages without the exchange's word: {seen:?}"
     );
     assert!(
-        ends.iter().any(|e| matches!(
+        ends.iter().all(|e| !matches!(
             e,
             End::Failed {
                 step: fbx_custody_service::pass::Step::Withdrawals,
                 ..
             }
         )),
-        "an unknown state ends the withdrawals step: {ends:?}"
+        "an unknown state does not end the withdrawals step: {ends:?}"
     );
     assert!(
         world.attempts(id).await.is_empty(),
         "nothing is planned for an unknown state"
     );
-    assert_eq!(user.btc().await, held, "the hold stays");
+    assert!(
+        !world.attempts(other).await.is_empty(),
+        "the pass goes on to the withdrawal after it"
+    );
+    assert_eq!(user.btc().await, held, "both holds stay");
 }
