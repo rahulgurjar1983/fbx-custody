@@ -2413,3 +2413,86 @@ fn block_of(cursor: &Cursor) -> Result<BlockRef, CustodyError> {
         height: height.parse().map_err(|_e| bad())?,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pilot-rules journal fixture: a contradictory failure whose proof names a stranger, and
+    /// both operators' live `not_paid` resolution of attempt 1.
+    const PILOT_RESOLVED: &str = include_str!("../tests/fixtures/pilot_resolved_watch.json");
+
+    fn resolved() -> Watch {
+        let answer: serde_json::Value =
+            serde_json::from_str(PILOT_RESOLVED).expect("the journal fixture is JSON");
+        Exchange::watch_from(answer).expect("the journal fixture decodes")
+    }
+
+    #[test]
+    fn a_pilot_not_paid_resolution_is_never_revivable() {
+        let watch = resolved();
+        assert!(watch.pilot_rules, "the fixture carries authorizations");
+        let watched = &watch.withdrawals[0];
+        let failure = &watched.failures[0];
+        assert_eq!(
+            watched.state,
+            WithdrawalState::Failed,
+            "the two-key not_paid resolution records `failed`"
+        );
+        assert!(failure.live, "the resolution leaves the failure live");
+        assert_eq!(
+            watched.resolutions,
+            [crate::Resolution {
+                attempt: 1,
+                paid: false,
+                before: WithdrawalState::Ambiguous,
+                live: true,
+            }],
+            "the fixture names the resolution record"
+        );
+        assert!(
+            watched.resolved_not_paid(failure, true, false),
+            "the resolution names an attempt of the failure's proof"
+        );
+        assert!(
+            !watched.resolved_not_paid(failure, true, true),
+            "a proof that relates is the failure's own, not the resolution's"
+        );
+        assert!(
+            !watched.resolved_not_paid(failure, false, false),
+            "a test journal has no operator resolution to protect"
+        );
+    }
+
+    #[test]
+    fn a_resolution_of_no_proof_attempt_protects_nothing() {
+        let watch = resolved();
+        let mut watched = watch.withdrawals[0].clone();
+        watched.resolutions[0].attempt = 2;
+        assert!(
+            !watched.resolved_not_paid(&watched.failures[0], true, false),
+            "a resolution must name an attempt of the failure's proof"
+        );
+        watched.resolutions[0].attempt = 1;
+        watched.resolutions[0].paid = true;
+        assert!(
+            !watched.resolved_not_paid(&watched.failures[0], true, false),
+            "only a not_paid resolution makes the failure"
+        );
+    }
+
+    #[test]
+    fn a_journal_without_resolutions_still_keeps_a_non_relating_failure() {
+        let watch = resolved();
+        let mut watched = watch.withdrawals[0].clone();
+        watched.resolutions.clear();
+        assert!(
+            watched.resolved_not_paid(&watched.failures[0], true, false),
+            "the pinned exchange reports no resolutions and the failed state is the record"
+        );
+        assert!(
+            !watched.resolved_not_paid(&watched.failures[0], true, true),
+            "a relating failure of the same journal is reversible"
+        );
+    }
+}

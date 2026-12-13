@@ -13,7 +13,7 @@ mod chain;
 use std::time::Duration;
 
 use common::{
-    Authority, Leaf, Pki, REGTEST, Rewriter, Server, User, env, owner_file, poll, s3_settings,
+    Authority, Journal, Leaf, Pki, REGTEST, Server, User, env, owner_file, poll, s3_settings,
 };
 use fbx_custody_api::{AccountId, Address, Custody};
 use fbx_custody_node::BitcoinNode;
@@ -661,40 +661,70 @@ async fn ambiguous_is_watched_and_never_replanned() {
         .await;
     let held = user.btc().await;
     drop(first);
-    let rewriter = Rewriter::start(&world.pki, world.server.custody_port).await;
-    rewriter.rewrite("/internal/v1/withdrawals", move |body| {
-        let Some(listed) = body["withdrawals"].as_array_mut() else {
-            return;
-        };
-        if let Some(withdrawal) = listed.iter_mut().find(|w| w["id"] == id) {
-            withdrawal["state"] = json!("ambiguous");
-            withdrawal["may_prepare"] = json!(true);
-        }
-    });
-    for restart in 0..2 {
+    let journal = Journal::start(&world.pki, world.server.custody_port).await;
+    let replays = [
+        (
+            "ambiguous",
+            fixture_with_id(include_str!("fixtures/pilot_ambiguous_watch.json"), id),
+            fixture_with_id(include_str!("fixtures/pilot_ambiguous_listed.json"), id),
+        ),
+        (
+            "resolved",
+            fixture_with_id(include_str!("fixtures/pilot_resolved_watch.json"), id),
+            fixture_with_id(include_str!("fixtures/pilot_resolved_listed.json"), id),
+        ),
+    ];
+    for (restart, (what, watch, listed)) in replays.into_iter().enumerate() {
+        journal.serve("/internal/v1/watch", watch);
+        journal.serve("/internal/v1/withdrawals", listed);
         let mut reported = service(
-            world.pki.client_of(rewriter.port),
+            world.pki.client_of(journal.port),
             holder,
             chain.backend().await,
         );
         for _ in 0..2 {
             let reports = reported.tick().await;
-            assert!(
-                reports
-                    .iter()
-                    .flat_map(|r| r.pages.iter())
-                    .any(|p| p.cause == "ambiguous"),
-                "restart {restart}: an ambiguous report pages: {reports:?}"
-            );
+            if restart == 0 {
+                assert!(
+                    reports
+                        .iter()
+                        .flat_map(|r| r.pages.iter())
+                        .any(|p| p.cause == "ambiguous"),
+                    "restart {restart}: an ambiguous report pages: {reports:?}"
+                );
+            } else {
+                assert!(
+                    reports
+                        .iter()
+                        .flat_map(|r| r.pages.iter())
+                        .all(|p| p.cause != "reversed"),
+                    "restart {restart} ({what}): a two-key not_paid failure is never reversed: {reports:?}"
+                );
+            }
         }
         assert!(
             world.attempts(id).await.is_empty(),
-            "restart {restart}: an ambiguous report is never replanned"
+            "restart {restart} ({what}): the journal is never replanned"
         );
         assert_eq!(
             user.btc().await,
             held,
-            "restart {restart}: the journal reread keeps the hold"
+            "restart {restart} ({what}): the journal reread keeps the hold"
         );
     }
+    assert_eq!(
+        journal.writes(),
+        0,
+        "a pilot-rules journal with a contradictory failure takes no journal write"
+    );
+}
+
+/// A journal fixture with every withdrawal's id replaced by `id`, the id this run's exchange
+/// gave its withdrawal.
+fn fixture_with_id(text: &str, id: u64) -> Value {
+    let mut value: Value = serde_json::from_str(text).expect("a journal fixture");
+    for withdrawal in value["withdrawals"].as_array_mut().into_iter().flatten() {
+        withdrawal["id"] = json!(id);
+    }
+    value
 }

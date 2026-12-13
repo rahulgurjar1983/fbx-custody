@@ -1,0 +1,12 @@
+{
+  "withdrawals": [
+    {
+      "id": 0,
+      "to": "bcrt1qfixture",
+      "amount": "100000",
+      "state": "ambiguous",
+      "may_prepare": false,
+      "attempts": []
+    }
+  ]
+}

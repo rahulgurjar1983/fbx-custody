@@ -1,5 +1,6 @@
 #![allow(dead_code, reason = "each test binary uses a part of the harness")]
 
+use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -1308,5 +1309,143 @@ impl Rewriter {
             .lock()
             .expect("the rewrite rules")
             .push((path.to_owned(), rewrite));
+    }
+}
+
+type Served = std::sync::Mutex<HashMap<String, serde_json::Value>>;
+
+/// The paths whose writes change a withdrawal's journal, counted so a test can prove a replay
+/// wrote nothing.
+const JOURNAL_WRITES: [&str; 6] = [
+    "/internal/v1/broadcast",
+    "/internal/v1/completed",
+    "/internal/v1/failed",
+    "/internal/v1/failure_reversed",
+    "/internal/v1/prepared",
+    "/internal/v1/sent",
+];
+
+/// A pass-through proxy that answers chosen paths from a journal fixture and forwards every
+/// other request to the exchange, counting the journal writes it forwards. A test replays a
+/// pilot-rules journal this way: the answer the service reads is the fixture, never a rewritten
+/// exchange answer (plan 1zo).
+pub struct Journal {
+    pub port: u16,
+    served: Arc<Served>,
+    writes: Arc<AtomicUsize>,
+}
+
+impl Journal {
+    pub async fn start(pki: &Pki, exchange: u16) -> Self {
+        let (cert, key) = pki.server.der();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .expect("a server config");
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let mut store = rustls::RootCertStore::empty();
+        for root in roots(&pki.server_ca.pem) {
+            store.add(root).expect("a root");
+        }
+        let (cert, key) = pki.client.der();
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .with_root_certificates(store)
+        .with_client_auth_cert(vec![cert], key)
+        .expect("a client identity");
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .tls_backend_preconfigured(tls)
+            .build()
+            .expect("a client");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a port");
+        let port = listener.local_addr().expect("an address").port();
+        let served: Arc<Served> = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let kept = Arc::clone(&served);
+        let writes = Arc::new(AtomicUsize::new(0));
+        let counting = Arc::clone(&writes);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                let http = http.clone();
+                let kept = Arc::clone(&kept);
+                let counting = Arc::clone(&counting);
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let Some(request) = request_of(&mut tls).await else {
+                        return;
+                    };
+                    let path = request.target.split('?').next().unwrap_or_default();
+                    let served = kept
+                        .lock()
+                        .expect("the journal fixtures")
+                        .get(path)
+                        .cloned();
+                    let (status, bytes) = if let Some(value) = served {
+                        (200, serde_json::to_vec(&value).expect("a fixture is JSON"))
+                    } else {
+                        let answer = http
+                            .request(
+                                reqwest::Method::from_bytes(request.method.as_bytes())
+                                    .expect("a method"),
+                                format!("https://localhost:{exchange}{}", request.target),
+                            )
+                            .header("content-type", "application/json")
+                            .body(request.body)
+                            .send()
+                            .await
+                            .expect("the exchange answers");
+                        let status = answer.status().as_u16();
+                        let bytes = answer
+                            .bytes()
+                            .await
+                            .expect("the exchange's answer")
+                            .to_vec();
+                        if JOURNAL_WRITES.contains(&path) {
+                            counting.fetch_add(1, Ordering::SeqCst);
+                        }
+                        (status, bytes)
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes.len()
+                    );
+                    if tls.write_all(head.as_bytes()).await.is_ok()
+                        && tls.write_all(&bytes).await.is_ok()
+                    {
+                        let _ = tls.shutdown().await;
+                    }
+                });
+            }
+        });
+        Self {
+            port,
+            served,
+            writes,
+        }
+    }
+
+    /// Answers `path` from `fixture` from now on.
+    pub fn serve(&self, path: &str, fixture: serde_json::Value) {
+        self.served
+            .lock()
+            .expect("the journal fixtures")
+            .insert(path.to_owned(), fixture);
+    }
+
+    /// The journal writes the service made to paths not served by a fixture.
+    pub fn writes(&self) -> usize {
+        self.writes.load(Ordering::SeqCst)
     }
 }
