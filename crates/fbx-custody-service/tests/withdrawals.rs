@@ -3289,6 +3289,27 @@ async fn an_ambiguous_failure_is_never_reversed() {
 }
 
 #[tokio::test]
+async fn an_ambiguous_prepared_attempt_is_broadcast() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let (id, _to, _user, first) = prepared_and_stopped(&world, holder, 1).await;
+    let txid = first["txid"].as_str().expect("a txid").to_owned();
+    assert!(!world.chain.mempool().contains(&txid), "nothing was sent");
+    let mut reported = through_report(&world, holder, id, "ambiguous", false).await;
+    let reports = ticks(&mut reported, 2).await;
+    assert!(
+        world.chain.mempool().contains(&txid),
+        "the journaled bytes go out: {reports:?}"
+    );
+    assert_eq!(
+        world.attempts(id).await[0]["sent"],
+        json!(false),
+        "an ambiguous withdrawal takes no sent record"
+    );
+    assert_eq!(world.state(id).await.as_deref(), Some("sending"));
+}
+
+#[tokio::test]
 async fn related_final_proof_or_two_keys_ends_ambiguity_once() {
     ambiguity_decisions();
     a_proved_payment_ends_ambiguity_once().await;
