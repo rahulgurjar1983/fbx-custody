@@ -39,6 +39,10 @@ pub const SIGN_BOUND: Duration = Duration::from_secs(5);
 /// `broadcast`: the node RPC bound (spec 3a-1; spec 3a-3 section 4).
 pub const RPC_BOUND: Duration = fbx_custody_node::RPC_BOUND;
 
+/// A live failure of `watch` a reorg may reverse: its withdrawal, the failure and its non-cancel
+/// attempts.
+type Revivable<'w> = (u64, &'w crate::Failure, Vec<Signed>);
+
 /// Blocks an attempt may stay unconfirmed before it is bumped (spec 3a-3 section 6d,
 /// "Patience").
 pub const PATIENCE_BLOCKS: u64 = 6;
@@ -1285,26 +1289,30 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                 continue;
             };
             for spender in spenders {
-                if let Some((id, kind, inputs)) = journaled.get(&spender.txid) {
-                    let same = *id == withdrawal.id;
-                    let excluded = same && matches!(*kind, AttemptKind::Send | AttemptKind::Bump);
-                    if excluded || inputs.iter().all(|coin| !signed.inputs.contains(coin)) {
-                        relates = false;
+                let relates_here = match journaled.get(&spender.txid) {
+                    Some((id, kind, inputs)) => {
+                        let same = *id == withdrawal.id;
+                        let excluded =
+                            same && matches!(*kind, AttemptKind::Send | AttemptKind::Bump);
+                        !(excluded || inputs.iter().all(|coin| !signed.inputs.contains(coin)))
                     }
-                } else {
-                    relates = false;
-                    match self
-                        .rail
-                        .backend
-                        .pays(spender, &withdrawal.to, withdrawal.amount)
-                        .await
-                    {
-                        Ok(true) => {
-                            paid.insert(attempt.attempt);
-                        }
-                        Ok(false) => {}
-                        Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
+                    None => false,
+                };
+                if relates_here {
+                    continue;
+                }
+                relates = false;
+                match self
+                    .rail
+                    .backend
+                    .pays(spender, &withdrawal.to, withdrawal.amount)
+                    .await
+                {
+                    Ok(true) => {
+                        paid.insert(attempt.attempt);
                     }
+                    Ok(false) => {}
+                    Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
                 }
             }
         }
@@ -1524,32 +1532,110 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         }
     }
 
+    /// Whether every spender of every entry of `proof` relates (plan 1zo, "The rule"): the
+    /// spender's txid names a journaled prepared attempt on this network that is not a send or
+    /// bump of this withdrawal and shares an outpoint with the entry attempt's. A proof with no
+    /// entries relates.
+    fn proof_relates(
+        &mut self,
+        id: u64,
+        proof: &[Proven],
+        watch: &Watch,
+        journaled: &HashMap<String, (u64, AttemptKind, Vec<Outpoint>)>,
+    ) -> Result<bool, End> {
+        let Some(watched) = watch.withdrawals.iter().find(|w| w.id == id) else {
+            return Ok(false);
+        };
+        for proven in proof {
+            let Some(attempt) = watched
+                .attempts
+                .iter()
+                .find(|a| a.attempt == proven.attempt)
+            else {
+                return Ok(false);
+            };
+            if attempt.tx.is_empty() {
+                return Ok(false);
+            }
+            let entry = self.restore(id, attempt)?;
+            for spender in &proven.spenders {
+                let Some((other, kind, inputs)) = journaled.get(&spender.txid) else {
+                    return Ok(false);
+                };
+                let same = *other == id;
+                let excluded = same && matches!(*kind, AttemptKind::Send | AttemptKind::Bump);
+                if excluded || inputs.iter().all(|coin| !entry.inputs.contains(coin)) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// The live failures of `watch` whose reversal a reorg may report: the withdrawal is neither
+    /// ambiguous nor of an unknown state, and the whole proof relates (plan 1zo, "The rule", 4).
+    fn revivable<'w>(&mut self, watch: &'w Watch) -> Result<Vec<Revivable<'w>>, End> {
+        let mut candidates: Vec<(u64, &crate::Failure)> = Vec::new();
+        for watched in &watch.withdrawals {
+            for failure in watched.failures.iter().filter(|f| {
+                f.live
+                    && !matches!(
+                        watched.state,
+                        WithdrawalState::Ambiguous | WithdrawalState::Unknown(_)
+                    )
+            }) {
+                candidates.push((watched.id, failure));
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut journaled: HashMap<String, (u64, AttemptKind, Vec<Outpoint>)> = HashMap::new();
+        for watched in &watch.withdrawals {
+            for attempt in &watched.attempts {
+                if attempt.tx.is_empty() {
+                    continue;
+                }
+                let signed = self.restore(watched.id, attempt)?;
+                journaled.insert(
+                    attempt.txid.clone(),
+                    (watched.id, attempt.kind, signed.inputs),
+                );
+            }
+        }
+        let mut failing = Vec::new();
+        for (id, failure) in candidates {
+            if !self.proof_relates(id, &failure.proof, watch, &journaled)? {
+                continue;
+            }
+            let Some(watched) = watch.withdrawals.iter().find(|w| w.id == id) else {
+                continue;
+            };
+            let mut attempts = Vec::new();
+            for attempt in watched
+                .attempts
+                .iter()
+                .filter(|a| a.kind != AttemptKind::Cancel)
+            {
+                attempts.push(self.restore(id, attempt)?);
+            }
+            failing.push((id, failure, attempts));
+        }
+        Ok(failing)
+    }
+
     /// Reversals (6a) of withdrawals, under the tip rule: inside the window, a live paid-twice
     /// record whose block left the chain is reversed, then a live completion so is reopened, then
     /// a live failure with a proof block gone whose sends and bumps are no longer all `Dead`. A
-    /// live failure of an ambiguous withdrawal is never reversed (plan 1zo).
+    /// live failure of an ambiguous withdrawal is never reversed, nor one whose proof does not
+    /// relate: both operators decided that one (plan 1zo, "The rule", 4). An unknown state is
+    /// never reversed (plan 1zo, "The rule", 3).
     async fn reversals(&mut self, watch: &Watch) -> Result<(), End> {
-        let mut failing = Vec::new();
-        for watched in &watch.withdrawals {
-            for failure in watched
-                .failures
-                .iter()
-                .filter(|f| f.live && watched.state != WithdrawalState::Ambiguous)
-            {
-                let mut attempts = Vec::new();
-                for attempt in watched
-                    .attempts
-                    .iter()
-                    .filter(|a| a.kind != AttemptKind::Cancel)
-                {
-                    attempts.push(self.restore(watched.id, attempt)?);
-                }
-                failing.push((watched.id, failure, attempts));
-            }
-        }
+        let failing = self.revivable(watch)?;
         let outcomes: Vec<(u64, &crate::Outcome)> = watch
             .withdrawals
             .iter()
+            .filter(|w| !matches!(w.state, WithdrawalState::Unknown(_)))
             .flat_map(|w| w.outcomes.iter().filter(|o| o.live).map(|o| (w.id, o)))
             .collect();
         if outcomes.is_empty() && failing.is_empty() {
@@ -1664,9 +1750,13 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
     /// Paid twice (6d): for each withdrawal of `watch` with a live completion, every other send or
     /// bump that is `Final` and has no live paid-twice record is journaled `paid_twice`, with
     /// the amount its own bytes pay, and pages. A withdrawal reversed in this pass waits for the
-    /// next, which reads `watch` again.
+    /// next, which reads `watch` again. An unknown state is never written (plan 1zo, "The rule",
+    /// 3).
     async fn paid_twice(&mut self, watch: &Watch) -> Result<(), End> {
         for watched in &watch.withdrawals {
+            if matches!(watched.state, WithdrawalState::Unknown(_)) {
+                continue;
+            }
             if self.reversed.contains(&watched.id) {
                 continue;
             }
