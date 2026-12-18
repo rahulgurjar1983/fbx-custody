@@ -15,8 +15,8 @@ use fbx_custody_api::{
 
 use crate::{
     Attempt, CallError, Clock, Dispatch, Disposition, Evidence, Exchange, Fenced, Gate, Landing,
-    Learned, Lease, Proven, Reading, Recorded, Renewal, Reversal, Verdict, Watch, Watched,
-    Withdrawal, WithdrawalState, dispatch,
+    Learned, Lease, Proven, Reading, Recorded, Renewal, Reversal, Standing, Verdict, Watch,
+    Watched, Withdrawal, WithdrawalState, dispatch,
 };
 
 /// Confirmations that make a block final (spec 3, "Finality").
@@ -1573,10 +1573,10 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
     }
 
     /// The live failures of `watch` whose reversal a reorg may report: the withdrawal is neither
-    /// ambiguous nor of an unknown state, and, on a pilot-rules journal, it is not the failure
-    /// both operators' `not_paid` resolution made (plan 1zo, "The rule", 4). A journal that
-    /// reports its resolutions names that failure explicitly; one that reports none leaves the
-    /// `failed` state and a proof that does not relate as the record. On a test journal every
+    /// ambiguous nor of an unknown state, and its failure is [`Standing::Reversible`] (plan 1zo,
+    /// "The rule", 4). The failure both operators' `not_paid` made is named by `watch`'s
+    /// `resolutions` and skipped; a pilot-rules failure that does not relate and that no
+    /// resolution names pages and is skipped, never taken as resolved. On a test journal every
     /// proof relates (the writer's own rule), so a non-relating spender is a stranger's spend
     /// and the failure reverses as 6a has it.
     fn revivable<'w>(&mut self, watch: &'w Watch) -> Result<Vec<Revivable<'w>>, End> {
@@ -1615,8 +1615,19 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             };
             let relates =
                 !watch.pilot_rules || self.proof_relates(id, &failure.proof, watch, &journaled)?;
-            if watched.resolved_not_paid(failure, watch.pilot_rules, relates) {
-                continue;
+            match watched.standing(failure, watch.pilot_rules, relates) {
+                Standing::Reversible => {}
+                Standing::Resolved => continue,
+                Standing::Unreported => {
+                    self.page(
+                        "resolution_unreported",
+                        format!(
+                            "withdrawal {id}: failure {} has a proof the writer cannot relate and no two-key not_paid in watch; nothing is written for it",
+                            failure.occurrence
+                        ),
+                    );
+                    continue;
+                }
             }
             let mut attempts = Vec::new();
             for attempt in watched

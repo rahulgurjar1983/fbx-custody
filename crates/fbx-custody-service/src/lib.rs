@@ -1061,42 +1061,66 @@ pub struct Watched {
     pub resolutions: Vec<Resolution>,
 }
 
-/// One `attempt_resolved` of a withdrawal, as `watch` shows it (plan 1zo, "The rule", 3).
+/// One `attempt_resolved` of a withdrawal, as `watch`'s `resolutions` names it (spec 1o,
+/// "`watch`'s resolutions"; plan 1zo, "The rule", 4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolution {
     /// The attempt it names.
     pub attempt: u32,
-    /// Whether it says the attempt paid.
+    /// Its occurrence.
+    pub occurrence: u64,
+    /// Its decision: `paid` is true, `not_paid` false.
     pub paid: bool,
-    /// The state it was made from: `ambiguous` for the two-key resolution.
-    pub before: WithdrawalState,
-    /// Whether it is live: no reopening or reversal ended it.
+    /// The `attempt_resolved` record's journal position.
+    pub position: Position,
+    /// Whether both operators signed it.
+    pub two_key: bool,
+    /// Whether replay still holds it.
     pub live: bool,
 }
 
+/// What a live failure of a `failed` withdrawal is to the reversal step (plan 1zo, "The rule",
+/// 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// A failure whose proof the writer relates, or any failure of a test journal: spec 3a-3's
+    /// reversal applies.
+    Reversible,
+    /// The failure both operators' live `not_paid` resolution made: never reversed.
+    Resolved,
+    /// A pilot-rules failure whose proof does not relate and that no live two-key `not_paid`
+    /// names, as an exchange that reports no `resolutions` gives it: nothing is written for it
+    /// and it pages.
+    Unreported,
+}
+
 impl Watched {
-    /// Whether `failure` is the live failure both operators' `not_paid` resolution made from
-    /// `ambiguous` (plan 1zo, "The rule", 3): the withdrawal is `failed` and the resolution names
-    /// an attempt of the failure's proof. A journal that reports no resolutions leaves the
-    /// `failed` state and a proof that does not relate as the record. That failure's proof does
-    /// not relate, and §4 says a custody report never reverses it.
+    /// How `failure` stands, read from `watch`'s explicit `resolutions` only: a live `not_paid`
+    /// that both operators signed and that names an attempt of the failure's proof makes it
+    /// [`Standing::Resolved`], whether or not the proof relates. Otherwise a pilot-rules failure
+    /// whose proof does not relate is [`Standing::Unreported`]: no resolution is ever inferred
+    /// from it.
     #[must_use]
-    pub fn resolved_not_paid(&self, failure: &Failure, pilot_rules: bool, relates: bool) -> bool {
-        if !pilot_rules || relates || self.state != WithdrawalState::Failed {
-            return false;
+    pub fn standing(&self, failure: &Failure, pilot_rules: bool, relates: bool) -> Standing {
+        if !pilot_rules {
+            return Standing::Reversible;
         }
-        if self.resolutions.is_empty() {
-            return true;
-        }
-        self.resolutions.iter().any(|resolution| {
+        let resolved = self.resolutions.iter().any(|resolution| {
             !resolution.paid
+                && resolution.two_key
                 && resolution.live
-                && resolution.before == WithdrawalState::Ambiguous
                 && failure
                     .proof
                     .iter()
                     .any(|proven| proven.attempt == resolution.attempt)
-        })
+        });
+        if resolved {
+            Standing::Resolved
+        } else if relates {
+            Standing::Reversible
+        } else {
+            Standing::Unreported
+        }
     }
 }
 
@@ -1328,11 +1352,10 @@ struct FailureBody {
 #[derive(Deserialize)]
 struct ResolutionBody {
     attempt: u32,
-    #[serde(default)]
-    outcome: String,
-    #[serde(default)]
-    before: String,
-    #[serde(default)]
+    occurrence: u64,
+    decision: String,
+    position: PositionBody,
+    two_key: bool,
     live: bool,
 }
 
@@ -1639,13 +1662,29 @@ impl Exchange {
                         resolutions: w
                             .resolutions
                             .into_iter()
-                            .map(|r| Resolution {
-                                attempt: r.attempt,
-                                paid: r.outcome == "paid",
-                                before: WithdrawalState::parse(&r.before),
-                                live: r.live,
+                            .map(|r| {
+                                let paid = match r.decision.as_str() {
+                                    "paid" => true,
+                                    "not_paid" => false,
+                                    other => {
+                                        return Err(CallError::Decode(format!(
+                                            "{other:?} is not a resolution's decision"
+                                        )));
+                                    }
+                                };
+                                Ok(Resolution {
+                                    attempt: r.attempt,
+                                    occurrence: r.occurrence,
+                                    paid,
+                                    position: Position {
+                                        generation: Generation::parse(&r.position.generation)?,
+                                        seq: r.position.seq,
+                                    },
+                                    two_key: r.two_key,
+                                    live: r.live,
+                                })
                             })
-                            .collect(),
+                            .collect::<Result<_, CallError>>()?,
                     })
                 })
                 .collect::<Result<_, CallError>>()?,
