@@ -2422,9 +2422,13 @@ fn block_of(cursor: &Cursor) -> Result<BlockRef, CustodyError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Generation, Position, Resolution};
 
-    /// A pilot-rules journal fixture: a contradictory failure whose proof names a stranger, and
-    /// both operators' live `not_paid` resolution of attempt 1.
+    type Edit = fn(&mut serde_json::Value);
+
+    /// A pilot-rules journal fixture in the pinned exchange's `watch` shape: a contradictory
+    /// failure whose proof names a stranger, and both operators' live `not_paid` resolution of
+    /// attempt 1.
     const PILOT_RESOLVED: &str = include_str!("../tests/fixtures/pilot_resolved_watch.json");
 
     fn resolved() -> Watch {
@@ -2433,71 +2437,108 @@ mod tests {
         Exchange::watch_from(answer).expect("the journal fixture decodes")
     }
 
+    fn with_resolution(edit: impl Fn(&mut serde_json::Value)) -> Result<Watch, CallError> {
+        let mut answer: serde_json::Value =
+            serde_json::from_str(PILOT_RESOLVED).expect("the journal fixture is JSON");
+        edit(&mut answer["withdrawals"][0]["resolutions"][0]);
+        Exchange::watch_from(answer)
+    }
+
     #[test]
-    fn a_pilot_not_paid_resolution_is_never_revivable() {
+    fn a_pilot_not_paid_resolution_is_read_from_its_fields() {
         let watch = resolved();
         assert!(watch.pilot_rules, "the fixture carries authorizations");
         let watched = &watch.withdrawals[0];
         let failure = &watched.failures[0];
         assert_eq!(
-            watched.state,
-            WithdrawalState::Failed,
-            "the two-key not_paid resolution records `failed`"
-        );
-        assert!(failure.live, "the resolution leaves the failure live");
-        assert_eq!(
             watched.resolutions,
-            [crate::Resolution {
+            [Resolution {
                 attempt: 1,
+                occurrence: 1,
                 paid: false,
-                before: WithdrawalState::Ambiguous,
+                position: Position {
+                    generation: Generation(10),
+                    seq: 41,
+                },
+                two_key: true,
                 live: true,
             }],
-            "the fixture names the resolution record"
+            "the view's decision, position and two_key are the resolution"
         );
-        assert!(
-            watched.resolved_not_paid(failure, true, false),
-            "the resolution names an attempt of the failure's proof"
+        assert_eq!(
+            watched.standing(failure, true, false),
+            Standing::Resolved,
+            "both operators' live not_paid of a proof attempt is never reversed"
         );
-        assert!(
-            !watched.resolved_not_paid(failure, true, true),
-            "a proof that relates is the failure's own, not the resolution's"
+        assert_eq!(
+            watched.standing(failure, true, true),
+            Standing::Resolved,
+            "the explicit resolution decides, not whether the proof relates"
         );
-        assert!(
-            !watched.resolved_not_paid(failure, false, false),
-            "a test journal has no operator resolution to protect"
-        );
-    }
-
-    #[test]
-    fn a_resolution_of_no_proof_attempt_protects_nothing() {
-        let watch = resolved();
-        let mut watched = watch.withdrawals[0].clone();
-        watched.resolutions[0].attempt = 2;
-        assert!(
-            !watched.resolved_not_paid(&watched.failures[0], true, false),
-            "a resolution must name an attempt of the failure's proof"
-        );
-        watched.resolutions[0].attempt = 1;
-        watched.resolutions[0].paid = true;
-        assert!(
-            !watched.resolved_not_paid(&watched.failures[0], true, false),
-            "only a not_paid resolution makes the failure"
+        assert_eq!(
+            watched.standing(failure, false, false),
+            Standing::Reversible,
+            "a test journal keeps spec 3a-3's reversal"
         );
     }
 
     #[test]
-    fn a_journal_without_resolutions_still_keeps_a_non_relating_failure() {
+    fn a_one_key_ended_paid_or_unrelated_resolution_protects_nothing() {
+        let cases: [(&str, Edit); 4] = [
+            ("one key", |r| r["two_key"] = serde_json::json!(false)),
+            ("ended", |r| r["live"] = serde_json::json!(false)),
+            ("paid", |r| r["decision"] = serde_json::json!("paid")),
+            ("another attempt", |r| r["attempt"] = serde_json::json!(2)),
+        ];
+        for (what, edit) in cases {
+            let watch = with_resolution(edit).expect("the edited fixture decodes");
+            let watched = &watch.withdrawals[0];
+            assert_eq!(
+                watched.standing(&watched.failures[0], true, false),
+                Standing::Unreported,
+                "{what}: a failure whose proof does not relate, with no two-key not_paid of it, is held"
+            );
+            assert_eq!(
+                watched.standing(&watched.failures[0], true, true),
+                Standing::Reversible,
+                "{what}: a failure whose proof relates is the writer's own and reverses"
+            );
+        }
+    }
+
+    #[test]
+    fn an_exchange_without_resolutions_never_has_one_inferred() {
         let watch = resolved();
         let mut watched = watch.withdrawals[0].clone();
         watched.resolutions.clear();
-        assert!(
-            watched.resolved_not_paid(&watched.failures[0], true, false),
-            "the pinned exchange reports no resolutions and the failed state is the record"
+        assert_eq!(
+            watched.standing(&watched.failures[0], true, false),
+            Standing::Unreported,
+            "an older exchange's failed state and non-relating proof are not a resolution"
         );
-        assert!(
-            !watched.resolved_not_paid(&watched.failures[0], true, true),
+        assert_eq!(
+            watched.standing(&watched.failures[0], true, true),
+            Standing::Reversible,
             "a relating failure of the same journal is reversible"
         );
+    }
+
+    #[test]
+    fn a_resolution_without_a_known_decision_or_its_two_key_flag_is_refused() {
+        let cases: [(&str, Edit); 3] = [
+            ("decision", |r| r["decision"] = serde_json::json!("maybe")),
+            ("two_key", |r| {
+                r.as_object_mut().map(|o| o.remove("two_key"));
+            }),
+            ("position", |r| {
+                r.as_object_mut().map(|o| o.remove("position"));
+            }),
+        ];
+        for (what, edit) in cases {
+            assert!(
+                matches!(with_resolution(edit), Err(CallError::Decode(_))),
+                "a resolution with no readable {what} stops the pass"
+            );
+        }
     }
 }

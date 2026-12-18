@@ -32,8 +32,12 @@
         {
           "attempt": 1,
           "occurrence": 1,
-          "outcome": "not_paid",
-          "before": "ambiguous",
+          "decision": "not_paid",
+          "position": {
+            "generation": "0000000000000000000000000000000a",
+            "seq": 41
+          },
+          "two_key": true,
           "live": true
         }
       ]

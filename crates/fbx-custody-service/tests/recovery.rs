@@ -667,14 +667,22 @@ async fn ambiguous_is_watched_and_never_replanned() {
             "ambiguous",
             fixture_with_id(include_str!("fixtures/pilot_ambiguous_watch.json"), id),
             fixture_with_id(include_str!("fixtures/pilot_ambiguous_listed.json"), id),
+            Some("ambiguous"),
         ),
         (
             "resolved",
             fixture_with_id(include_str!("fixtures/pilot_resolved_watch.json"), id),
             fixture_with_id(include_str!("fixtures/pilot_resolved_listed.json"), id),
+            None,
+        ),
+        (
+            "unreported",
+            fixture_with_id(include_str!("fixtures/pilot_unreported_watch.json"), id),
+            fixture_with_id(include_str!("fixtures/pilot_resolved_listed.json"), id),
+            Some("resolution_unreported"),
         ),
     ];
-    for (restart, (what, watch, listed)) in replays.into_iter().enumerate() {
+    for (restart, (what, watch, listed, paged)) in replays.into_iter().enumerate() {
         journal.serve("/internal/v1/watch", watch);
         journal.serve("/internal/v1/withdrawals", listed);
         let mut reported = service(
@@ -684,21 +692,20 @@ async fn ambiguous_is_watched_and_never_replanned() {
         );
         for _ in 0..2 {
             let reports = reported.tick().await;
-            if restart == 0 {
-                assert!(
-                    reports
-                        .iter()
-                        .flat_map(|r| r.pages.iter())
-                        .any(|p| p.cause == "ambiguous"),
-                    "restart {restart}: an ambiguous report pages: {reports:?}"
-                );
-            } else {
-                assert!(
-                    reports
-                        .iter()
-                        .flat_map(|r| r.pages.iter())
-                        .all(|p| p.cause != "reversed"),
-                    "restart {restart} ({what}): a two-key not_paid failure is never reversed: {reports:?}"
+            let causes: Vec<&str> = reports
+                .iter()
+                .flat_map(|r| r.pages.iter())
+                .map(|p| p.cause.as_str())
+                .collect();
+            assert!(
+                !causes.contains(&"reversed"),
+                "restart {restart} ({what}): a contradictory or resolved failure is never reversed: {reports:?}"
+            );
+            for cause in ["ambiguous", "resolution_unreported"] {
+                assert_eq!(
+                    causes.contains(&cause),
+                    paged == Some(cause),
+                    "restart {restart} ({what}): pages {cause} only when the journal calls for it: {reports:?}"
                 );
             }
         }
