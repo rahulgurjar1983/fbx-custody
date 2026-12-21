@@ -3531,8 +3531,12 @@ async fn unknown_state_journals_no_paid_twice() {
     );
 }
 
+/// No bytes of an ambiguous withdrawal reach the network (plan 1zo, "The rule", 3: from
+/// `ambiguous` only a proved completion, a related failure or both operators end it; both
+/// operators may decide `not_paid` at any moment, so a broadcast then could pay a withdrawal
+/// whose hold has just returned).
 #[tokio::test]
-async fn an_ambiguous_prepared_attempt_is_broadcast() {
+async fn an_ambiguous_prepared_attempt_is_never_broadcast() {
     let world = World::new().await;
     let holder = Holder::random();
     let (id, _to, _user, first) = prepared_and_stopped(&world, holder, 1).await;
@@ -3541,13 +3545,12 @@ async fn an_ambiguous_prepared_attempt_is_broadcast() {
     let mut reported = through_report(&world, holder, id, "ambiguous", false).await;
     let reports = ticks(&mut reported, 2).await;
     assert!(
-        world.chain.mempool().contains(&txid),
-        "the journaled bytes go out: {reports:?}"
+        !world.chain.mempool().contains(&txid),
+        "the journaled bytes stay off the network: {reports:?}"
     );
-    assert_eq!(
-        world.attempts(id).await[0]["sent"],
-        json!(false),
-        "an ambiguous withdrawal takes no sent record"
+    assert!(
+        results(&world.attempts(id).await[0]).is_empty(),
+        "no broadcast is journaled: {reports:?}"
     );
     assert_eq!(world.state(id).await.as_deref(), Some("sending"));
 }
@@ -3654,6 +3657,70 @@ async fn a_pilot_journal_ends_its_ambiguity_on_the_proved_payment_once() {
         world.written().await,
         written,
         "the journal reread and a new service write nothing"
+    );
+}
+
+/// The race of Codex review 1 on a real pilot-rules journal, every fixture record inside the
+/// verified run so the gate allows a broadcast: the send was prepared and never sent, custody reported it failed naming a transaction that spends none of our coins, the
+/// service holds, both operators decide `not_paid` between passes and the hold returns. The
+/// send's bytes never reach the node: not before the decision, not after it, not after the
+/// exchange rereads its journal and the service restarts; the account's one balance change is
+/// the returned hold.
+#[tokio::test]
+async fn a_pilot_journal_never_broadcasts_an_ambiguous_attempt_the_operators_refund() {
+    let mut world = pilot::PilotWorld::new(pilot::Contradiction::UnsentNamedElsewhere).await;
+    assert_eq!(world.state().await, "ambiguous");
+    world.verify_fixture().await;
+    let mut service = world.service().await;
+    let before = ticks(&mut service, 3).await;
+    none_failed(&before);
+    assert!(
+        pages(&before)
+            .iter()
+            .any(|p| p.cause == "ambiguous" && p.detail.contains("decision Hold")),
+        "{before:?}"
+    );
+    assert!(
+        !world.send_seen(),
+        "nothing is broadcast while ambiguous: {before:?}"
+    );
+    let (status, answer) = world.resolve("not_paid").await;
+    assert_eq!(status, 200, "both operators' resolution is taken: {answer}");
+    assert_eq!(world.state().await, "failed");
+    let after = ticks(&mut service, 3).await;
+    none_failed(&after);
+    assert!(
+        !world.send_seen(),
+        "nothing is broadcast after the refund: {after:?}"
+    );
+    drop(service);
+    world.restart().await;
+    let mut again = world.service().await;
+    let reread = ticks(&mut again, 3).await;
+    none_failed(&reread);
+    assert!(
+        !world.send_seen(),
+        "nothing is broadcast after a restart: {reread:?}"
+    );
+    let written = world.written().await;
+    let kinds = pilot::kinds(&written);
+    assert!(
+        !kinds.iter().any(|k| SENDS_AND_ENDS.contains(&k.as_str())
+            || k == "withdrawal_broadcast"
+            || k == "withdrawal_sent"
+            || k == "withdrawal_completed"),
+        "zero sends: {kinds:?}"
+    );
+    assert_eq!(
+        pilot::balances_of(&written, pilot::ACCOUNT),
+        [json!({
+            "asset": "BTC",
+            "available": pilot::DEPOSIT.to_string(),
+            "book": null,
+            "held": "0",
+            "reserved": "0",
+        })],
+        "exactly one terminal balance change: the hold returns"
     );
 }
 

@@ -23,11 +23,13 @@ use rcgen::ExtendedKeyUsagePurpose;
 use serde_json::{Value, json};
 
 use crate::chain::Chain;
-use crate::common::{Authority, Leaf, Pki, Server, hex, owner_file};
+use crate::common::{Authority, Leaf, Pki, Server, env, hex, owner_file, s3_settings};
 
 /// The custody service on the regtest rail.
 pub type Custodian = Service<SystemClock, BitcoinNode>;
 
+/// The backup bucket the verifier's checkpoints name.
+const BACKUP: &str = "fbx-custody-backup";
 /// The rail every record names.
 pub const RAIL: &str = "BTC/bitcoin-regtest";
 /// The enrolled account.
@@ -254,6 +256,10 @@ pub enum Contradiction {
     /// A stranger with our key spent the send's coin, and custody reported that: no spender of
     /// ours relates, so only both operators can end it (plan 1zo, test 3).
     StrangersSpend,
+    /// The send was prepared and never sent, and custody reported it failed naming a final
+    /// transaction that spends none of our coins: the send's bytes are on no node, and only both
+    /// operators can end it (plan 1zo, "The rule", 3).
+    UnsentNamedElsewhere,
 }
 
 /// The fixture's withdrawal and the chain facts it was built on.
@@ -420,6 +426,10 @@ async fn chained(chain: &Chain, backend: &BitcoinNode, how: Contradiction) -> Ch
             let block = chain.mine(1).remove(0);
             chain.mine(6);
             (txid, block.clone(), chain.height_of(&block))
+        }
+        Contradiction::UnsentNamedElsewhere => {
+            let (block, height) = block_holding(chain, &funding);
+            (funding.clone(), block, height)
         }
     };
 
@@ -659,6 +669,7 @@ pub fn balances_of(records: &[Value], account: &str) -> Vec<Value> {
 pub struct PilotWorld {
     pub pki: Pki,
     pub operator: Leaf,
+    pub verifier: Leaf,
     pub server: Server,
     pub chain: Chain,
     pub holder: Holder,
@@ -674,8 +685,13 @@ impl PilotWorld {
         let pki = Pki::new();
         let authority = Authority::new();
         let operator = authority.leaf(ExtendedKeyUsagePurpose::ClientAuth);
+        let verifiers = Authority::new();
+        let verifier = verifiers.leaf(ExtendedKeyUsagePurpose::ClientAuth);
         let dir = tempfile::tempdir().expect("a directory");
         let ca = owner_file(dir.path(), "operator-ca.pem", &authority.pem)
+            .display()
+            .to_string();
+        let verifier_ca = owner_file(dir.path(), "verifier-ca.pem", &verifiers.pem)
             .display()
             .to_string();
         let holder = Holder::random();
@@ -685,7 +701,10 @@ impl PilotWorld {
             holder,
             &[
                 ("FBX_BACKUP_POSITION", "verifier"),
-                ("FBX_BACKUP_BUCKET", "fbx-custody-backup"),
+                ("FBX_BACKUP_BUCKET", BACKUP),
+                ("FBX_VERIFIER_LISTEN", "127.0.0.1:0"),
+                ("FBX_VERIFIER_CA", &verifier_ca),
+                ("FBX_VERIFIER_LEAF_KEYS", &verifier.spki),
                 ("FBX_OPERATOR_LISTEN", "127.0.0.1:0"),
                 ("FBX_OPERATOR_CA", &ca),
                 ("FBX_OPERATOR_LEAF_KEYS", &operator.spki),
@@ -696,6 +715,7 @@ impl PilotWorld {
         let mut world = Self {
             pki,
             operator,
+            verifier,
             server,
             chain,
             holder,
@@ -828,6 +848,71 @@ impl PilotWorld {
                     .to_sat()
             })
             .collect()
+    }
+
+    /// Whether the node has ever been handed the fixture's send: in its mempool, or known to
+    /// the custody wallet, which records every transaction of its coins it relays or mines.
+    pub fn send_seen(&self) -> bool {
+        let send = &self.ambiguous.send_txid;
+        self.chain.mempool().contains(send)
+            || self
+                .chain
+                .fbx()
+                .call::<Value>("gettransaction", &[json!(send)])
+                .is_ok()
+    }
+
+    /// Posts, as the verifier, a checkpoint at the end of the run the bucket holds once it
+    /// reaches the fixture's last record, so every fixture record is inside the verified run and
+    /// nothing but the service's own rules keeps it from broadcasting.
+    pub async fn verify_fixture(&self) {
+        let start = tokio::time::Instant::now();
+        let (seq, hash) = loop {
+            let out = tokio::process::Command::new(env("FBX_EXCHANGE_EXE"))
+                .arg("check-records")
+                .env_clear()
+                .envs(s3_settings())
+                .env("FBX_BUCKET", &self.server.bucket)
+                .output()
+                .await
+                .expect("fbx-exchange check-records runs");
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            let end = stdout
+                .lines()
+                .find_map(|line| line.strip_prefix("end: "))
+                .and_then(|end| end.split_once(' '))
+                .and_then(|(position, hash)| {
+                    let (generation, seq) = position.split_once(':')?;
+                    let seq: u64 = seq.parse().ok()?;
+                    (generation == self.ambiguous.fixture.generation && seq >= self.head)
+                        .then(|| (seq, hash.to_owned()))
+                });
+            if let Some(end) = end {
+                break end;
+            }
+            assert!(
+                start.elapsed() < Duration::from_mins(1),
+                "the bucket never held the fixture: {stdout}"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        };
+        let body = json!({
+            "bucket": BACKUP,
+            "generation": self.ambiguous.fixture.generation,
+            "seq": seq,
+            "hash": hash,
+            "verified_at": time_ago(Duration::from_secs(1)),
+        });
+        let (status, answer) = self
+            .pki
+            .post_as(
+                &self.verifier,
+                self.server.verifier_port.expect("the verifier listener"),
+                "/internal/v1/verified_run",
+                &body,
+            )
+            .await;
+        assert_eq!(status, 200, "the exchange takes the checkpoint: {answer}");
     }
 
     /// Stops the exchange and starts it again on the same journal, which it rereads.
