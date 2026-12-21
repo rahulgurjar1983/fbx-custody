@@ -15,7 +15,7 @@ use std::time::Duration;
 pub mod pass;
 
 use fbx_custody_api::{
-    AccountId, Address, AttemptKind, BlockRef, Broadcast, Deposit, Pending, Signed, Spender,
+    AccountId, Address, AttemptKind, BlockRef, Broadcast, Deposit, Pending, Signed, Spender, Status,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -513,6 +513,10 @@ pub struct AssetLimits {
     pub ceiling: String,
     /// The most one account may withdraw per UTC day.
     pub day: Option<String>,
+    /// The most one account's credited deposits may come to per UTC day: a pilot-rules journal's
+    /// limits name it for every asset, any other journal's for none (plan 1zs section 3.2).
+    #[serde(default)]
+    pub deposit_day: Option<String>,
     /// The most every account together may withdraw per UTC day.
     pub exchange_day: Option<String>,
     /// The cap on the asset's net deposits.
@@ -1050,18 +1054,230 @@ pub struct Watched {
     /// Its id.
     pub id: u64,
     /// Its state.
-    pub state: String,
+    pub state: WithdrawalState,
     /// Its journaled attempts.
     pub attempts: Vec<Attempt>,
     /// Its completions and paid-twice records.
     pub outcomes: Vec<Outcome>,
     /// Its failures.
     pub failures: Vec<Failure>,
+    /// Both operators' resolutions, live or ended (plan 1zo, "The rule", 3).
+    pub resolutions: Vec<Resolution>,
+    /// The address and amount, in satoshis, its send pays, from its first `send`
+    /// authorization: only a pilot-rules journal's `watch` names authorizations (plan 1zr
+    /// section 2), and `withdrawals` lists no `ambiguous` withdrawal, so this is where the
+    /// service learns what an ambiguous one pays.
+    pub pays: Option<(Address, u64)>,
+}
+
+/// One `attempt_resolved` of a withdrawal, as `watch`'s `resolutions` names it (spec 1o,
+/// "`watch`'s resolutions"; plan 1zo, "The rule", 4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolution {
+    /// The attempt it names.
+    pub attempt: u32,
+    /// Its occurrence.
+    pub occurrence: u64,
+    /// Its decision: `paid` is true, `not_paid` false.
+    pub paid: bool,
+    /// The `attempt_resolved` record's journal position.
+    pub position: Position,
+    /// Whether both operators signed it.
+    pub two_key: bool,
+    /// Whether replay still holds it.
+    pub live: bool,
+}
+
+/// What a live failure of a `failed` withdrawal is to the reversal step (plan 1zo, "The rule",
+/// 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// A failure whose proof the writer relates, or any failure of a test journal: spec 3a-3's
+    /// reversal applies.
+    Reversible,
+    /// The failure both operators' live `not_paid` resolution made: never reversed.
+    Resolved,
+    /// A pilot-rules failure whose proof does not relate and that no live two-key `not_paid`
+    /// names, as an exchange that reports no `resolutions` gives it: nothing is written for it
+    /// and it pages.
+    Unreported,
+}
+
+impl Watched {
+    /// How `failure` stands, read from `watch`'s explicit `resolutions` only: a live `not_paid`
+    /// that both operators signed and that names an attempt of the failure's proof makes it
+    /// [`Standing::Resolved`], whether or not the proof relates. Otherwise a pilot-rules failure
+    /// whose proof does not relate is [`Standing::Unreported`]: no resolution is ever inferred
+    /// from it.
+    #[must_use]
+    pub fn standing(&self, failure: &Failure, pilot_rules: bool, relates: bool) -> Standing {
+        if !pilot_rules {
+            return Standing::Reversible;
+        }
+        let resolved = self.resolutions.iter().any(|resolution| {
+            !resolution.paid
+                && resolution.two_key
+                && resolution.live
+                && failure
+                    .proof
+                    .iter()
+                    .any(|proven| proven.attempt == resolution.attempt)
+        });
+        if resolved {
+            Standing::Resolved
+        } else if relates {
+            Standing::Reversible
+        } else {
+            Standing::Unreported
+        }
+    }
+}
+
+/// A withdrawal's state as `watch` and `withdrawals` give it (record format 2, section 5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WithdrawalState {
+    /// Requested, with no attempt yet.
+    Requested,
+    /// Cancelled before any attempt.
+    Cancelled,
+    /// An attempt prepared and not yet sent.
+    Sending,
+    /// An attempt sent.
+    InFlight,
+    /// An attempt final on chain.
+    Completed,
+    /// Every attempt dead, the hold returned.
+    Failed,
+    /// A failure whose proof the writer could not relate: the hold stays until a proof that
+    /// relates, a completion, or both operators' resolution (plan 1zo).
+    Ambiguous,
+    /// A state this service does not know: it dispatches nothing.
+    Unknown(String),
+}
+
+impl WithdrawalState {
+    /// The state an exchange answer's `state` names.
+    #[must_use]
+    pub fn parse(text: &str) -> Self {
+        match text {
+            "requested" => Self::Requested,
+            "cancelled" => Self::Cancelled,
+            "sending" => Self::Sending,
+            "in_flight" => Self::InFlight,
+            "completed" => Self::Completed,
+            "failed" => Self::Failed,
+            "ambiguous" => Self::Ambiguous,
+            other => Self::Unknown(other.to_owned()),
+        }
+    }
+}
+
+/// The chain's view of one journaled attempt, for [`dispatch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Evidence {
+    /// The journaled attempt.
+    pub attempt: Attempt,
+    /// What the chain says of it.
+    pub status: Status,
+    /// Whether a final spender of a dead attempt pays the destination its amount.
+    pub paid: bool,
+}
+
+/// The act plan 1zo permits on a withdrawal whose state the service reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dispatch {
+    /// Nothing: the hold stays.
+    Hold,
+    /// One completion of a final prepared attempt (plan 1zo, "The rule", 3).
+    Complete {
+        /// The attempt that is final.
+        attempt: u32,
+    },
+    /// One failure whose proof relates (plan 1zo, "The rule", 3).
+    Fail {
+        /// The proof, one entry per send and bump, by attempt rising.
+        proof: Vec<Proven>,
+    },
+    /// Both operators must decide; the manual adapter posts their `attempt_resolved`.
+    Resolve {
+        /// The attempt the evidence names.
+        attempt: u32,
+        /// Whether a final spender pays the destination.
+        paid: bool,
+    },
+    /// An unknown state: write nothing.
+    Stop,
+    /// Not ambiguous: the pass's own after-prepared table applies.
+    Proceed,
+}
+
+/// What plan 1zo permits for `state`, from the chain's view of `evidence` and whether the whole
+/// proof relates. The manual adapter uses the same decision before it asks the operators.
+#[must_use]
+pub fn dispatch(state: &WithdrawalState, evidence: &[Evidence], relates: bool) -> Dispatch {
+    match state {
+        WithdrawalState::Unknown(_) => Dispatch::Stop,
+        WithdrawalState::Ambiguous => {
+            if let Some(final_) = evidence.iter().find(|e| {
+                e.attempt.kind != AttemptKind::Cancel && matches!(e.status, Status::Final { .. })
+            }) {
+                return Dispatch::Complete {
+                    attempt: final_.attempt.attempt,
+                };
+            }
+            let mut paying: Vec<&Evidence> = evidence
+                .iter()
+                .filter(|e| e.attempt.kind != AttemptKind::Cancel)
+                .collect();
+            paying.sort_by_key(|e| e.attempt.attempt);
+            if paying.is_empty()
+                || !paying
+                    .iter()
+                    .all(|e| matches!(e.status, Status::Dead { .. }))
+            {
+                return Dispatch::Hold;
+            }
+            if relates {
+                let proof = paying
+                    .iter()
+                    .map(|e| Proven {
+                        attempt: e.attempt.attempt,
+                        spenders: dead_spenders(&e.status),
+                    })
+                    .collect();
+                return Dispatch::Fail { proof };
+            }
+            match paying.iter().find(|e| e.paid) {
+                Some(paid) => Dispatch::Resolve {
+                    attempt: paid.attempt.attempt,
+                    paid: true,
+                },
+                None => Dispatch::Resolve {
+                    attempt: paying[0].attempt.attempt,
+                    paid: false,
+                },
+            }
+        }
+        _ => Dispatch::Proceed,
+    }
+}
+
+fn dead_spenders(status: &Status) -> Vec<Spender> {
+    let Status::Dead { spenders } = status else {
+        return Vec::new();
+    };
+    let mut spenders = spenders.clone();
+    spenders.sort_by(|a, b| a.txid.cmp(&b.txid));
+    spenders.dedup_by(|a, b| a.txid == b.txid);
+    spenders
 }
 
 /// What `watch` answers for a rail: its deposits' dispositions and its withdrawals.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Watch {
+    /// Whether the journal runs the pilot rules: its withdrawals carry their authorizations
+    /// (`watch` names one only in a mainnet or rehearsal journal, plan 1zr section 2).
+    pub pilot_rules: bool,
     /// Every disposition of the rail's deposits.
     pub dispositions: Vec<Disposition>,
     /// The rail's withdrawals with their journaled attempts.
@@ -1089,7 +1305,7 @@ pub struct Withdrawal {
     /// What it pays, in satoshis.
     pub amount: u64,
     /// Its state.
-    pub state: String,
+    pub state: WithdrawalState,
     /// Whether the writer takes a new attempt's `prepared` now.
     pub may_prepare: bool,
     /// Its journaled attempts.
@@ -1143,12 +1359,51 @@ struct FailureBody {
 }
 
 #[derive(Deserialize)]
+struct ResolutionBody {
+    attempt: u32,
+    occurrence: u64,
+    decision: String,
+    position: PositionBody,
+    two_key: bool,
+    live: bool,
+}
+
+#[derive(Deserialize)]
+struct AuthorizationBody {
+    kind: String,
+    destination: String,
+    amount: String,
+}
+
+/// What the first `send` authorization among `authorizations` pays: its destination and
+/// amount.
+fn send_terms(
+    authorizations: Option<&[AuthorizationBody]>,
+) -> Result<Option<(Address, u64)>, CallError> {
+    authorizations
+        .into_iter()
+        .flatten()
+        .find(|a| a.kind == "send")
+        .map(|a| {
+            Ok((
+                Address::new(a.destination.clone()),
+                sats("an authorization's amount", &a.amount)?,
+            ))
+        })
+        .transpose()
+}
+
+#[derive(Deserialize)]
 struct WatchedBody {
     id: u64,
     state: String,
     attempts: Vec<AttemptBody>,
     outcomes: Vec<OutcomeBody>,
     failures: Vec<FailureBody>,
+    #[serde(default)]
+    resolutions: Vec<ResolutionBody>,
+    #[serde(default)]
+    authorizations: Option<Vec<AuthorizationBody>>,
 }
 
 impl From<BlockBody> for BlockRef {
@@ -1369,8 +1624,18 @@ impl Exchange {
     /// # Errors
     /// As [`Exchange::address_requests`].
     pub async fn watch(&self, rail: &str, bound: Duration) -> Result<Watch, CallError> {
-        let body: WatchBody = decode(self.read_rail("/internal/v1/watch", rail, bound).await?)?;
+        Self::watch_from(self.read_rail("/internal/v1/watch", rail, bound).await?)
+    }
+
+    /// The [`Watch`] an answer to `watch` decodes to.
+    ///
+    /// # Errors
+    /// The answer is not one `watch` gives.
+    pub(crate) fn watch_from(body: serde_json::Value) -> Result<Watch, CallError> {
+        let body: WatchBody = decode(body)?;
+        let pilot_rules = body.withdrawals.iter().any(|w| w.authorizations.is_some());
         Ok(Watch {
+            pilot_rules,
             dispositions: body
                 .dispositions
                 .into_iter()
@@ -1389,9 +1654,11 @@ impl Exchange {
                 .withdrawals
                 .into_iter()
                 .map(|w| {
+                    let pays = send_terms(w.authorizations.as_deref())?;
                     Ok(Watched {
                         id: w.id,
-                        state: w.state,
+                        state: WithdrawalState::parse(&w.state),
+                        pays,
                         attempts: attempts(w.attempts)?,
                         outcomes: w
                             .outcomes
@@ -1428,6 +1695,32 @@ impl Exchange {
                                 live: f.live,
                             })
                             .collect(),
+                        resolutions: w
+                            .resolutions
+                            .into_iter()
+                            .map(|r| {
+                                let paid = match r.decision.as_str() {
+                                    "paid" => true,
+                                    "not_paid" => false,
+                                    other => {
+                                        return Err(CallError::Decode(format!(
+                                            "{other:?} is not a resolution's decision"
+                                        )));
+                                    }
+                                };
+                                Ok(Resolution {
+                                    attempt: r.attempt,
+                                    occurrence: r.occurrence,
+                                    paid,
+                                    position: Position {
+                                        generation: Generation::parse(&r.position.generation)?,
+                                        seq: r.position.seq,
+                                    },
+                                    two_key: r.two_key,
+                                    live: r.live,
+                                })
+                            })
+                            .collect::<Result<_, CallError>>()?,
                     })
                 })
                 .collect::<Result<_, CallError>>()?,
@@ -1454,7 +1747,7 @@ impl Exchange {
                     id: w.id,
                     amount: sats("amount", &w.amount)?,
                     to: Address::new(w.to),
-                    state: w.state,
+                    state: WithdrawalState::parse(&w.state),
                     may_prepare: w.may_prepare,
                     attempts: attempts(w.attempts)?,
                 })

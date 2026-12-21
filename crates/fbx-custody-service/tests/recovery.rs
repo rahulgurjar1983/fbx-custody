@@ -10,6 +10,8 @@ mod common;
 #[path = "../../fbx-custody-node/tests/common/mod.rs"]
 mod chain;
 
+mod pilot;
+
 use std::time::Duration;
 
 use common::{Authority, Leaf, Pki, REGTEST, Server, User, env, owner_file, poll, s3_settings};
@@ -644,4 +646,50 @@ async fn a_recovery_between_check_and_act_keeps_the_record() {
         1,
         "the address is paid once: {coins}"
     );
+}
+
+/// Plan 1zo on a real pilot-rules journal whose failure names a stranger's final spend: across
+/// three restarts of the exchange, each rereading its journal, and of the service, the
+/// withdrawal stays `ambiguous`, is paged and watched, keeps its one attempt and its hold, and
+/// no record is written.
+#[tokio::test]
+async fn ambiguous_is_watched_and_never_replanned() {
+    let mut world = pilot::PilotWorld::new(pilot::Contradiction::StrangersSpend).await;
+    for restart in 0..3 {
+        let mut service = world.service().await;
+        let mut reports = Vec::new();
+        for _ in 0..2 {
+            reports.extend(service.tick().await);
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert!(
+            reports.iter().all(|r| !matches!(r.end, End::Failed { .. })),
+            "restart {restart}: no pass fails: {reports:?}"
+        );
+        let causes: Vec<&str> = reports
+            .iter()
+            .flat_map(|r| r.pages.iter())
+            .map(|p| p.cause.as_str())
+            .collect();
+        assert!(
+            causes.contains(&"ambiguous") && !causes.contains(&"reversed"),
+            "restart {restart}: the ambiguous withdrawal is paged and never reversed: {reports:?}"
+        );
+        assert_eq!(world.state().await, "ambiguous", "restart {restart}");
+        assert_eq!(
+            world.watched().await["attempts"]
+                .as_array()
+                .expect("attempts")
+                .len(),
+            1,
+            "restart {restart}: the withdrawal is never replanned"
+        );
+        assert_eq!(
+            world.written().await,
+            Vec::<Value>::new(),
+            "restart {restart}: nothing is written, so the hold stays"
+        );
+        drop(service);
+        world.restart().await;
+    }
 }

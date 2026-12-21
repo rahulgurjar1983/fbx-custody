@@ -1,0 +1,46 @@
+{
+  "dispositions": [],
+  "withdrawals": [
+    {
+      "id": 0,
+      "state": "failed",
+      "attempts": [],
+      "outcomes": [],
+      "failures": [
+        {
+          "occurrence": 1,
+          "proof": [
+            {
+              "attempt": 1,
+              "spenders": [
+                {
+                  "block": {
+                    "hash": "0000000000000000000000000000000000000000000000000000000000000001",
+                    "height": 0
+                  },
+                  "txid": "2222222222222222222222222222222222222222222222222222222222222222"
+                }
+              ]
+            }
+          ],
+          "network_fee": "1000",
+          "live": true
+        }
+      ],
+      "authorizations": [],
+      "resolutions": [
+        {
+          "attempt": 1,
+          "occurrence": 1,
+          "decision": "not_paid",
+          "position": {
+            "generation": "0000000000000000000000000000000a",
+            "seq": 41
+          },
+          "two_key": true,
+          "live": true
+        }
+      ]
+    }
+  ]
+}

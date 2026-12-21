@@ -191,6 +191,7 @@ fn certification_limits() -> BTreeMap<String, AssetLimits> {
     let limit = |ceiling: &str, day: Option<&str>| AssetLimits {
         ceiling: ceiling.to_owned(),
         day: day.map(str::to_owned),
+        deposit_day: None,
         exchange_day: None,
         net: None,
     };

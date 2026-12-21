@@ -9,15 +9,22 @@ mod common;
 #[path = "../../fbx-custody-node/tests/common/mod.rs"]
 mod chain;
 
+mod pilot;
+
 use std::time::Duration;
 
 use chain::Chain;
 use chain::proxy::{Proxy as NodeProxy, Step as NodeStep};
-use common::{Loser, Pki, REGTEST, Server, User, owner_file};
-use fbx_custody_api::{Address, AttemptKind, Broadcast, Custody, CustodyWrite, Signed};
+use common::{Loser, Pki, REGTEST, Rewriter, Server, User, owner_file};
+use fbx_custody_api::{
+    Address, AttemptKind, BlockRef, Broadcast, Custody, CustodyWrite, Signed, Spender, Status,
+};
 use fbx_custody_node::BitcoinNode;
 use fbx_custody_service::pass::{End, Page, Point, Rail, Report, Service};
-use fbx_custody_service::{Exchange, Fenced, Holder, Lease, Renewal, SystemClock, TICK, TestClock};
+use fbx_custody_service::{
+    Attempt, Dispatch, Evidence, Exchange, Fenced, Holder, Lease, Proven, Recorded, Renewal,
+    SystemClock, TICK, TestClock, WithdrawalState, dispatch,
+};
 use serde_json::{Value, json};
 
 const RAIL: &str = "BTC/bitcoin-regtest";
@@ -945,8 +952,8 @@ fn stranger(world: &World, attempt: &Value, over: u64) -> String {
 }
 
 /// A withdrawal whose first service stopped right after `prepared` was journaled, then a
-/// stranger's spend of its coins in the mempool ([`stranger`]). Gives its id and attempt.
-async fn refused_setup(world: &World, holder: Holder) -> (u64, Value) {
+/// stranger's spend of its coins in the mempool ([`stranger`]). Gives its id, attempt and account.
+async fn refused_setup(world: &World, holder: Holder) -> (u64, Value, User) {
     let first_node = NodeProxy::start(&world.chain.node.rpc_url()).await;
     let mut first = world.service_through(holder, &first_node).await;
     let (user, _) = world.funded(&mut first).await;
@@ -956,7 +963,7 @@ async fn refused_setup(world: &World, holder: Holder) -> (u64, Value) {
     drop(first);
     let attempt = world.attempts(id).await[0].clone();
     stranger(world, &attempt, 200);
-    (id, attempt)
+    (id, attempt, user)
 }
 
 /// Where a cell of the after-prepared table finds the attempt on the chain.
@@ -1183,7 +1190,7 @@ async fn unknown_is_held() {
 async fn refused_is_retried() {
     let world = World::new().await;
     let holder = Holder::random();
-    let (id, attempt) = refused_setup(&world, holder).await;
+    let (id, attempt, _user) = refused_setup(&world, holder).await;
     let tx = attempt["tx"].as_str().expect("bytes").to_owned();
     let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
     let mut next = world.service_through(holder, &node).await;
@@ -1327,7 +1334,7 @@ async fn an_older_final_attempt_completes_without_sent() {
 async fn refused_unknown_refused_gives_up() {
     let world = World::new().await;
     let holder = Holder::random();
-    let (id, attempt) = refused_setup(&world, holder).await;
+    let (id, attempt, _user) = refused_setup(&world, holder).await;
     let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
     let mut next = world.service_through(holder, &node).await;
     tick_until(&mut next, "refused", async || {
@@ -1457,6 +1464,19 @@ fn final_stranger(world: &World, attempt: &Value, pays: Option<(&str, u64)>) -> 
     let block = world.chain.mine_with(&[hex]);
     world.chain.mine_empty(5);
     (txid, block)
+}
+
+/// A transaction's bytes, by its txid and the block that holds it.
+fn raw_tx(world: &World, txid: &str, block: &str) -> String {
+    world
+        .chain
+        .node
+        .client
+        .call(
+            "getrawtransaction",
+            &[json!(txid), json!(false), json!(block)],
+        )
+        .expect("the transaction's bytes")
 }
 
 /// Ticks until withdrawal `id` has `n` journaled attempts.
@@ -1942,9 +1962,9 @@ async fn a_later_attempt_conflicts_with_every_live_attempt() {
 }
 
 /// A withdrawal given up after 6 blocks of refusals ([`refused_setup`]), its cancel sent, under
-/// a service as `holder`.
-async fn given_up(world: &World, holder: Holder) -> (u64, Custodian) {
-    let (id, _) = refused_setup(world, holder).await;
+/// a service as `holder`: its id, the service and its account.
+async fn given_up(world: &World, holder: Holder) -> (u64, Custodian, User) {
+    let (id, _, user) = refused_setup(world, holder).await;
     let mut next = World::custodian(world.client(), holder, world.chain.backend().await);
     tick_until(&mut next, "the give-up cancel", async || {
         if world.attempts(id).await.len() >= 2 {
@@ -1956,13 +1976,13 @@ async fn given_up(world: &World, holder: Holder) -> (u64, Custodian) {
     .await;
     until_sent(world, &mut next, id, 1).await;
     assert_eq!(world.attempts(id).await[1]["kind"], "cancel");
-    (id, next)
+    (id, next, user)
 }
 
 #[tokio::test]
 async fn fail_needs_a_final_cancel() {
     let world = World::new().await;
-    let (id, mut next) = given_up(&world, Holder::random()).await;
+    let (id, mut next, _user) = given_up(&world, Holder::random()).await;
     ticks(&mut next, 3).await;
     assert_ne!(
         world.state(id).await.as_deref(),
@@ -2005,7 +2025,7 @@ async fn fail_needs_a_final_cancel() {
 #[tokio::test]
 async fn a_replaced_spender_reverses_the_failure() {
     let world = World::new().await;
-    let (id, mut next) = given_up(&world, Holder::random()).await;
+    let (id, mut next, _user) = given_up(&world, Holder::random()).await;
     world.chain.mine(6);
     tick_until(&mut next, "the failure", async || {
         world.state(id).await.as_deref() == Some("failed")
@@ -2644,7 +2664,7 @@ async fn a_refusal_pages_only_when_the_next_pass_is_refused_the_same_way() {
 async fn a_moving_tip_between_status_reads_fails_nothing() {
     let world = World::new().await;
     let holder = Holder::random();
-    let (id, given) = given_up(&world, holder).await;
+    let (id, given, _user) = given_up(&world, holder).await;
     drop(given);
     let attempts = world.attempts(id).await;
     let send = attempts[0]["txid"].clone();
@@ -2833,8 +2853,11 @@ async fn a_lost_prepared_race_broadcasts_the_journaled_bytes() {
 /// Two attempts of one withdrawal, both final, as [`a_second_final_attempt_is_paid_twice`]
 /// makes them, the service through `node` having completed one again after the reorganisation
 /// and written no paid twice yet. Gives the withdrawal, its destination, the block that holds
-/// both attempts, the service and the attempt that is not the live completion.
-async fn both_final(world: &World, node: &NodeProxy) -> (u64, String, String, Custodian, Value) {
+/// both attempts, the service, the attempt that is not the live completion, and its holder.
+async fn both_final(
+    world: &World,
+    node: &NodeProxy,
+) -> (u64, String, String, Custodian, Value, Holder) {
     let holder = Holder::random();
     let (id, to, _user, first) = prepared_and_stopped(world, holder, 2).await;
     let (_, conflict) = final_stranger(world, &first, None);
@@ -2885,7 +2908,7 @@ async fn both_final(world: &World, node: &NodeProxy) -> (u64, String, String, Cu
         .into_iter()
         .find(|a| a["attempt"] != done)
         .expect("the other attempt");
-    (id, to, both, next, other)
+    (id, to, both, next, other, holder)
 }
 
 /// One pass of `service`; the node RPC proxy holds the first tip read (`getblockchaininfo`)
@@ -2940,7 +2963,7 @@ async fn tick_with_a_reorg_after_status(
 async fn a_reorg_between_paid_twice_reads_writes_nothing() {
     let world = World::new().await;
     let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
-    let (id, to, both, mut next, other) = both_final(&world, &node).await;
+    let (id, to, both, mut next, other, _holder) = both_final(&world, &node).await;
     let other_txid = other["txid"].clone();
     let (reports, reorged) =
         tick_with_a_reorg_after_status(&world, &node, &mut next, &other_txid).await;
@@ -2984,4 +3007,844 @@ async fn a_reorg_between_paid_twice_reads_writes_nothing() {
     );
     assert!(pages_of(&reports, "paid_twice") >= 1, "{reports:?}");
     assert_eq!(world.paid_to(&to), [AMOUNT, AMOUNT], "the chain paid twice");
+}
+
+/// A service whose exchange reports withdrawal `id` in `state` with `may_prepare`, as a faulty
+/// custody report does (plan 1zo).
+async fn through_report(
+    world: &World,
+    holder: Holder,
+    id: u64,
+    state: &'static str,
+    may_prepare: bool,
+) -> Custodian {
+    let rewriter = Rewriter::start(&world.pki, world.server.custody_port).await;
+    let patch = move |body: &mut Value| {
+        let Some(listed) = body["withdrawals"].as_array_mut() else {
+            return;
+        };
+        if let Some(withdrawal) = listed.iter_mut().find(|w| w["id"] == id) {
+            withdrawal["state"] = json!(state);
+            withdrawal["may_prepare"] = json!(may_prepare);
+        }
+    };
+    rewriter.rewrite("/internal/v1/withdrawals", patch);
+    rewriter.rewrite("/internal/v1/watch", patch);
+    World::custodian(
+        world.pki.client_of(rewriter.port),
+        holder,
+        world.chain.backend().await,
+    )
+}
+
+/// One journaled attempt as [`dispatch`] takes it.
+fn evidence(number: u32, status: Status) -> Evidence {
+    Evidence {
+        attempt: Attempt {
+            attempt: number,
+            kind: AttemptKind::Send,
+            tx: String::new(),
+            txid: format!("{number:02}").repeat(32),
+            network_fee: 1_000,
+            change: None,
+            sent: true,
+            broadcasts: vec![Recorded::Broadcast],
+        },
+        status,
+        paid: false,
+    }
+}
+
+fn terminals(decision: &Dispatch) -> usize {
+    usize::from(matches!(
+        decision,
+        Dispatch::Complete { .. } | Dispatch::Fail { .. } | Dispatch::Resolve { .. }
+    ))
+}
+
+fn ambiguity_decisions() {
+    let ambiguous = WithdrawalState::parse("ambiguous");
+    assert_eq!(ambiguous, WithdrawalState::Ambiguous);
+    let block = BlockRef {
+        hash: "ab".repeat(32),
+        height: 10,
+    };
+    let completed = dispatch(
+        &ambiguous,
+        &[evidence(
+            1,
+            Status::Final {
+                txid: "01".repeat(32),
+                block: block.clone(),
+                network_fee: 1_000,
+            },
+        )],
+        false,
+    );
+    assert_eq!(completed, Dispatch::Complete { attempt: 1 });
+    assert_eq!(terminals(&completed), 1, "one terminal completion");
+
+    let spender = Spender {
+        txid: "02".repeat(32),
+        block: block.clone(),
+    };
+    let failed = dispatch(
+        &ambiguous,
+        &[evidence(
+            1,
+            Status::Dead {
+                spenders: vec![spender.clone()],
+            },
+        )],
+        true,
+    );
+    assert_eq!(
+        failed,
+        Dispatch::Fail {
+            proof: vec![Proven {
+                attempt: 1,
+                spenders: vec![spender.clone()],
+            }]
+        }
+    );
+    assert_eq!(terminals(&failed), 1, "one terminal failure");
+
+    let mut stranger_paid = evidence(
+        1,
+        Status::Dead {
+            spenders: vec![spender],
+        },
+    );
+    stranger_paid.paid = true;
+    let resolved = dispatch(&ambiguous, &[stranger_paid], false);
+    assert_eq!(
+        resolved,
+        Dispatch::Resolve {
+            attempt: 1,
+            paid: true,
+        },
+        "a proof that does not relate waits for both operators"
+    );
+    assert_eq!(terminals(&resolved), 1, "one resolution");
+
+    assert_eq!(
+        dispatch(
+            &WithdrawalState::parse("failed"),
+            &[evidence(
+                1,
+                Status::Dead {
+                    spenders: Vec::new()
+                }
+            )],
+            false
+        ),
+        Dispatch::Proceed,
+        "a resolved withdrawal takes no second terminal act"
+    );
+}
+
+fn resolution_decisions() {
+    let ambiguous = WithdrawalState::parse("ambiguous");
+    let block = BlockRef {
+        hash: "ab".repeat(32),
+        height: 10,
+    };
+    let dead = |number: u32, txid: &str| {
+        evidence(
+            number,
+            Status::Dead {
+                spenders: vec![Spender {
+                    txid: txid.to_owned(),
+                    block: block.clone(),
+                }],
+            },
+        )
+    };
+    let first = dead(1, &"03".repeat(32));
+    let mut second = dead(2, &"04".repeat(32));
+    second.paid = true;
+    assert_eq!(
+        dispatch(&ambiguous, &[first.clone(), second], false),
+        Dispatch::Resolve {
+            attempt: 2,
+            paid: true,
+        },
+        "the resolution names the attempt whose spender paid"
+    );
+    assert_eq!(
+        dispatch(&ambiguous, &[first, dead(2, &"05".repeat(32))], false),
+        Dispatch::Resolve {
+            attempt: 1,
+            paid: false,
+        },
+        "with no spender paying, the first attempt is named"
+    );
+}
+
+async fn a_proved_payment_ends_ambiguity_once() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let mut service = World::custodian(world.client(), holder, world.chain.backend().await);
+    let (user, _) = world.funded(&mut service).await;
+    let (id, to) = world.withdraw(&user).await;
+    until_sent(&world, &mut service, id, 0).await;
+    drop(service);
+    let mut reported = through_report(&world, holder, id, "ambiguous", false).await;
+    let reports = ticks(&mut reported, 2).await;
+    assert!(
+        pages_of(&reports, "ambiguous") >= 1,
+        "an ambiguous report pages and holds: {reports:?}"
+    );
+    assert_eq!(
+        world.attempts(id).await.len(),
+        1,
+        "an ambiguous report is never replanned"
+    );
+    assert_eq!(
+        user.btc().await,
+        (FUNDS - AMOUNT).to_string(),
+        "the hold stays while the chain is not final"
+    );
+    world.chain.mine(6);
+    tick_until(&mut reported, "the proved payment", async || {
+        world.state(id).await.as_deref() == Some("completed")
+    })
+    .await;
+    let outcomes = listed_of(&world, id, "outcomes").await;
+    assert_eq!(
+        outcomes.len(),
+        1,
+        "exactly one terminal completion: {outcomes:?}"
+    );
+    assert_eq!(world.attempts(id).await.len(), 1, "zero new sends");
+    assert_eq!(world.paid_to(&to), [AMOUNT], "paid exactly once");
+    assert_eq!(
+        user.btc().await,
+        (FUNDS - AMOUNT).to_string(),
+        "exactly one terminal balance change"
+    );
+}
+
+#[tokio::test]
+async fn an_ambiguous_failure_returns_the_hold_once() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let (id, next, user) = given_up(&world, holder).await;
+    let attempts = world.attempts(id).await.len();
+    drop(next);
+    let mut reported = through_report(&world, holder, id, "ambiguous", false).await;
+    world.chain.mine(6);
+    let reports = tick_until(&mut reported, "the failure", async || {
+        world.state(id).await.as_deref() == Some("failed")
+    })
+    .await;
+    assert!(
+        pages(&reports)
+            .iter()
+            .any(|p| p.cause == "ambiguous" && p.detail.contains("Fail")),
+        "the ambiguous decision is a failure once its proof relates: {reports:?}"
+    );
+    let failures = listed_of(&world, id, "failures").await;
+    assert_eq!(failures.len(), 1, "one failure: {failures:?}");
+    assert_eq!(failures[0]["live"], json!(true));
+    let cancel = world
+        .attempts(id)
+        .await
+        .get(attempts - 1)
+        .cloned()
+        .expect("the cancel");
+    assert_eq!(
+        failures[0]["proof"][0]["spenders"][0]["txid"], cancel["txid"],
+        "the service's own cancel is the failure's proof: {failures:?}"
+    );
+    assert_eq!(world.attempts(id).await.len(), attempts, "zero new sends");
+    assert_eq!(user.btc().await, FUNDS.to_string(), "the hold returns once");
+}
+
+#[tokio::test]
+async fn an_ambiguous_strangers_spend_waits_for_both_operators() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let (id, to, user, first) = prepared_and_stopped(&world, holder, 1).await;
+    let held = user.btc().await;
+    final_stranger(&world, &first, Some((&to, AMOUNT)));
+    let mut reported = through_report(&world, holder, id, "ambiguous", false).await;
+    let reports = ticks(&mut reported, 3).await;
+    assert!(
+        pages(&reports).iter().any(|p| p.cause == "ambiguous"
+            && p.detail.contains("Resolve")
+            && p.detail.contains("paid: true")),
+        "a stranger's spend that paid waits for both operators: {reports:?}"
+    );
+    assert_eq!(world.state(id).await.as_deref(), Some("sending"));
+    assert!(listed_of(&world, id, "failures").await.is_empty());
+    assert!(listed_of(&world, id, "outcomes").await.is_empty());
+    assert_eq!(world.attempts(id).await.len(), 1, "zero new sends");
+    assert_eq!(user.btc().await, held, "the hold stays");
+}
+
+#[tokio::test]
+async fn an_ambiguous_failure_is_never_reversed() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let (id, mut next, _user) = given_up(&world, holder).await;
+    world.chain.mine(6);
+    tick_until(&mut next, "the failure", async || {
+        world.state(id).await.as_deref() == Some("failed")
+    })
+    .await;
+    let failures = listed_of(&world, id, "failures").await;
+    let block = failures[0]["proof"][0]["spenders"][0]["block"]["hash"]
+        .as_str()
+        .expect("the proof's block")
+        .to_owned();
+    drop(next);
+    let mut reported = through_report(&world, holder, id, "ambiguous", false).await;
+    world.chain.replace(&block);
+    let reports = ticks(&mut reported, 3).await;
+    assert!(
+        pages(&reports).iter().all(|p| p.cause != "reversed"),
+        "an ambiguous failure is never reversed: {reports:?}"
+    );
+    assert_eq!(world.state(id).await.as_deref(), Some("failed"));
+    assert_eq!(
+        listed_of(&world, id, "failures").await[0]["live"],
+        json!(true),
+        "the failure stays live"
+    );
+}
+
+#[tokio::test]
+async fn a_resolved_failure_is_never_reversed() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let (id, mut next, _user) = given_up(&world, holder).await;
+    world.chain.mine(6);
+    tick_until(&mut next, "the failure", async || {
+        world.state(id).await.as_deref() == Some("failed")
+    })
+    .await;
+    let block =
+        listed_of(&world, id, "failures").await[0]["proof"][0]["spenders"][0]["block"]["hash"]
+            .as_str()
+            .expect("the proof's block")
+            .to_owned();
+    drop(next);
+    let rewriter = Rewriter::start(&world.pki, world.server.custody_port).await;
+    rewriter.rewrite("/internal/v1/watch", move |body| {
+        let Some(listed) = body["withdrawals"].as_array_mut() else {
+            return;
+        };
+        let Some(withdrawal) = listed.iter_mut().find(|w| w["id"] == id) else {
+            return;
+        };
+        withdrawal["state"] = json!("failed");
+        withdrawal["authorizations"] = json!([]);
+        for failure in withdrawal["failures"].as_array_mut().into_iter().flatten() {
+            for proven in failure["proof"].as_array_mut().into_iter().flatten() {
+                for spender in proven["spenders"].as_array_mut().into_iter().flatten() {
+                    spender["txid"] = json!("00".repeat(32));
+                }
+            }
+        }
+    });
+    let mut reported = World::custodian(
+        world.pki.client_of(rewriter.port),
+        holder,
+        world.chain.backend().await,
+    );
+    world.chain.replace(&block);
+    let reports = ticks(&mut reported, 2).await;
+    assert!(
+        pages(&reports).iter().all(|p| p.cause != "reversed"),
+        "a failure both operators made is never reversed: {reports:?}"
+    );
+    assert_eq!(
+        listed_of(&world, id, "failures").await[0]["live"],
+        json!(true),
+        "the resolved failure stays live"
+    );
+}
+
+#[tokio::test]
+async fn a_test_journal_failure_with_an_unrelated_spender_reverses() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let (id, mut next, _user) = given_up(&world, holder).await;
+    world.chain.mine(6);
+    tick_until(&mut next, "the failure", async || {
+        world.state(id).await.as_deref() == Some("failed")
+    })
+    .await;
+    let block =
+        listed_of(&world, id, "failures").await[0]["proof"][0]["spenders"][0]["block"]["hash"]
+            .as_str()
+            .expect("the proof's block")
+            .to_owned();
+    drop(next);
+    let rewriter = Rewriter::start(&world.pki, world.server.custody_port).await;
+    rewriter.rewrite("/internal/v1/watch", move |body| {
+        let Some(listed) = body["withdrawals"].as_array_mut() else {
+            return;
+        };
+        let Some(withdrawal) = listed.iter_mut().find(|w| w["id"] == id) else {
+            return;
+        };
+        withdrawal["state"] = json!("failed");
+        for failure in withdrawal["failures"].as_array_mut().into_iter().flatten() {
+            for proven in failure["proof"].as_array_mut().into_iter().flatten() {
+                for spender in proven["spenders"].as_array_mut().into_iter().flatten() {
+                    spender["txid"] = json!("ff".repeat(32));
+                }
+            }
+        }
+    });
+    let mut reported = World::custodian(
+        world.pki.client_of(rewriter.port),
+        holder,
+        world.chain.backend().await,
+    );
+    world.chain.replace(&block);
+    let reports = ticks(&mut reported, 3).await;
+    assert!(
+        pages_of(&reports, "reversed") >= 1,
+        "a test journal has no operator decision to protect: {reports:?}"
+    );
+    assert_eq!(
+        listed_of(&world, id, "failures").await[0]["live"],
+        json!(false),
+        "the failure is reversed"
+    );
+}
+
+#[tokio::test]
+async fn a_known_spender_that_paid_names_the_paid_attempt() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let (id, to, user, first) = prepared_and_stopped(&world, holder, 1).await;
+    let held = user.btc().await;
+    let (txid, block) = final_stranger(&world, &first, Some((&to, AMOUNT)));
+    let raw = raw_tx(&world, &txid, &block);
+    let rewriter = Rewriter::start(&world.pki, world.server.custody_port).await;
+    rewriter.rewrite("/internal/v1/withdrawals", move |body| {
+        let Some(listed) = body["withdrawals"].as_array_mut() else {
+            return;
+        };
+        let Some(withdrawal) = listed.iter_mut().find(|w| w["id"] == id) else {
+            return;
+        };
+        withdrawal["state"] = json!("ambiguous");
+        withdrawal["may_prepare"] = json!(false);
+    });
+    rewriter.rewrite("/internal/v1/watch", move |body| {
+        let Some(listed) = body["withdrawals"].as_array_mut() else {
+            return;
+        };
+        let Some(withdrawal) = listed.iter_mut().find(|w| w["id"] == id) else {
+            return;
+        };
+        withdrawal["state"] = json!("ambiguous");
+        if let Some(attempts) = withdrawal["attempts"].as_array_mut() {
+            attempts.push(json!({
+                "attempt": 2,
+                "kind": "send",
+                "tx": raw.clone(),
+                "txid": txid.clone(),
+                "network_fee": "0",
+                "change": null,
+                "sent": true,
+                "broadcasts": [],
+            }));
+        }
+    });
+    let mut reported = World::custodian(
+        world.pki.client_of(rewriter.port),
+        holder,
+        world.chain.backend().await,
+    );
+    let reports = ticks(&mut reported, 2).await;
+    assert!(
+        pages(&reports).iter().any(|p| {
+            p.cause == "ambiguous"
+                && p.detail.contains("Resolve")
+                && p.detail.contains("paid: true")
+        }),
+        "a known spender that paid is named: {reports:?}"
+    );
+    assert_eq!(world.attempts(id).await.len(), 1, "zero new sends");
+    assert_eq!(user.btc().await, held, "the hold stays");
+}
+
+#[tokio::test]
+async fn unknown_state_reverses_nothing() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let mut service = World::custodian(world.client(), holder, world.chain.backend().await);
+    let (user, _) = world.funded(&mut service).await;
+    let (id, _to) = world.withdraw(&user).await;
+    until_sent(&world, &mut service, id, 0).await;
+    world.chain.mine(6);
+    tick_until(&mut service, "the completion", async || {
+        world.state(id).await.as_deref() == Some("completed")
+    })
+    .await;
+    let held = user.btc().await;
+    let block = listed_of(&world, id, "outcomes").await[0]["block"]["hash"]
+        .as_str()
+        .expect("the completion's block")
+        .to_owned();
+    drop(service);
+    let mut reported = through_report(&world, holder, id, "teleported", false).await;
+    world.chain.replace(&block);
+    let reports = ticks(&mut reported, 2).await;
+    assert!(
+        pages(&reports).iter().all(|p| p.cause != "reversed"),
+        "an unknown state is never reversed: {reports:?}"
+    );
+    assert_eq!(world.state(id).await.as_deref(), Some("completed"));
+    assert_eq!(
+        listed_of(&world, id, "outcomes").await[0]["live"],
+        json!(true),
+        "the completion stays live"
+    );
+    assert_eq!(user.btc().await, held, "the hold stays");
+}
+
+#[tokio::test]
+async fn unknown_state_journals_no_paid_twice() {
+    let world = World::new().await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let (id, _to, _both, next, _other, holder) = both_final(&world, &node).await;
+    drop(next);
+    let mut reported = through_report(&world, holder, id, "teleported", false).await;
+    let reports = ticks(&mut reported, 2).await;
+    assert!(
+        pages(&reports).iter().all(|p| p.cause != "paid_twice"),
+        "an unknown state journals no paid twice: {reports:?}"
+    );
+    assert!(
+        listed_of(&world, id, "outcomes")
+            .await
+            .iter()
+            .all(|o| o["paid_twice"] == false),
+        "no paid-twice record"
+    );
+}
+
+/// No bytes of an ambiguous withdrawal reach the network (plan 1zo, "The rule", 3: from
+/// `ambiguous` only a proved completion, a related failure or both operators end it; both
+/// operators may decide `not_paid` at any moment, so a broadcast then could pay a withdrawal
+/// whose hold has just returned).
+#[tokio::test]
+async fn an_ambiguous_prepared_attempt_is_never_broadcast() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let (id, _to, _user, first) = prepared_and_stopped(&world, holder, 1).await;
+    let txid = first["txid"].as_str().expect("a txid").to_owned();
+    assert!(!world.chain.mempool().contains(&txid), "nothing was sent");
+    let mut reported = through_report(&world, holder, id, "ambiguous", false).await;
+    let reports = ticks(&mut reported, 2).await;
+    assert!(
+        !world.chain.mempool().contains(&txid),
+        "the journaled bytes stay off the network: {reports:?}"
+    );
+    assert!(
+        results(&world.attempts(id).await[0]).is_empty(),
+        "no broadcast is journaled: {reports:?}"
+    );
+    assert_eq!(world.state(id).await.as_deref(), Some("sending"));
+}
+
+#[tokio::test]
+async fn related_final_proof_or_two_keys_ends_ambiguity_once() {
+    ambiguity_decisions();
+    resolution_decisions();
+    a_proved_payment_ends_ambiguity_once().await;
+}
+
+/// The withdrawal kinds a custody service writes when it sends, fails or reverses.
+const SENDS_AND_ENDS: [&str; 5] = [
+    "attempt_authorized",
+    "withdrawal_prepared",
+    "withdrawal_failed",
+    "withdrawal_failure_reversed",
+    "withdrawal_paid_twice",
+];
+
+fn none_failed(reports: &[Report]) {
+    assert!(
+        reports.iter().all(|r| !matches!(r.end, End::Failed { .. })),
+        "no pass fails on the pilot-rules journal: {reports:?}"
+    );
+}
+
+/// The plan 1zo journey on a real pilot-rules journal (plan 1zo test 1): custody reported the
+/// withdrawal failed with its own paid send as the spender, the exchange replays that as
+/// `ambiguous`, the service holds while the send is under finality, then completes it once
+/// the chain proves it: zero new sends, exactly one balance change of the account's, and the
+/// same after the exchange rereads its journal and the service restarts.
+#[tokio::test]
+async fn a_pilot_journal_ends_its_ambiguity_on_the_proved_payment_once() {
+    let mut world = pilot::PilotWorld::new(pilot::Contradiction::PaidSendNamed).await;
+    assert_eq!(
+        world.state().await,
+        "ambiguous",
+        "the exchange replays the contradictory failure as ambiguous"
+    );
+    let mut service = world.service().await;
+    let held = ticks(&mut service, 3).await;
+    none_failed(&held);
+    assert!(
+        pages(&held)
+            .iter()
+            .any(|p| p.cause == "ambiguous" && p.detail.contains("decision Hold")),
+        "the service pages and holds while the send is under finality: {held:?}"
+    );
+    assert!(
+        world.written().await.is_empty(),
+        "nothing is written while the chain proves nothing"
+    );
+    world.chain.mine(6);
+    let reports = tick_until(&mut service, "the proved payment", async || {
+        world.state().await == "completed"
+    })
+    .await;
+    none_failed(&reports);
+    assert!(
+        pages(&reports)
+            .iter()
+            .any(|p| p.cause == "ambiguous" && p.detail.contains("Complete { attempt: 1 }")),
+        "the final send is the decision: {reports:?}"
+    );
+    let written = world.written().await;
+    let kinds = pilot::kinds(&written);
+    assert!(
+        !kinds.iter().any(|k| SENDS_AND_ENDS.contains(&k.as_str())),
+        "zero new sends, failures or reversals: {kinds:?}"
+    );
+    assert_eq!(
+        kinds
+            .iter()
+            .filter(|k| *k == "withdrawal_completed")
+            .count(),
+        1,
+        "one completion: {kinds:?}"
+    );
+    assert_eq!(
+        pilot::balances_of(&written, pilot::ACCOUNT),
+        [json!({
+            "asset": "BTC",
+            "available": (pilot::DEPOSIT - pilot::AMOUNT).to_string(),
+            "book": null,
+            "held": "0",
+            "reserved": "0",
+        })],
+        "exactly one terminal balance change: the hold leaves"
+    );
+    assert_eq!(
+        world.paid_to_owner(),
+        [pilot::AMOUNT],
+        "the owner wallet is paid once"
+    );
+    drop(service);
+    world.restart().await;
+    let mut again = world.service().await;
+    let after = ticks(&mut again, 3).await;
+    none_failed(&after);
+    assert_eq!(pages_of(&after, "ambiguous"), 0, "{after:?}");
+    assert_eq!(world.state().await, "completed");
+    assert_eq!(
+        world.written().await,
+        written,
+        "the journal reread and a new service write nothing"
+    );
+}
+
+/// The race of Codex review 1 on a real pilot-rules journal, every fixture record inside the
+/// verified run so the gate allows a broadcast: the send was prepared and never sent, custody reported it failed naming a transaction that spends none of our coins, the
+/// service holds, both operators decide `not_paid` between passes and the hold returns. The
+/// send's bytes never reach the node: not before the decision, not after it, not after the
+/// exchange rereads its journal and the service restarts; the account's one balance change is
+/// the returned hold.
+#[tokio::test]
+async fn a_pilot_journal_never_broadcasts_an_ambiguous_attempt_the_operators_refund() {
+    let mut world = pilot::PilotWorld::new(pilot::Contradiction::UnsentNamedElsewhere).await;
+    assert_eq!(world.state().await, "ambiguous");
+    world.verify_fixture().await;
+    let mut service = world.service().await;
+    let before = ticks(&mut service, 3).await;
+    none_failed(&before);
+    assert!(
+        pages(&before)
+            .iter()
+            .any(|p| p.cause == "ambiguous" && p.detail.contains("decision Hold")),
+        "{before:?}"
+    );
+    assert!(
+        !world.send_seen(),
+        "nothing is broadcast while ambiguous: {before:?}"
+    );
+    let (status, answer) = world.resolve("not_paid").await;
+    assert_eq!(status, 200, "both operators' resolution is taken: {answer}");
+    assert_eq!(world.state().await, "failed");
+    let after = ticks(&mut service, 3).await;
+    none_failed(&after);
+    assert!(
+        !world.send_seen(),
+        "nothing is broadcast after the refund: {after:?}"
+    );
+    drop(service);
+    world.restart().await;
+    let mut again = world.service().await;
+    let reread = ticks(&mut again, 3).await;
+    none_failed(&reread);
+    assert!(
+        !world.send_seen(),
+        "nothing is broadcast after a restart: {reread:?}"
+    );
+    let written = world.written().await;
+    let kinds = pilot::kinds(&written);
+    assert!(
+        !kinds.iter().any(|k| SENDS_AND_ENDS.contains(&k.as_str())
+            || k == "withdrawal_broadcast"
+            || k == "withdrawal_sent"
+            || k == "withdrawal_completed"),
+        "zero sends: {kinds:?}"
+    );
+    assert_eq!(
+        pilot::balances_of(&written, pilot::ACCOUNT),
+        [json!({
+            "asset": "BTC",
+            "available": pilot::DEPOSIT.to_string(),
+            "book": null,
+            "held": "0",
+            "reserved": "0",
+        })],
+        "exactly one terminal balance change: the hold returns"
+    );
+}
+
+/// The plan 1zo journey on a real pilot-rules journal whose contradictory failure names a
+/// stranger's final spend (plan 1zo test 3): the service pages the operators' decision and
+/// writes nothing, both operators' `not_paid` over the operator listener returns the hold, and
+/// the service neither reverses that failure nor sends again: zero new sends, exactly one
+/// balance change of the account's, and the same after the journal is reread.
+#[tokio::test]
+async fn a_pilot_journal_ends_its_ambiguity_on_two_keys_once() {
+    let mut world = pilot::PilotWorld::new(pilot::Contradiction::StrangersSpend).await;
+    assert_eq!(world.state().await, "ambiguous");
+    let mut service = world.service().await;
+    let waiting = ticks(&mut service, 3).await;
+    none_failed(&waiting);
+    assert!(
+        pages(&waiting)
+            .iter()
+            .any(|p| p.cause == "ambiguous"
+                && p.detail.contains("Resolve { attempt: 1, paid: false }")),
+        "a stranger's spend that pays elsewhere waits for both operators' not_paid: {waiting:?}"
+    );
+    assert!(
+        world.written().await.is_empty(),
+        "nothing is written before the operators decide"
+    );
+    let (status, answer) = world.resolve("not_paid").await;
+    assert_eq!(status, 200, "both operators' resolution is taken: {answer}");
+    assert_eq!(world.state().await, "failed");
+    let after = ticks(&mut service, 3).await;
+    none_failed(&after);
+    assert_eq!(pages_of(&after, "reversed"), 0, "{after:?}");
+    assert_eq!(pages_of(&after, "ambiguous"), 0, "{after:?}");
+    let written = world.written().await;
+    let kinds = pilot::kinds(&written);
+    assert_eq!(
+        kinds.iter().filter(|k| *k == "attempt_resolved").count(),
+        1,
+        "{kinds:?}"
+    );
+    assert!(
+        !kinds
+            .iter()
+            .any(|k| SENDS_AND_ENDS.contains(&k.as_str()) || k == "withdrawal_completed"),
+        "zero new sends, failures, completions or reversals: {kinds:?}"
+    );
+    assert_eq!(
+        pilot::balances_of(&written, pilot::ACCOUNT),
+        [json!({
+            "asset": "BTC",
+            "available": pilot::DEPOSIT.to_string(),
+            "book": null,
+            "held": "0",
+            "reserved": "0",
+        })],
+        "exactly one terminal balance change: the hold returns"
+    );
+    assert!(world.chain.mempool().is_empty(), "nothing was broadcast");
+    drop(service);
+    world.restart().await;
+    let mut again = world.service().await;
+    let reread = ticks(&mut again, 3).await;
+    none_failed(&reread);
+    assert_eq!(pages_of(&reread, "reversed"), 0, "{reread:?}");
+    assert_eq!(world.state().await, "failed");
+    assert_eq!(
+        world.written().await,
+        written,
+        "the journal reread and a new service write nothing"
+    );
+}
+
+#[tokio::test]
+async fn unknown_withdrawal_state_stops_dispatch() {
+    let state = WithdrawalState::parse("teleported");
+    assert_eq!(state, WithdrawalState::Unknown("teleported".to_owned()));
+    assert_eq!(
+        dispatch(&state, &[evidence(1, Status::NotSent)], true),
+        Dispatch::Stop
+    );
+    assert_eq!(
+        WithdrawalState::parse("Ambiguous"),
+        WithdrawalState::Unknown("Ambiguous".to_owned())
+    );
+
+    let world = World::new().await;
+    let holder = Holder::random();
+    let mut service = World::custodian(world.client(), holder, world.chain.backend().await);
+    let (user, _) = world.funded_coins(&mut service, 2).await;
+    let (id, _) = world.withdraw(&user).await;
+    let to = world.chain.miner_address().to_string();
+    let other = user.withdraw_with(&to, AMOUNT, 2).await;
+    let held = user.btc().await;
+    drop(service);
+    let mut faulty = through_report(&world, holder, id, "teleported", true).await;
+    let mut seen = Vec::new();
+    let mut ends = Vec::new();
+    for _ in 0..3 {
+        let reports = faulty.tick().await;
+        seen.extend(pages(&reports));
+        ends.extend(reports.iter().map(|r| r.end.clone()));
+    }
+    assert!(
+        seen.iter()
+            .any(|p| p.cause == "unknown_state" && !p.detail.contains("teleported")),
+        "an unknown state pages without the exchange's word: {seen:?}"
+    );
+    assert!(
+        ends.iter().all(|e| !matches!(
+            e,
+            End::Failed {
+                step: fbx_custody_service::pass::Step::Withdrawals,
+                ..
+            }
+        )),
+        "an unknown state does not end the withdrawals step: {ends:?}"
+    );
+    assert!(
+        world.attempts(id).await.is_empty(),
+        "nothing is planned for an unknown state"
+    );
+    assert!(
+        !world.attempts(other).await.is_empty(),
+        "the pass goes on to the withdrawal after it"
+    );
+    assert_eq!(user.btc().await, held, "both holds stay");
 }

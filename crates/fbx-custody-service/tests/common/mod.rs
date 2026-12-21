@@ -212,6 +212,7 @@ pub struct Server {
     pub custody_port: u16,
     pub public_port: u16,
     pub verifier_port: Option<u16>,
+    pub operator_port: Option<u16>,
     pub keys_url: String,
     pub master: PathBuf,
     pub dir: tempfile::TempDir,
@@ -298,6 +299,39 @@ pub fn s3_settings() -> Vec<(String, String)> {
         ("FBX_ENVIRONMENT".to_owned(), "certification".to_owned()),
         ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
     ]
+}
+
+/// Appends `lines` to the empty journal at `admin_url` through its own `fbx_append`, under a
+/// fixture writer lease that grants the custody lease to `holder` first and is released after.
+async fn append_under_fixture_lease(admin_url: &str, lines: &[String], holder: Holder) {
+    let (client, connection) = tokio_postgres::connect(admin_url, tokio_postgres::NoTls)
+        .await
+        .expect("the journal's database");
+    tokio::spawn(connection);
+    let epoch: i64 = client
+        .query_one("SELECT fbx_acquire('fixture', 60000)", &[])
+        .await
+        .expect("the fixture takes the free writer lease")
+        .get(0);
+    let holder = format!("{:032x}", holder.0);
+    let token: i64 = client
+        .query_one(
+            "SELECT token FROM fbx_custody_lease($1, $2::text::uuid, true)",
+            &[&epoch, &holder],
+        )
+        .await
+        .expect("the fixture grants the custody lease")
+        .get(0);
+    assert_eq!(token, 1, "the fixture's lines carry fence 1");
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    client
+        .execute("SELECT fbx_append($1, $2)", &[&epoch, &lines])
+        .await
+        .expect("the journal takes the fixture's lines");
+    client
+        .execute("SELECT fbx_release($1)", &[&epoch])
+        .await
+        .expect("the fixture gives the writer lease back");
 }
 
 /// Makes a journal database, its writer role and the bucket with `fbx-exchange install`, and
@@ -388,6 +422,30 @@ impl Server {
 
     /// Starts the exchange as [`Server::start`] does, with `overrides` replacing its settings.
     pub async fn start_with(pki: &Pki, overrides: &[(&str, &str)]) -> Self {
+        Self::start_on(pki, overrides, None).await
+    }
+
+    /// Starts the exchange on a journal that already holds `lines`, a pilot-rules journal's
+    /// from its launch, with `overrides` replacing its settings. The lines are appended by the
+    /// journal's own `fbx_append` under a fixture writer lease that also grants the custody lease
+    /// to `holder` at token 1, the fence the lines were written under, and the writer lease is
+    /// released before the exchange starts and replays them, as fbx-exchange's own
+    /// `exchange_on_fixture` does. `FBX_DATA_DIR`, which a pilot-rules journal needs, is the
+    /// server's own directory.
+    pub async fn start_on_journal(
+        pki: &Pki,
+        lines: &[String],
+        holder: Holder,
+        overrides: &[(&str, &str)],
+    ) -> Self {
+        Self::start_on(pki, overrides, Some((lines, holder))).await
+    }
+
+    async fn start_on(
+        pki: &Pki,
+        overrides: &[(&str, &str)],
+        journal: Option<(&[String], Holder)>,
+    ) -> Self {
         let exe = env("FBX_EXCHANGE_EXE");
         let tag = format!("{:016x}", Holder::random().0 >> 64);
         let cleanup = Cleanup {
@@ -401,6 +459,9 @@ impl Server {
         let dir = tempfile::tempdir().expect("a directory");
         let bucket = format!("fbx-custody-{tag}");
         let (admin_url, journal_url) = install(&exe, &tag, dir.path(), &bucket).await;
+        if let Some((lines, holder)) = journal {
+            append_under_fixture_lease(&admin_url, lines, holder).await;
+        }
         let master = owner_file(dir.path(), "master.key", &"ab".repeat(32));
         let tracking = owner_file(dir.path(), "tracking", &format!("{SYNCED}\n"));
         let chronyc = dir.path().join("chronyc");
@@ -442,6 +503,9 @@ impl Server {
             ]
             .map(|(k, v)| (k.to_owned(), v)),
         );
+        if journal.is_some() {
+            settings.push(("FBX_DATA_DIR".to_owned(), path(dir.path())));
+        }
         for (name, value) in overrides {
             settings.retain(|(k, _)| k != name);
             settings.push(((*name).to_owned(), (*value).to_owned()));
@@ -452,6 +516,7 @@ impl Server {
             custody_port: ports.custody,
             public_port: ports.public,
             verifier_port: ports.verifier,
+            operator_port: ports.operator,
             keys_url: keys,
             master,
             dir,
@@ -496,6 +561,7 @@ impl Server {
         self.custody_port = ports.custody;
         self.public_port = ports.public;
         self.verifier_port = ports.verifier;
+        self.operator_port = ports.operator;
     }
 
     /// Gives `user`'s key the withdraw permission from 127.0.0.1 in the exchange's key store, the
@@ -722,6 +788,7 @@ pub struct Ports {
     pub custody: u16,
     pub public: u16,
     pub verifier: Option<u16>,
+    pub operator: Option<u16>,
 }
 
 /// Starts the exchange with exactly `settings` and waits for its listeners.
@@ -735,10 +802,14 @@ async fn spawn(exe: &str, settings: &[(String, String)]) -> (Child, Ports) {
         .spawn()
         .expect("fbx-exchange starts");
     let verifier = settings.iter().any(|(k, _)| k == "FBX_VERIFIER_LISTEN");
+    let operator = settings.iter().any(|(k, _)| k == "FBX_OPERATOR_LISTEN");
     let mut lines = tokio::io::BufReader::new(child.stdout.take().expect("stdout")).lines();
-    let ports = tokio::time::timeout(Duration::from_mins(1), announced(&mut lines, verifier))
-        .await
-        .expect("fbx-exchange announces its listeners within 60 s");
+    let ports = tokio::time::timeout(
+        Duration::from_mins(1),
+        announced(&mut lines, verifier, operator),
+    )
+    .await
+    .expect("fbx-exchange announces its listeners within 60 s");
     let Some(ports) = ports else {
         let mut stderr = String::new();
         child
@@ -754,13 +825,15 @@ async fn spawn(exe: &str, settings: &[(String, String)]) -> (Child, Ports) {
     (child, ports)
 }
 
-/// The custody and public listeners' ports, and the verifier's when `verifier`, from the
-/// exchange's `listening` lines, or `None` if its standard output ends first.
+/// The custody and public listeners' ports, the verifier's when `verifier` and the operators'
+/// when `operator`, from the exchange's `listening` lines, or `None` if its standard output ends
+/// first.
 async fn announced(
     lines: &mut tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
     verifier: bool,
+    operator: bool,
 ) -> Option<Ports> {
-    let (mut public, mut custody, mut verifying) = (None, None, None);
+    let (mut public, mut custody, mut verifying, mut operating) = (None, None, None, None);
     while let Some(line) = lines.next_line().await.expect("stdout") {
         let port = |address: &str| {
             address
@@ -777,13 +850,18 @@ async fn announced(
         if let Some(address) = line.strip_prefix("listening FBX_VERIFIER_LISTEN ") {
             verifying = Some(port(address));
         }
+        if let Some(address) = line.strip_prefix("listening FBX_OPERATOR_LISTEN ") {
+            operating = Some(port(address));
+        }
         if let (Some(custody), Some(public)) = (custody, public)
             && (verifying.is_some() || !verifier)
+            && (operating.is_some() || !operator)
         {
             return Some(Ports {
                 custody,
                 public,
                 verifier: verifying,
+                operator: operating,
             });
         }
     }
@@ -1193,5 +1271,120 @@ impl Loser {
     /// The answers lost so far.
     pub fn lost(&self) -> usize {
         self.lost.load(Ordering::SeqCst)
+    }
+}
+
+type Rewrite = dyn Fn(&mut serde_json::Value) + Send + Sync;
+type Rules = Vec<(String, Arc<Rewrite>)>;
+
+/// A pass-through HTTP proxy in front of the exchange's custody listener that rewrites the JSON
+/// of the answer to each chosen path, as a faulty custody report does (plan 1zo).
+pub struct Rewriter {
+    pub port: u16,
+    rules: Arc<std::sync::Mutex<Rules>>,
+}
+
+impl Rewriter {
+    pub async fn start(pki: &Pki, exchange: u16) -> Self {
+        let (cert, key) = pki.server.der();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .expect("a server config");
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let mut store = rustls::RootCertStore::empty();
+        for root in roots(&pki.server_ca.pem) {
+            store.add(root).expect("a root");
+        }
+        let (cert, key) = pki.client.der();
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .with_root_certificates(store)
+        .with_client_auth_cert(vec![cert], key)
+        .expect("a client identity");
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .tls_backend_preconfigured(tls)
+            .build()
+            .expect("a client");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a port");
+        let port = listener.local_addr().expect("an address").port();
+        let rules: Arc<std::sync::Mutex<Rules>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = Arc::clone(&rules);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                let http = http.clone();
+                let kept = Arc::clone(&kept);
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let Some(request) = request_of(&mut tls).await else {
+                        return;
+                    };
+                    let answer = http
+                        .request(
+                            reqwest::Method::from_bytes(request.method.as_bytes())
+                                .expect("a method"),
+                            format!("https://localhost:{exchange}{}", request.target),
+                        )
+                        .header("content-type", "application/json")
+                        .body(request.body)
+                        .send()
+                        .await
+                        .expect("the exchange answers");
+                    let status = answer.status();
+                    let mut bytes = answer
+                        .bytes()
+                        .await
+                        .expect("the exchange's answer")
+                        .to_vec();
+                    let path = request.target.split('?').next().unwrap_or_default();
+                    if let Ok(mut value) = serde_json::from_slice(&bytes) {
+                        for (wanted, rewrite) in kept.lock().expect("the rewrite rules").iter() {
+                            if wanted == path {
+                                rewrite(&mut value);
+                            }
+                        }
+                        bytes = serde_json::to_vec(&value).expect("JSON");
+                    }
+                    let head = format!(
+                        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        status.as_u16(),
+                        status.canonical_reason().unwrap_or("Status"),
+                        bytes.len()
+                    );
+                    if tls.write_all(head.as_bytes()).await.is_ok()
+                        && tls.write_all(&bytes).await.is_ok()
+                    {
+                        let _ = tls.shutdown().await;
+                    }
+                });
+            }
+        });
+        Self { port, rules }
+    }
+
+    /// Rewrites the JSON answer to `path` with `rewrite`, in the order added.
+    pub fn rewrite(
+        &self,
+        path: &str,
+        rewrite: impl Fn(&mut serde_json::Value) + Send + Sync + 'static,
+    ) {
+        let rewrite: Arc<Rewrite> = Arc::new(rewrite);
+        self.rules
+            .lock()
+            .expect("the rewrite rules")
+            .push((path.to_owned(), rewrite));
     }
 }
