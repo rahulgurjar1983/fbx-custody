@@ -9,6 +9,8 @@ mod common;
 #[path = "../../fbx-custody-node/tests/common/mod.rs"]
 mod chain;
 
+mod pilot;
+
 use std::time::Duration;
 
 use chain::Chain;
@@ -3555,6 +3557,173 @@ async fn related_final_proof_or_two_keys_ends_ambiguity_once() {
     ambiguity_decisions();
     resolution_decisions();
     a_proved_payment_ends_ambiguity_once().await;
+}
+
+/// The withdrawal kinds a custody service writes when it sends, fails or reverses.
+const SENDS_AND_ENDS: [&str; 5] = [
+    "attempt_authorized",
+    "withdrawal_prepared",
+    "withdrawal_failed",
+    "withdrawal_failure_reversed",
+    "withdrawal_paid_twice",
+];
+
+fn none_failed(reports: &[Report]) {
+    assert!(
+        reports.iter().all(|r| !matches!(r.end, End::Failed { .. })),
+        "no pass fails on the pilot-rules journal: {reports:?}"
+    );
+}
+
+/// The plan 1zo journey on a real pilot-rules journal (plan 1zo test 1): custody reported the
+/// withdrawal failed with its own paid send as the spender, the exchange replays that as
+/// `ambiguous`, the service holds while the send is under finality, then completes it once
+/// the chain proves it: zero new sends, exactly one balance change of the account's, and the
+/// same after the exchange rereads its journal and the service restarts.
+#[tokio::test]
+async fn a_pilot_journal_ends_its_ambiguity_on_the_proved_payment_once() {
+    let mut world = pilot::PilotWorld::new(pilot::Contradiction::PaidSendNamed).await;
+    assert_eq!(
+        world.state().await,
+        "ambiguous",
+        "the exchange replays the contradictory failure as ambiguous"
+    );
+    let mut service = world.service().await;
+    let held = ticks(&mut service, 3).await;
+    none_failed(&held);
+    assert!(
+        pages(&held)
+            .iter()
+            .any(|p| p.cause == "ambiguous" && p.detail.contains("decision Hold")),
+        "the service pages and holds while the send is under finality: {held:?}"
+    );
+    assert!(
+        world.written().await.is_empty(),
+        "nothing is written while the chain proves nothing"
+    );
+    world.chain.mine(6);
+    let reports = tick_until(&mut service, "the proved payment", async || {
+        world.state().await == "completed"
+    })
+    .await;
+    none_failed(&reports);
+    assert!(
+        pages(&reports)
+            .iter()
+            .any(|p| p.cause == "ambiguous" && p.detail.contains("Complete { attempt: 1 }")),
+        "the final send is the decision: {reports:?}"
+    );
+    let written = world.written().await;
+    let kinds = pilot::kinds(&written);
+    assert!(
+        !kinds.iter().any(|k| SENDS_AND_ENDS.contains(&k.as_str())),
+        "zero new sends, failures or reversals: {kinds:?}"
+    );
+    assert_eq!(
+        kinds
+            .iter()
+            .filter(|k| *k == "withdrawal_completed")
+            .count(),
+        1,
+        "one completion: {kinds:?}"
+    );
+    assert_eq!(
+        pilot::balances_of(&written, pilot::ACCOUNT),
+        [json!({
+            "asset": "BTC",
+            "available": (pilot::DEPOSIT - pilot::AMOUNT).to_string(),
+            "book": null,
+            "held": "0",
+            "reserved": "0",
+        })],
+        "exactly one terminal balance change: the hold leaves"
+    );
+    assert_eq!(
+        world.paid_to_owner(),
+        [pilot::AMOUNT],
+        "the owner wallet is paid once"
+    );
+    drop(service);
+    world.restart().await;
+    let mut again = world.service().await;
+    let after = ticks(&mut again, 3).await;
+    none_failed(&after);
+    assert_eq!(pages_of(&after, "ambiguous"), 0, "{after:?}");
+    assert_eq!(world.state().await, "completed");
+    assert_eq!(
+        world.written().await,
+        written,
+        "the journal reread and a new service write nothing"
+    );
+}
+
+/// The plan 1zo journey on a real pilot-rules journal whose contradictory failure names a
+/// stranger's final spend (plan 1zo test 3): the service pages the operators' decision and
+/// writes nothing, both operators' `not_paid` over the operator listener returns the hold, and
+/// the service neither reverses that failure nor sends again: zero new sends, exactly one
+/// balance change of the account's, and the same after the journal is reread.
+#[tokio::test]
+async fn a_pilot_journal_ends_its_ambiguity_on_two_keys_once() {
+    let mut world = pilot::PilotWorld::new(pilot::Contradiction::StrangersSpend).await;
+    assert_eq!(world.state().await, "ambiguous");
+    let mut service = world.service().await;
+    let waiting = ticks(&mut service, 3).await;
+    none_failed(&waiting);
+    assert!(
+        pages(&waiting)
+            .iter()
+            .any(|p| p.cause == "ambiguous"
+                && p.detail.contains("Resolve { attempt: 1, paid: false }")),
+        "a stranger's spend that pays elsewhere waits for both operators' not_paid: {waiting:?}"
+    );
+    assert!(
+        world.written().await.is_empty(),
+        "nothing is written before the operators decide"
+    );
+    let (status, answer) = world.resolve("not_paid").await;
+    assert_eq!(status, 200, "both operators' resolution is taken: {answer}");
+    assert_eq!(world.state().await, "failed");
+    let after = ticks(&mut service, 3).await;
+    none_failed(&after);
+    assert_eq!(pages_of(&after, "reversed"), 0, "{after:?}");
+    assert_eq!(pages_of(&after, "ambiguous"), 0, "{after:?}");
+    let written = world.written().await;
+    let kinds = pilot::kinds(&written);
+    assert_eq!(
+        kinds.iter().filter(|k| *k == "attempt_resolved").count(),
+        1,
+        "{kinds:?}"
+    );
+    assert!(
+        !kinds
+            .iter()
+            .any(|k| SENDS_AND_ENDS.contains(&k.as_str()) || k == "withdrawal_completed"),
+        "zero new sends, failures, completions or reversals: {kinds:?}"
+    );
+    assert_eq!(
+        pilot::balances_of(&written, pilot::ACCOUNT),
+        [json!({
+            "asset": "BTC",
+            "available": pilot::DEPOSIT.to_string(),
+            "book": null,
+            "held": "0",
+            "reserved": "0",
+        })],
+        "exactly one terminal balance change: the hold returns"
+    );
+    assert!(world.chain.mempool().is_empty(), "nothing was broadcast");
+    drop(service);
+    world.restart().await;
+    let mut again = world.service().await;
+    let reread = ticks(&mut again, 3).await;
+    none_failed(&reread);
+    assert_eq!(pages_of(&reread, "reversed"), 0, "{reread:?}");
+    assert_eq!(world.state().await, "failed");
+    assert_eq!(
+        world.written().await,
+        written,
+        "the journal reread and a new service write nothing"
+    );
 }
 
 #[tokio::test]
