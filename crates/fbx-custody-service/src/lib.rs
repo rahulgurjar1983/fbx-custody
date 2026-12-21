@@ -513,6 +513,10 @@ pub struct AssetLimits {
     pub ceiling: String,
     /// The most one account may withdraw per UTC day.
     pub day: Option<String>,
+    /// The most one account's credited deposits may come to per UTC day: a pilot-rules journal's
+    /// limits name it for every asset, any other journal's for none (plan 1zs section 3.2).
+    #[serde(default)]
+    pub deposit_day: Option<String>,
     /// The most every account together may withdraw per UTC day.
     pub exchange_day: Option<String>,
     /// The cap on the asset's net deposits.
@@ -1059,6 +1063,11 @@ pub struct Watched {
     pub failures: Vec<Failure>,
     /// Both operators' resolutions, live or ended (plan 1zo, "The rule", 3).
     pub resolutions: Vec<Resolution>,
+    /// The address and amount, in satoshis, its send pays, from its first `send`
+    /// authorization: only a pilot-rules journal's `watch` names authorizations (plan 1zr
+    /// section 2), and `withdrawals` lists no `ambiguous` withdrawal, so this is where the
+    /// service learns what an ambiguous one pays.
+    pub pays: Option<(Address, u64)>,
 }
 
 /// One `attempt_resolved` of a withdrawal, as `watch`'s `resolutions` names it (spec 1o,
@@ -1360,6 +1369,31 @@ struct ResolutionBody {
 }
 
 #[derive(Deserialize)]
+struct AuthorizationBody {
+    kind: String,
+    destination: String,
+    amount: String,
+}
+
+/// What the first `send` authorization among `authorizations` pays: its destination and
+/// amount.
+fn send_terms(
+    authorizations: Option<&[AuthorizationBody]>,
+) -> Result<Option<(Address, u64)>, CallError> {
+    authorizations
+        .into_iter()
+        .flatten()
+        .find(|a| a.kind == "send")
+        .map(|a| {
+            Ok((
+                Address::new(a.destination.clone()),
+                sats("an authorization's amount", &a.amount)?,
+            ))
+        })
+        .transpose()
+}
+
+#[derive(Deserialize)]
 struct WatchedBody {
     id: u64,
     state: String,
@@ -1369,7 +1403,7 @@ struct WatchedBody {
     #[serde(default)]
     resolutions: Vec<ResolutionBody>,
     #[serde(default)]
-    authorizations: Option<serde_json::Value>,
+    authorizations: Option<Vec<AuthorizationBody>>,
 }
 
 impl From<BlockBody> for BlockRef {
@@ -1620,9 +1654,11 @@ impl Exchange {
                 .withdrawals
                 .into_iter()
                 .map(|w| {
+                    let pays = send_terms(w.authorizations.as_deref())?;
                     Ok(Watched {
                         id: w.id,
                         state: WithdrawalState::parse(&w.state),
+                        pays,
                         attempts: attempts(w.attempts)?,
                         outcomes: w
                             .outcomes

@@ -836,7 +836,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             Ok(watch) => watch,
             Err(e) => return Err(self.exchange_failed(Step::Reads, &e)),
         };
-        let listed = match self
+        let mut listed = match self
             .exchange
             .withdrawals(&self.rail.id, self.lease.bound())
             .await
@@ -844,6 +844,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             Ok(listed) => listed,
             Err(e) => return Err(self.exchange_failed(Step::Reads, &e)),
         };
+        self.with_ambiguous(&watch, &mut listed);
         let cursor = match self
             .exchange
             .cursors(&self.rail.id, self.lease.bound())
@@ -867,6 +868,38 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         self.withdrawals(&listed).await?;
         self.paid_twice(&watch).await?;
         self.pending().await
+    }
+
+    /// Adds to `listed` each `ambiguous` withdrawal `watch` shows, which `withdrawals` never
+    /// lists (it lists only what takes a new attempt), with what its send authorization pays and
+    /// its journaled attempts, so that the withdrawals step watches it (plan 1zo, "The rule", 3).
+    /// One with no send authorization pages and stays out: nothing is decided for it.
+    fn with_ambiguous(&mut self, watch: &Watch, listed: &mut Vec<Withdrawal>) {
+        for watched in &watch.withdrawals {
+            if watched.state != WithdrawalState::Ambiguous
+                || listed.iter().any(|w| w.id == watched.id)
+            {
+                continue;
+            }
+            let Some((to, amount)) = watched.pays.clone() else {
+                self.page(
+                    "ambiguous",
+                    format!(
+                        "withdrawal {}: ambiguous with no send authorization in watch; the hold stays and nothing is decided",
+                        watched.id
+                    ),
+                );
+                continue;
+            };
+            listed.push(Withdrawal {
+                id: watched.id,
+                to,
+                amount,
+                state: WithdrawalState::Ambiguous,
+                may_prepare: false,
+                attempts: watched.attempts.clone(),
+            });
+        }
     }
 
     /// Whether `identity` is the rail's own change: a receive of the house address from a
