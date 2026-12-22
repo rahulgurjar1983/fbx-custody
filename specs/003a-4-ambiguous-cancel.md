@@ -185,26 +185,27 @@ built, and custody writes no recovery preparation. A mined signature of an unpre
 then a spender unknown to the journal: its withdrawal pages `stranger_spend` or `paid`, and the
 hold stays, which is safe.
 
-## 7b. Found while building: the exchange does not serve after a restart on a refunded ambiguous withdrawal
+## 7b. Found while building: S1's restart outran the rig's 30 s (a rig defect, fixed in the rig)
 
-Measured on server 2, 2026-12-23, pinned exchange `483ea5ac`, test S1 and four probes in its
-shape (each a fresh pilot-rules journal from `Contradiction::UnsentNamedElsewhere`):
+S1 first failed at its restart: the exchange did not answer `GET /internal/v1/journal` within the
+30 s `until_serving` gives it. A first reading blamed the exchange. fbx-exchange issue #484 and a
+measurement on S1 itself show the cause is the rig. Measured on server 2, 2026-12-23, pinned
+`483ea5ac`, S1 before the fix: the journal held 49,000 `seal_skipped` records out of 49,024 when
+the exchange restarted. The listeners were announced at 0.10 s, the `start:` line came at 32.7 s
+and the first 200 at 34.1 s, about 1,500 records a second of replay from the launch in a debug
+build. The pilot world's launch was 26 h back, because `owner_wallet_added` needs `active_at` at
+least 24 h after the record (`INVENTORY_DELAY`, "wallet activation is less than 24 hours after
+addition") and a pilot withdrawal must pay an active owner wallet. At 1 s seals the writer
+journals one `seal_skipped` for every second since the launch. No test needs a younger journal
+or a shortcut around the delay, and none exists (`owner_wallet_confirmed` only lifts a
+suspension).
 
-| Journal when the exchange restarts | Serves the custody listener within 30 s |
-|---|---|
-| fixture, then a verified-run checkpoint | yes |
-| plus the cancel's authorization and preparation | yes |
-| plus the cancel's `withdrawal_broadcast` | yes |
-| plus 6 blocks and the `withdrawal_failed` naming our final cancel (the hold returned) | **no** |
-| (S4) a completion from `ambiguous` instead | yes |
-
-The restarted exchange prints `start: from the launch, 0 passed over; compressed snapshots off`
-and `snapshots: pruned off`, so its replay of the journal finishes, and then its command loop
-never answers `GET /internal/v1/journal` (every call abandoned at its bound for 30 s; the process
-does not exit). Without the restart, the same exchange serves on and S1's every other assertion
-holds. This is fbx-exchange's (plan 1zzc PR C: replay or the start after a failure that relates
-from `ambiguous`), so nothing here works around it: S1 stays red at its restart until the
-exchange is fixed, and G5 condition 3 (the rehearsal on the pinned pair) is not met.
+**Fix, in the rig only.** No bound is widened and nothing is retried. The pilot world runs at
+`FBX_SEAL_INTERVAL_MS=5000`, as fbx-exchange's own mainnet page check runs a journal launched
+more than a day back (`check/page_e2e.py`, `MAINNET_SEAL_INTERVAL_MS = "5000"`,
+`MAINNET_HOURS_BACK = 29`). Its launch moves from 26 h to 24 h 56 min back, the 24 h delay plus a
+minute's margin before the authorization 40 minutes ago. Each second of launch age now costs a
+fifth of a record.
 
 ## 8. Prove-on
 
