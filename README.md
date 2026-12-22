@@ -164,8 +164,9 @@ timer and only while the shared lease state holds the lease, so two lines are at
   tests/withdrawals.rs tests/reconciliation.rs tests/pilot_wallet.rs`: `PASS`; then
   `check/exchange.sh stop`.
 - Verify: `python3 check/test_hooks.py`: `PASS`. The stop point the tests end a pass with
-  (`Service::stop_after`) and the clock they move by hand (`TestClock`) build only in the dev
-  profile with the feature `test-util`; a release build with that feature has neither.
+  (`Service::stop_after`), the clock they move by hand (`TestClock`) and the manual adapter's
+  device emulator (`NodeEmulator`) build only in the dev profile with the feature `test-util`; a
+  release build with that feature has none of them.
 
 ## The pilot's certificates (fbx-exchange plan 1zb, check C.5)
 
@@ -183,6 +184,24 @@ listed, refuses the operator leaf and a client leaf of the server CA.
   fbx-custody-service --test pilot_certs --locked > test.log 2>&1 && python3
   check/test_inventory.py test.log --require tests/pilot_certs.rs`: `PASS`; then
   `check/exchange.sh stop`.
+
+## The manual adapter (spec 5)
+
+`fbx-custody-manual` holds the custody lease while the owner signs on a device: a renewal every
+10 s of its clock from the grant, whatever the device or the terminal is doing, and any renewal
+refused, failed, late or with another token ends the session with every signature not yet
+journaled dropped. It asks the device only once its `attempt_authorized` is inside the verified
+run and at most 50 minutes after it, checks the signed bytes against the authorized terms, posts
+them with `prepared`, and broadcasts only the journal's bytes once the preparation is inside the
+verified run. It writes no file and prints no signature. `fbx-custody-manual reach` takes the
+lease over mutual TLS and prints `rail_state` and `verified_run`: run on the owner's host against
+the pilot's listener, it is the route's proof. The only signer in this slice is a device emulator
+over our node's wallet, in a debug build with the feature `test-util`; the hardware signer is
+slice 19.
+
+- Verify: `eval "$(check/exchange.sh)"` and `eval "$(check/bitcoind.sh)"`, then `cargo test -p
+  fbx-custody-manual --locked > test.log 2>&1 && python3 check/test_inventory.py test.log
+  --require tests/session.rs`: `PASS`; then `check/exchange.sh stop`.
 
 ## URLs never print (spec 4)
 

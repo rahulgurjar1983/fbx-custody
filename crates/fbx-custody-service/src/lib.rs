@@ -15,7 +15,8 @@ use std::time::Duration;
 pub mod pass;
 
 use fbx_custody_api::{
-    AccountId, Address, AttemptKind, BlockRef, Broadcast, Deposit, Pending, Signed, Spender, Status,
+    AccountId, Address, AttemptKind, BlockRef, Broadcast, Deposit, Pending, Reserved, Signed,
+    Spender, Status, Terms,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -261,8 +262,34 @@ fn two_hosts(name: &str, list: &[reqwest::Url]) -> Result<(), Refused> {
     Ok(())
 }
 
-impl Settings {
-    /// Reads and checks every setting that needs no answer from the exchange.
+/// The custody listener's settings alone: the journal served, its URL, the roots trusted for it
+/// and the client identity. The service reads them with its own; the manual adapter (spec 5)
+/// reads only these.
+pub struct Listener {
+    /// The launch hash of the one journal served, 64 lower-case hex digits.
+    pub journal: String,
+    /// The exchange's custody listener, `https` only.
+    pub internal_url: reqwest::Url,
+    /// The only roots trusted for that URL.
+    pub ca: Vec<CertificateDer<'static>>,
+    /// The client certificate `custody_ca` issued.
+    pub cert: CertificateDer<'static>,
+    /// Its key.
+    pub key: PrivateKeyDer<'static>,
+}
+
+impl fmt::Debug for Listener {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Listener")
+            .field("journal", &self.journal)
+            .field("internal_url", &host_only(&self.internal_url))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Listener {
+    /// Reads and checks `FBX_CUSTODY_JOURNAL`, `FBX_CUSTODY_INTERNAL_URL`, `FBX_CUSTODY_CA`,
+    /// `FBX_CUSTODY_CERT` and `FBX_CUSTODY_KEY` (spec 3a-3 section 3).
     ///
     /// # Errors
     /// A missing or empty setting, or one section 3 refuses, named.
@@ -308,6 +335,29 @@ impl Settings {
         let cert = certs.remove(0);
         let key = PrivateKeyDer::from_pem_slice(&read_file("FBX_CUSTODY_KEY", &key_path, true)?)
             .map_err(|e| Refused::new("FBX_CUSTODY_KEY", format!("not a PEM private key: {e}")))?;
+        Ok(Self {
+            journal,
+            internal_url,
+            ca,
+            cert,
+            key,
+        })
+    }
+}
+
+impl Settings {
+    /// Reads and checks every setting that needs no answer from the exchange.
+    ///
+    /// # Errors
+    /// A missing or empty setting, or one section 3 refuses, named.
+    pub fn from_env() -> Result<Self, Refused> {
+        let Listener {
+            journal,
+            internal_url,
+            ca,
+            cert,
+            key,
+        } = Listener::from_env()?;
         let rails: Vec<String> = required("FBX_CUSTODY_RAILS")?
             .split(',')
             .map(|rail| rail.trim().to_owned())
@@ -2211,6 +2261,111 @@ impl Exchange {
             .written()?,
             difference,
         ))
+    }
+}
+
+/// An `authorize` answer: the `attempt_authorized` record and the fence it was journaled under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Authorized {
+    /// The record and whether this call wrote it.
+    pub written: Written,
+    /// The lease token the record carries as its fence.
+    pub fence: u64,
+}
+
+#[derive(Deserialize)]
+struct AuthorizedBody {
+    position: PositionBody,
+    first: bool,
+    fence: u64,
+}
+
+/// A rail's state, as `rail_state` answers it (spec 1o section 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RailState {
+    /// The causes of the rail's pause, in journal order; empty when it is not paused.
+    pub paused: Vec<String>,
+    /// Whether the rail is closing.
+    pub closing: bool,
+    /// Whether the rail is in funding stop.
+    pub funding_stop: bool,
+    /// The rail's first journaled house address, if it has one.
+    pub house: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PauseBody {
+    cause: String,
+}
+
+#[derive(Deserialize)]
+struct HouseBody {
+    address: String,
+}
+
+#[derive(Deserialize)]
+struct RailStateBody {
+    paused: Vec<PauseBody>,
+    closing: bool,
+    funding_stop: bool,
+    house: Option<HouseBody>,
+}
+
+impl Exchange {
+    /// `POST authorize`: the exact terms of attempt `terms.attempt` of withdrawal `id`, before any
+    /// signature exists (spec 1o section 3; plan 1zs section 2.2).
+    ///
+    /// # Errors
+    /// As [`Exchange::address`].
+    pub async fn authorize(
+        &self,
+        fenced: Fenced,
+        id: u64,
+        terms: &Terms,
+        bound: Duration,
+    ) -> Result<Authorized, CallError> {
+        let Reserved::Outpoints(coins) = &terms.reserved;
+        let inputs: Vec<serde_json::Value> = coins
+            .iter()
+            .map(|c| serde_json::json!({"txid": c.txid, "vout": c.vout}))
+            .collect();
+        let body = serde_json::json!({
+            "id": id,
+            "attempt": terms.attempt,
+            "kind": kind_name(terms.kind),
+            "destination": terms.to.as_str(),
+            "amount": terms.amount.to_string(),
+            "inputs_or_nonce": inputs,
+        });
+        let body: AuthorizedBody = decode(
+            self.write("/internal/v1/authorize", fenced, body, bound)
+                .await?,
+        )?;
+        Ok(Authorized {
+            written: WrittenBody {
+                position: body.position,
+                first: body.first,
+            }
+            .written()?,
+            fence: body.fence,
+        })
+    }
+
+    /// `GET rail_state?rail=`.
+    ///
+    /// # Errors
+    /// As [`Exchange::address_requests`].
+    pub async fn rail_state(&self, rail: &str, bound: Duration) -> Result<RailState, CallError> {
+        let body: RailStateBody = decode(
+            self.read_rail("/internal/v1/rail_state", rail, bound)
+                .await?,
+        )?;
+        Ok(RailState {
+            paused: body.paused.into_iter().map(|p| p.cause).collect(),
+            closing: body.closing,
+            funding_stop: body.funding_stop,
+            house: body.house.map(|h| h.address),
+        })
     }
 }
 
