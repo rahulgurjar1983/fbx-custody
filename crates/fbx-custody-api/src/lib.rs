@@ -370,6 +370,21 @@ pub enum Broadcast {
     Unknown,
 }
 
+/// Whether the network's policy takes a signed attempt now, asked without handing it over (spec
+/// 3a-4: Bitcoin Core's `testmempoolaccept`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Acceptance {
+    /// The node would take it into its mempool.
+    Accepted,
+    /// The node would not, in its own words.
+    Refused {
+        /// The node's short reason, such as `insufficient fee`, `dust` or `missing-inputs`.
+        reason: String,
+        /// The node's whole explanation, with its numbers.
+        details: String,
+    },
+}
+
 /// A transaction that spends one of an attempt's coins, or a coin its coins came from.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Spender {
@@ -505,6 +520,22 @@ pub trait CustodyWrite: Custody {
 
     /// Makes the backend's coin locks exactly `live`.
     fn relock(&self, live: &[Outpoint]) -> impl Future<Output = Result<(), CustodyError>> + Send;
+
+    /// Whether the network would take `signed` now, without handing it over: every replacement,
+    /// dust and input rule of the node's own policy (spec 3a-4).
+    fn test_accept(
+        &self,
+        signed: &Signed,
+    ) -> impl Future<Output = Result<Acceptance, CustodyError>> + Send;
+
+    /// The fee, in base units, of the cancel [`Self::sign`] signs over `coins` coins replacing
+    /// `replaces`: what a send or a bump must leave under the fee cap (spec 3a-4, the cancel
+    /// reserve).
+    ///
+    /// # Errors
+    ///
+    /// [`CustodyError::Decode`] when the fee does not fit.
+    fn cancel_reserve(&self, coins: usize, replaces: &[Signed]) -> Result<u64, CustodyError>;
 
     /// Hands a signed attempt to the network.
     fn broadcast(

@@ -9,8 +9,8 @@ use std::fmt;
 use std::time::Duration;
 
 use fbx_custody_api::{
-    Address, AttemptKind, BlockRef, Broadcast, Cursor, CustodyError, CustodyWrite, Identity,
-    Outpoint, Pending, Reserved, Signed, Status, Terms, Tip,
+    Acceptance, Address, AttemptKind, BlockRef, Broadcast, Cursor, CustodyError, CustodyWrite,
+    Identity, Outpoint, Pending, Reserved, Signed, Status, Terms, Tip,
 };
 
 use crate::{
@@ -1205,12 +1205,13 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         Ok(())
     }
 
-    /// An `ambiguous` withdrawal (plan 1zo, "The rule", 3): page, keep the hold, and take only a
-    /// completion of a final prepared send or bump, or a failure whose whole proof relates. No
-    /// attempt is broadcast or rebroadcast: both operators may decide `not_paid` at any moment,
-    /// and bytes sent after it would pay a withdrawal whose hold has returned (Codex review 1,
-    /// P1). Anything else waits for the chain or for both operators, and the manual adapter's
-    /// [`crate::Dispatch`] says which.
+    /// An `ambiguous` withdrawal (plan 1zo, "The rule", 3; plan 1zzc section 5): page, keep the
+    /// hold, and take only a completion of a final prepared send or bump, or a failure whose
+    /// whole proof relates. While a send or bump of it can still be mined and none is in a
+    /// block, the service cancels them all to the house and reports the failure naming the
+    /// cancel once it is final ([`Self::cancel_ambiguous`]). No bytes but a cancel's are ever
+    /// broadcast. A stranger's final spend pages `stranger_spend` and the hold stays (plan 1zzc
+    /// section 11): both operators' `not_paid` is refused.
     async fn ambiguous(
         &mut self,
         withdrawal: &Withdrawal,
@@ -1255,7 +1256,21 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                 self.complete(withdrawal.id, attempt, signed, status).await
             }
             Dispatch::Fail { proof } => self.fail_proof(withdrawal.id, &proof, mine).await,
-            Dispatch::Hold | Dispatch::Resolve { .. } => Ok(()),
+            Dispatch::Resolve {
+                attempt,
+                paid: false,
+            } => {
+                self.page(
+                    "stranger_spend",
+                    format!(
+                        "withdrawal {}: a transaction unknown to the journal finally spent a coin of attempt {attempt} and pays elsewhere; a key may have leaked. The hold stays ambiguous, and both operators' not_paid is refused",
+                        withdrawal.id
+                    ),
+                );
+                Ok(())
+            }
+            Dispatch::Resolve { paid: true, .. } => Ok(()),
+            Dispatch::Hold => self.cancel_ambiguous(withdrawal, mine, watch).await,
             Dispatch::Stop | Dispatch::Proceed => Err(self.refuse(
                 "ambiguous",
                 format!(
@@ -1264,6 +1279,282 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                 ),
             )),
         }
+    }
+
+    /// Plan 1zzc section 5, steps 3 to 5, for an `ambiguous` withdrawal whose sends and bumps are
+    /// not all dead: a live cancel of ours goes out again while it is not sent and is otherwise
+    /// waited for; a send or bump in a block is waited for, since only a reorganisation could
+    /// undo it; otherwise one cancel over every coin of every live send and bump, prepared or
+    /// only authorized, is signed under the fee cap and asked of the node's `testmempoolaccept`,
+    /// and only then authorized, prepared and broadcast inside the verified run. A cancel the
+    /// backend will not sign or the node will not take pages `cancel_blocked` with its numbers
+    /// and writes nothing. `sent` is never written: the writer takes it only from `sending`.
+    async fn cancel_ambiguous(
+        &mut self,
+        withdrawal: &Withdrawal,
+        mine: &[&(u64, &Attempt, Signed, Status)],
+        watch: &Watch,
+    ) -> Result<(), End> {
+        let id = withdrawal.id;
+        let open = |s: &Status| !matches!(s, Status::Final { .. } | Status::Dead { .. });
+        if let Some((_, attempt, signed, status)) = mine
+            .iter()
+            .copied()
+            .find(|(_, a, _, s)| a.kind == AttemptKind::Cancel && open(s))
+        {
+            if matches!(status, Status::NotSent) {
+                self.broadcast(id, attempt, signed).await?;
+            }
+            return Ok(());
+        }
+        let live: Vec<&(u64, &Attempt, Signed, Status)> = mine
+            .iter()
+            .copied()
+            .filter(|(_, a, _, s)| a.kind != AttemptKind::Cancel && open(s))
+            .collect();
+        if live.iter().any(|(_, _, _, s)| {
+            matches!(s, Status::InFlight { confirmations, .. } if *confirmations > 0)
+        }) {
+            return Ok(());
+        }
+        let Some(cap) = self.fee_cap else {
+            self.page(
+                "cancel_blocked",
+                format!("withdrawal {id}: no fee cap is set, so no cancel is signed"),
+            );
+            return Ok(());
+        };
+        let Some(planned) = self.cancel_planned(withdrawal, &live, mine, watch).await? else {
+            return Ok(());
+        };
+        self.stop(Point::Planned)?;
+        self.one_view(id, &planned).await?;
+        let replaces: Vec<Signed> = live.iter().map(|(_, _, s, _)| s.clone()).collect();
+        let Some(signed) = self.cancel_signed(id, &planned, &replaces, cap).await? else {
+            return Ok(());
+        };
+        let fenced = self.fenced()?;
+        if let Err(e) = self
+            .exchange
+            .authorize(fenced, id, &planned, self.lease.bound())
+            .await
+        {
+            return Err(self.exchange_failed(Step::Withdrawals, &e));
+        }
+        let tag = self.gate.noted();
+        let fenced = self.fenced()?;
+        let written = match self
+            .exchange
+            .prepared(fenced, id, &signed, self.lease.bound())
+            .await
+        {
+            Ok(written) => written,
+            Err(e) => return Err(self.exchange_failed(Step::Withdrawals, &e)),
+        };
+        self.learned
+            .insert((id, signed.attempt), Gate::learned(written.position, tag));
+        self.own.insert(signed.txid.clone());
+        self.stop(Point::Prepared)?;
+        let attempt = match self.exchange.watch(&self.rail.id, self.lease.bound()).await {
+            Ok(watch) => watch.attempt(id, signed.attempt).cloned(),
+            Err(e) => return Err(self.exchange_failed(Step::Withdrawals, &e)),
+        };
+        let Some(attempt) = attempt else {
+            return Err(self.refuse(
+                "exchange",
+                format!(
+                    "withdrawal {id}: watch does not show the prepared cancel {}",
+                    signed.attempt
+                ),
+            ));
+        };
+        self.page(
+            "cancel",
+            format!(
+                "withdrawal {id}: cancel attempt {} {} pays the house, fee {}",
+                signed.attempt, signed.txid, signed.fee
+            ),
+        );
+        self.broadcast(id, &attempt, &signed).await?;
+        Ok(())
+    }
+
+    /// The terms of the cancel of every coin of `live`'s sends and bumps and of every live
+    /// authorized send or bump never prepared, as attempt one past the newest authorization; a
+    /// live cancel authorization never prepared is used again with its own number and coins.
+    /// `None` when there is nothing to cancel, or when `plan_cancel` refuses, which pages
+    /// `cancel_blocked`.
+    async fn cancel_planned(
+        &mut self,
+        withdrawal: &Withdrawal,
+        live: &[&(u64, &Attempt, Signed, Status)],
+        mine: &[&(u64, &Attempt, Signed, Status)],
+        watch: &Watch,
+    ) -> Result<Option<Terms>, End> {
+        let id = withdrawal.id;
+        let authorized: &[crate::Authorized] = watch
+            .withdrawals
+            .iter()
+            .find(|w| w.id == id)
+            .map_or(&[], |w| w.authorized.as_slice());
+        let prepared: HashSet<u32> = mine.iter().map(|(_, a, _, _)| a.attempt).collect();
+        let terms_of = |attempt: u32, kind: AttemptKind, coins: Vec<Outpoint>| Terms {
+            withdrawal: id.to_string(),
+            attempt,
+            kind,
+            to: withdrawal.to.clone(),
+            amount: withdrawal.amount,
+            reserved: Reserved::outpoints(coins),
+        };
+        let mut terms: Vec<Terms> = live
+            .iter()
+            .map(|(_, a, s, _)| terms_of(a.attempt, a.kind, s.inputs.clone()))
+            .collect();
+        terms.extend(
+            authorized
+                .iter()
+                .filter(|a| {
+                    a.live
+                        && a.kind != AttemptKind::Cancel
+                        && !prepared.contains(&a.attempt)
+                        && !a.coins.is_empty()
+                })
+                .map(|a| terms_of(a.attempt, a.kind, a.coins.clone())),
+        );
+        if terms.is_empty() {
+            return Ok(None);
+        }
+        let rail = self.rail;
+        let backend = &rail.backend;
+        if let Some(pending) = authorized
+            .iter()
+            .find(|a| a.live && a.kind == AttemptKind::Cancel && !prepared.contains(&a.attempt))
+        {
+            let house = match backend.house().await {
+                Ok(house) => house,
+                Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
+            };
+            return Ok(Some(Terms {
+                to: house,
+                amount: 0,
+                ..terms_of(pending.attempt, AttemptKind::Cancel, pending.coins.clone())
+            }));
+        }
+        let newest = authorized
+            .iter()
+            .map(|a| a.attempt)
+            .chain(prepared.iter().copied())
+            .max()
+            .unwrap_or(0);
+        let Some(next) = newest.checked_add(1) else {
+            return Err(self.refuse("exchange", format!("withdrawal {id}: too many attempts")));
+        };
+        self.room("plan_cancel", RPC_BOUND)?;
+        match tokio::time::timeout(RPC_BOUND, backend.plan_cancel(&terms, next)).await {
+            Ok(Ok(planned)) => Ok(Some(planned)),
+            Ok(Err(e)) => {
+                self.page(
+                    "cancel_blocked",
+                    format!("withdrawal {id}: no cancel attempt {next} is planned: {e}"),
+                );
+                Ok(None)
+            }
+            Err(_elapsed) => Err(self.abandoned("plan_cancel", RPC_BOUND)),
+        }
+    }
+
+    /// `planned` signed under the cap `cap` replacing `replaces`, and taken by the node's
+    /// `testmempoolaccept`; `None`, with a `cancel_blocked` page naming the fees, the cap and
+    /// the backend's or the node's words, when either refuses.
+    async fn cancel_signed(
+        &mut self,
+        id: u64,
+        planned: &Terms,
+        replaces: &[Signed],
+        cap: u64,
+    ) -> Result<Option<Signed>, End> {
+        let fees: Vec<u64> = replaces.iter().map(|r| r.fee).collect();
+        let rail = self.rail;
+        let backend = &rail.backend;
+        self.room("sign", SIGN_LEFT)?;
+        let signed = match tokio::time::timeout(SIGN_BOUND, backend.sign(planned, replaces, cap))
+            .await
+        {
+            Ok(Ok(signed)) => signed,
+            Ok(Err(e)) => {
+                self.page(
+                        "cancel_blocked",
+                        format!(
+                            "withdrawal {id}: cancel attempt {} replacing fees {fees:?} under the cap {cap} is not signed: {e}",
+                            planned.attempt
+                        ),
+                    );
+                return Ok(None);
+            }
+            Err(_elapsed) => return Err(self.abandoned("sign", SIGN_BOUND)),
+        };
+        self.fenced()?;
+        self.stop(Point::Signed)?;
+        self.room("test_accept", RPC_BOUND)?;
+        let acceptance = self
+            .bounded("test_accept", RPC_BOUND, backend.test_accept(&signed))
+            .await?;
+        if let Acceptance::Refused { reason, details } = acceptance {
+            self.page(
+                "cancel_blocked",
+                format!(
+                    "withdrawal {id}: the node does not take cancel attempt {} {} paying a fee of {} replacing fees {fees:?} under the cap {cap}: {reason}: {details}",
+                    signed.attempt, signed.txid, signed.fee
+                ),
+            );
+            return Ok(None);
+        }
+        Ok(Some(signed))
+    }
+
+    /// A call abandoned at its bound: pages and ends the step, as [`Self::bounded`] does.
+    fn abandoned(&mut self, call: &'static str, bound: Duration) -> End {
+        let detail = format!(
+            "{:?}: {call} abandoned at its bound of {bound:?}; the node may still run it",
+            Step::Withdrawals
+        );
+        self.page("node", detail.clone());
+        End::Failed {
+            step: Step::Withdrawals,
+            detail,
+        }
+    }
+
+    /// The cancel reserve (plan 1zzc section 5, step 4; spec 3a-4): a send or bump is journaled
+    /// only when the cancel that would replace it and every attempt in `replaces`, over all their
+    /// coins, stays under the fee cap `cap`.
+    fn reserved(
+        &mut self,
+        id: u64,
+        signed: &Signed,
+        replaces: &[Signed],
+        cap: u64,
+    ) -> Result<(), End> {
+        if signed.kind == AttemptKind::Cancel {
+            return Ok(());
+        }
+        let mut after = replaces.to_vec();
+        after.push(signed.clone());
+        let coins: BTreeSet<&Outpoint> = after.iter().flat_map(|a| a.inputs.iter()).collect();
+        let reserve = match self.rail.backend.cancel_reserve(coins.len(), &after) {
+            Ok(reserve) => reserve,
+            Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
+        };
+        if reserve > cap {
+            return Err(self.refuse(
+                "cancel_reserve",
+                format!(
+                    "withdrawal {id}: attempt {} pays a fee of {}, which leaves a cancel of {reserve} above the cap {cap}; nothing is journaled",
+                    signed.attempt, signed.fee
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// Whether every spender of every `Dead` attempt relates (plan 1zo, "The rule"), and which
@@ -2083,6 +2374,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                 ),
             ));
         }
+        self.reserved(withdrawal.id, &signed, &[], cap)?;
         self.stop(Point::Signed)?;
         self.journal(withdrawal.id, &signed, live).await
     }
@@ -2194,6 +2486,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                 ),
             ));
         }
+        self.reserved(id, &signed, replaces, cap)?;
         self.stop(Point::Signed)?;
         self.journal(id, &signed, live).await
     }

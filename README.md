@@ -46,11 +46,14 @@ also gives the custody service a deposit's `origin`, the wallet's `holdings`, th
 final `spenders` of a set of coins. For the custody service's withdrawals (spec 3a-3 slice 3) it
 `plan`s an attempt's coins without signing, `sign`s exactly those terms (the destination paid its
 amount once, change to the house, a fee at most the cap and above each attempt it replaces) or
-signs nothing, and `restore`s a journaled attempt from its bytes.
+signs nothing, and `restore`s a journaled attempt from its bytes. For an ambiguous withdrawal's
+cancel (spec 3a-4) it asks the node's own `testmempoolaccept` whether the network takes signed
+bytes (`test_accept`, the node's reason and numbers when not), and gives the fee of the cancel
+over a set of coins and replaced attempts (`cancel_reserve`), the same fee `sign` pays.
 
 - Verify: `eval "$(check/bitcoind.sh)"`, then `cargo test -p fbx-custody-node --locked > test.log
   2>&1 && python3 check/test_inventory.py test.log --require tests/read.rs tests/write.rs
-  tests/pilot.rs tests/service.rs tests/plan.rs`: `PASS`.
+  tests/pilot.rs tests/service.rs tests/plan.rs tests/cancel.rs`: `PASS`.
 
 ## The custody drill (spec 3a-D, certification only)
 
@@ -111,7 +114,8 @@ follows. No new `send` while an attempt is live; two live attempts that share no
 cancel over both; and terms over another withdrawal's live coin, by `watch`, are never signed. Two
 live attempts that share no coin, while the writer takes no cancel yet, page and are held. A send
 unconfirmed for 6 blocks is bumped over the same coins, signed without the wallet's funding
-(rows 16 and 25); a second final paying attempt is journaled `paid_twice` once, with the amount
+(rows 16 and 25), and a send or bump is journaled only when the cancel that would replace it
+stays under the fee cap, or it pages `cancel_reserve` (spec 3a-4); a second final paying attempt is journaled `paid_twice` once, with the amount
 its own bytes pay, and pages (row 17); a final give-up cancel with every send and bump dead ends
 the withdrawal `failed`, its spenders the proof (row 18); a completion, a paid-twice record or a
 failure whose block left the chain is reopened or reversed, with a page, and settles again (rows
@@ -126,6 +130,18 @@ takeover sends only journaled bytes and shares no coin (rows 20 and 21). A refus
 `credit`, `removed` or `cursor` ends its own step, not the pass, and pages, with the exchange's
 reason, only when the next pass is refused the same way. The reason shows only when it is 1 to
 120 lower-case letters, digits, spaces and `. _ : -`; any other is `reason withheld`.
+
+On a pilot-rules journal an `ambiguous` withdrawal (fbx-exchange plans 1zo and 1zzc; spec 3a-4)
+keeps its hold until the chain proves something: a final send or bump completes it, and a failure
+whose every spender is our own journaled attempt returns the hold once. Both operators' `not_paid`
+is refused by the exchange. While its sends and bumps can still be mined and none is in a block,
+the service cancels them all: one cancel over every coin of every live send and bump, prepared or
+only authorized, signed under the fee cap and taken by the node's `testmempoolaccept` before it is
+authorized, prepared and broadcast inside the verified run (never `sent`). After 6 blocks the
+failure names the cancel. A cancel the backend will not sign, or the node will not take (a
+competitor that outbids it, dust, a spent coin), pages `cancel_blocked` with the numbers and
+writes nothing; a stranger's final spend pages `stranger_spend` and the hold stays. No bytes but a
+cancel's are broadcast while ambiguous.
 
 Once a minute of the injected clock, after a tick's passes, the service reconciles each asset it
 runs (slice 4, spec 3a-3 section 6f): `cut`, then per rail, between two reads of the tip, the

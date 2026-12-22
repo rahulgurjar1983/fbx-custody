@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock, PoisonError};
 
 use fbx_custody_api::{
-    Address, AttemptKind, BlockRef, Broadcast, CustodyError, CustodyWrite, Network, Outpoint,
-    Reserved, Signed, Spender, Status, Terms,
+    Acceptance, Address, AttemptKind, BlockRef, Broadcast, CustodyError, CustodyWrite, Network,
+    Outpoint, Reserved, Signed, Spender, Status, Terms,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -39,6 +39,15 @@ const SATS_PER_BTC: u64 = 100_000_000;
 const BYTES_PER_INPUT: u64 = 68;
 const BYTES_PER_OUTPUT: u64 = 31;
 const BYTES_OVERHEAD: u64 = 11;
+
+#[derive(Deserialize)]
+struct Accepted {
+    allowed: bool,
+    #[serde(rename = "reject-reason")]
+    reason: Option<String>,
+    #[serde(rename = "reject-details")]
+    details: Option<String>,
+}
 
 #[derive(Deserialize)]
 struct Funded {
@@ -1020,9 +1029,11 @@ impl BitcoinNode {
                 .ok_or_else(|| overflow("the coins' total"))?;
         }
         let (size, fee) = cancel_fee(coins.len(), replaces)?;
-        let paid = total
-            .checked_sub(fee)
-            .ok_or_else(|| overflow("the coins do not cover the cancel's fee"))?;
+        let paid = total.checked_sub(fee).ok_or_else(|| {
+            refused(format!(
+                "the coins' {total} do not cover the cancel's fee {fee}"
+            ))
+        })?;
         let ins: Vec<Value> = coins
             .iter()
             .map(|c| json!({"txid": c.txid, "vout": c.vout, "sequence": 0xffff_fffd_u32}))
@@ -1689,6 +1700,30 @@ impl CustodyWrite for BitcoinNode {
             Err(CustodyError::Transport { .. }) => Ok(Broadcast::Unknown),
             Err(e) => Err(e),
         }
+    }
+
+    async fn test_accept(&self, signed: &Signed) -> Result<Acceptance, CustodyError> {
+        let answers: Vec<Accepted> = self
+            .call("testmempoolaccept", json!([[signed.tx]]), false)
+            .await?;
+        let [answer] = answers.as_slice() else {
+            return Err(CustodyError::Decode {
+                method: "testmempoolaccept",
+                detail: format!("{} answers for one transaction", answers.len()),
+            });
+        };
+        if answer.allowed {
+            return Ok(Acceptance::Accepted);
+        }
+        let reason = answer.reason.clone().unwrap_or_default();
+        Ok(Acceptance::Refused {
+            details: answer.details.clone().unwrap_or_else(|| reason.clone()),
+            reason,
+        })
+    }
+
+    fn cancel_reserve(&self, coins: usize, replaces: &[Signed]) -> Result<u64, CustodyError> {
+        cancel_fee(coins, replaces).map(|(_, fee)| fee)
     }
 
     async fn status(&self, signed: &Signed) -> Result<Status, CustodyError> {
