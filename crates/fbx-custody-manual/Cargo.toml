@@ -1,0 +1,38 @@
+[package]
+name = "fbx-custody-manual"
+description = "The FBX manual-signing adapter: the custody lease held while the owner signs on a device, and the verified-backup gates before the device is asked and before a broadcast (plan 1zs)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/session.rs"
+
+[features]
+test-util = []
+
+[dependencies]
+fbx-custody-api = { path = "../fbx-custody-api" }
+fbx-custody-node = { path = "../fbx-custody-node" }
+fbx-custody-service = { path = "../fbx-custody-service" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+fbx-custody-manual = { path = ".", features = ["test-util"] }
+aws-lc-rs = "1"
+bitcoin = { version = "0.32", default-features = false, features = ["std", "serde"] }
+corepc-node = { version = "0.12", features = ["30_2"] }
+fbx-custody-node = { path = "../fbx-custody-node", features = ["test-util"] }
+fbx-custody-service = { path = "../fbx-custody-service", features = ["test-util"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio-postgres = "0.7"
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
