@@ -44,6 +44,13 @@ pub const AMOUNT: u64 = 20_000;
 pub const FEE: u64 = 1_000;
 /// The custody lease's fencing token the fixture's attempt was written under.
 pub const FENCE: u64 = 1;
+/// The seal interval of a pilot-rules world, as fbx-exchange's own mainnet page check runs a
+/// journal launched more than a day back (`check/page_e2e.py`, `MAINNET_SEAL_INTERVAL_MS`): the
+/// launch is over 24 hours old (an owner wallet is active only 24 hours after its addition), and
+/// at 1 s seals the writer journals a `seal_skipped` for every second of that, which a restart
+/// replays from the launch past the 30 s it is given (measured: 49,000 of them, the first
+/// answer 34.1 s after the restart). At 5 s it journals a fifth of them.
+const PILOT_SEAL_INTERVAL_MS: &str = "5000";
 /// The writer's refusal of both operators' `not_paid` of an `ambiguous` withdrawal (fbx-exchange
 /// plan 1zzc, `NOT_PAID_AMBIGUOUS`).
 pub const NOT_PAID_AMBIGUOUS: &str =
@@ -460,13 +467,15 @@ async fn chained(chain: &Chain, backend: &BitcoinNode, how: Contradiction) -> Ch
     }
 }
 
-/// The journal up to the account's credited deposit: launched 26 hours ago, the account
-/// enrolled and an owner wallet added then (active 24 hours later), the BTC house address and
+/// The journal up to the account's credited deposit: launched 24 hours and 56 minutes ago, the
+/// account enrolled and an owner wallet added then (active 24 hours and a minute later, the
+/// writer's inventory delay with a minute's margin, before the authorization 40 minutes ago),
+/// the BTC house address and
 /// the account's seat address signed by both operators, the deposit credited and the deposit
 /// cursor after it.
 fn funded(c: &Chained) -> Fixture {
-    let launched = time_ago(Duration::from_hours(26));
-    let active = time_ago(Duration::from_hours(2));
+    let launched = time_ago(Duration::from_mins(24 * 60 + 56));
+    let active = time_ago(Duration::from_mins(55));
     let asked = time_ago(Duration::from_mins(50));
     let mut fixture = Fixture::launch(Operators::new(), &launched);
     fixture.push(Some(ACCOUNT), "account_opened", &json!({}), &launched);
@@ -724,6 +733,7 @@ impl PilotWorld {
                 ("FBX_OPERATOR_LISTEN", "127.0.0.1:0"),
                 ("FBX_OPERATOR_CA", &ca),
                 ("FBX_OPERATOR_LEAF_KEYS", &operator.spki),
+                ("FBX_SEAL_INTERVAL_MS", PILOT_SEAL_INTERVAL_MS),
             ],
         )
         .await;
