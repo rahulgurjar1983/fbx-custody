@@ -44,6 +44,10 @@ pub const AMOUNT: u64 = 20_000;
 pub const FEE: u64 = 1_000;
 /// The custody lease's fencing token the fixture's attempt was written under.
 pub const FENCE: u64 = 1;
+/// The writer's refusal of both operators' `not_paid` of an `ambiguous` withdrawal (fbx-exchange
+/// plan 1zzc, `NOT_PAID_AMBIGUOUS`).
+pub const NOT_PAID_AMBIGUOUS: &str =
+    "an ambiguous withdrawal is refunded only by a failure that relates: cancel its live attempts";
 /// An owner wallet's evidence in its rail's form, a BIP-322 simple signature (the writer checks
 /// its form only: plan 1zs slice 15 part 2b, L3), from fbx-exchange's mainnet record vectors.
 const EVIDENCE: &str = "Akcwbo8S6Bi9nnCv2YfUGzTdEIKOR0HIi76HQw2U0PpdMCgs0+hVybsLyXe2LWUnLhyVnHIxUWUM2dEeGWA1HqQAITcTirMKISECkM5k8peO0kOYDmoRrvmf1pLs8yKry2oirlwfVjjB/JY=";
@@ -257,9 +261,13 @@ pub enum Contradiction {
     /// ours relates, so only both operators can end it (plan 1zo, test 3).
     StrangersSpend,
     /// The send was prepared and never sent, and custody reported it failed naming a final
-    /// transaction that spends none of our coins: the send's bytes are on no node, and only both
-    /// operators can end it (plan 1zo, "The rule", 3).
+    /// transaction that spends none of our coins: the send's bytes are on no node, and only our
+    /// own final cancel can end it (plan 1zzc section 5).
     UnsentNamedElsewhere,
+    /// The send went out and is in the node's mempool, unconfirmed, and custody reported it
+    /// failed naming a final transaction that spends none of our coins: only a cancel that
+    /// replaces it can end it (plan 1zzc section 10, runs 1 and 4).
+    SentNamedElsewhere,
 }
 
 /// The fixture's withdrawal and the chain facts it was built on.
@@ -431,6 +439,11 @@ async fn chained(chain: &Chain, backend: &BitcoinNode, how: Contradiction) -> Ch
             let (block, height) = block_holding(chain, &funding);
             (funding.clone(), block, height)
         }
+        Contradiction::SentNamedElsewhere => {
+            assert_eq!(chain.send_raw(&send_hex), send_txid);
+            let (block, height) = block_holding(chain, &funding);
+            (funding.clone(), block, height)
+        }
     };
 
     Chained {
@@ -556,7 +569,10 @@ fn withdrawal(fixture: &mut Fixture, c: &Chained, how: Contradiction) -> u64 {
         }),
         &authorized,
     );
-    if how == Contradiction::PaidSendNamed {
+    if matches!(
+        how,
+        Contradiction::PaidSendNamed | Contradiction::SentNamedElsewhere
+    ) {
         fixture.push(
             Some(ACCOUNT),
             "withdrawal_broadcast",
@@ -759,6 +775,11 @@ impl PilotWorld {
 
     /// A custody service as the fixture's own lease holder, the service that wrote the attempt.
     pub async fn service(&self) -> Custodian {
+        self.service_capped(100_000).await
+    }
+
+    /// [`Self::service`] with the fee cap `cap` on every transaction it signs.
+    pub async fn service_capped(&self, cap: u64) -> Custodian {
         Service::new(
             self.client(),
             Lease::new(self.holder, SystemClock::new()),
@@ -768,7 +789,37 @@ impl PilotWorld {
             }],
             144,
         )
-        .fee_cap(100_000)
+        .fee_cap(cap)
+    }
+
+    /// The journaled attempts of the fixture's withdrawal of kind `kind`, as `watch` shows them.
+    pub async fn attempts_of(&self, kind: &str) -> Vec<Value> {
+        self.watched().await["attempts"]
+            .as_array()
+            .expect("attempts")
+            .iter()
+            .filter(|a| a["kind"] == kind)
+            .cloned()
+            .collect()
+    }
+
+    /// Both operators' `not_paid` of attempt 1, refused by the writer with plan 1zzc's reason:
+    /// nothing is written and the withdrawal stays `ambiguous`.
+    pub async fn not_paid_refused(&self) {
+        let before = self.written().await;
+        let (status, answer) = self.resolve("not_paid").await;
+        assert_eq!(status, 409, "both operators' not_paid is refused: {answer}");
+        assert_eq!(
+            answer,
+            json!({"code": "refused", "reason": NOT_PAID_AMBIGUOUS}),
+            "the writer names plan 1zzc's refusal"
+        );
+        assert_eq!(
+            self.written().await,
+            before,
+            "a refused not_paid writes nothing"
+        );
+        assert_eq!(self.state().await, "ambiguous");
     }
 
     /// The withdrawal as the exchange's `watch` shows it.
@@ -866,6 +917,20 @@ impl PilotWorld {
     /// reaches the fixture's last record, so every fixture record is inside the verified run and
     /// nothing but the service's own rules keeps it from broadcasting.
     pub async fn verify_fixture(&self) {
+        self.verify_through(self.head).await;
+    }
+
+    /// [`Self::verify_fixture`] through the journal's last record now, so a record the service
+    /// wrote is inside the verified run too.
+    pub async fn verify_head(&self) {
+        let head =
+            u64::try_from(records_after(&self.server.admin_url, 0).await.len()).expect("in range");
+        self.verify_through(head).await;
+    }
+
+    /// Posts, as the verifier, a checkpoint at the end of the run the bucket holds once it
+    /// reaches record `least`.
+    async fn verify_through(&self, least: u64) {
         let start = tokio::time::Instant::now();
         let (seq, hash) = loop {
             let out = tokio::process::Command::new(env("FBX_EXCHANGE_EXE"))
@@ -884,7 +949,7 @@ impl PilotWorld {
                 .and_then(|(position, hash)| {
                     let (generation, seq) = position.split_once(':')?;
                     let seq: u64 = seq.parse().ok()?;
-                    (generation == self.ambiguous.fixture.generation && seq >= self.head)
+                    (generation == self.ambiguous.fixture.generation && seq >= least)
                         .then(|| (seq, hash.to_owned()))
                 });
             if let Some(end) = end {

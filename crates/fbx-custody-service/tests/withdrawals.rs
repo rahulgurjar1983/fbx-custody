@@ -3604,6 +3604,7 @@ async fn a_pilot_journal_ends_its_ambiguity_on_the_proved_payment_once() {
         world.written().await.is_empty(),
         "nothing is written while the chain proves nothing"
     );
+    world.not_paid_refused().await;
     world.chain.mine(6);
     let reports = tick_until(&mut service, "the proved payment", async || {
         world.state().await == "completed"
@@ -3660,59 +3661,10 @@ async fn a_pilot_journal_ends_its_ambiguity_on_the_proved_payment_once() {
     );
 }
 
-/// The race of Codex review 1 on a real pilot-rules journal, every fixture record inside the
-/// verified run so the gate allows a broadcast: the send was prepared and never sent, custody reported it failed naming a transaction that spends none of our coins, the
-/// service holds, both operators decide `not_paid` between passes and the hold returns. The
-/// send's bytes never reach the node: not before the decision, not after it, not after the
-/// exchange rereads its journal and the service restarts; the account's one balance change is
-/// the returned hold.
-#[tokio::test]
-async fn a_pilot_journal_never_broadcasts_an_ambiguous_attempt_the_operators_refund() {
-    let mut world = pilot::PilotWorld::new(pilot::Contradiction::UnsentNamedElsewhere).await;
-    assert_eq!(world.state().await, "ambiguous");
-    world.verify_fixture().await;
-    let mut service = world.service().await;
-    let before = ticks(&mut service, 3).await;
-    none_failed(&before);
-    assert!(
-        pages(&before)
-            .iter()
-            .any(|p| p.cause == "ambiguous" && p.detail.contains("decision Hold")),
-        "{before:?}"
-    );
-    assert!(
-        !world.send_seen(),
-        "nothing is broadcast while ambiguous: {before:?}"
-    );
-    let (status, answer) = world.resolve("not_paid").await;
-    assert_eq!(status, 200, "both operators' resolution is taken: {answer}");
-    assert_eq!(world.state().await, "failed");
-    let after = ticks(&mut service, 3).await;
-    none_failed(&after);
-    assert!(
-        !world.send_seen(),
-        "nothing is broadcast after the refund: {after:?}"
-    );
-    drop(service);
-    world.restart().await;
-    let mut again = world.service().await;
-    let reread = ticks(&mut again, 3).await;
-    none_failed(&reread);
-    assert!(
-        !world.send_seen(),
-        "nothing is broadcast after a restart: {reread:?}"
-    );
-    let written = world.written().await;
-    let kinds = pilot::kinds(&written);
-    assert!(
-        !kinds.iter().any(|k| SENDS_AND_ENDS.contains(&k.as_str())
-            || k == "withdrawal_broadcast"
-            || k == "withdrawal_sent"
-            || k == "withdrawal_completed"),
-        "zero sends: {kinds:?}"
-    );
+/// The account's balance records: exactly one, the returned hold.
+fn hold_returned_once(written: &[Value]) {
     assert_eq!(
-        pilot::balances_of(&written, pilot::ACCOUNT),
+        pilot::balances_of(written, pilot::ACCOUNT),
         [json!({
             "asset": "BTC",
             "available": pilot::DEPOSIT.to_string(),
@@ -3724,73 +3676,255 @@ async fn a_pilot_journal_never_broadcasts_an_ambiguous_attempt_the_operators_ref
     );
 }
 
-/// The plan 1zo journey on a real pilot-rules journal whose contradictory failure names a
-/// stranger's final spend (plan 1zo test 3): the service pages the operators' decision and
-/// writes nothing, both operators' `not_paid` over the operator listener returns the hold, and
-/// the service neither reverses that failure nor sends again: zero new sends, exactly one
-/// balance change of the account's, and the same after the journal is reread.
+/// The kinds of one cancel's records from `ambiguous` and the failure naming it: one cancel
+/// authorization and preparation, a broadcast, one failure; no `sent` (the writer takes it only
+/// from `sending`), no completion and no resolution.
+fn one_cancel_then_one_failure(written: &[Value]) {
+    let kinds = pilot::kinds(written);
+    let count = |kind: &str| kinds.iter().filter(|k| *k == kind).count();
+    assert_eq!(count("attempt_authorized"), 1, "{kinds:?}");
+    assert_eq!(count("withdrawal_prepared"), 1, "{kinds:?}");
+    assert!(count("withdrawal_broadcast") >= 1, "{kinds:?}");
+    assert_eq!(count("withdrawal_failed"), 1, "{kinds:?}");
+    for never in [
+        "withdrawal_sent",
+        "withdrawal_completed",
+        "attempt_resolved",
+        "withdrawal_failure_reversed",
+        "withdrawal_paid_twice",
+    ] {
+        assert_eq!(count(never), 0, "{never}: {kinds:?}");
+    }
+    let authorized = written
+        .iter()
+        .find(|r| r["kind"] == "attempt_authorized")
+        .expect("the cancel's authorization");
+    assert_eq!(authorized["body"]["kind"], "cancel", "{authorized}");
+    assert_eq!(authorized["body"]["amount"], "0", "{authorized}");
+}
+
+/// Ticks until the service has journaled a cancel of the fixture's withdrawal, and gives it as
+/// `watch` shows it.
+async fn until_cancel_prepared(
+    world: &pilot::PilotWorld,
+    service: &mut pilot::Custodian,
+) -> (Value, Vec<Report>) {
+    let mut reports = Vec::new();
+    for _ in 0..PASSES {
+        reports.extend(service.tick().await);
+        if let Some(cancel) = world.attempts_of("cancel").await.into_iter().next() {
+            return (cancel, reports);
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    panic!("no cancel was journaled: {:?}", reports.last());
+}
+
+/// Plan 1zzc's procedure on a real pilot-rules journal (spec 3a-4 test S1, reversing custody PR
+/// #33's refund by both operators): the send was prepared and never sent and custody reported a
+/// failure naming a transaction that spends none of our coins. Both operators' `not_paid` is
+/// refused. The service cancels the unsent send, broadcasts the cancel only once the verified
+/// run holds its preparation, and after 6 blocks reports the failure naming it: the hold returns
+/// once, the send's bytes never reach the node, and a reread and a restart write nothing.
 #[tokio::test]
-async fn a_pilot_journal_ends_its_ambiguity_on_two_keys_once() {
-    let mut world = pilot::PilotWorld::new(pilot::Contradiction::StrangersSpend).await;
+async fn a_pilot_journal_ends_an_unsent_ambiguous_attempt_by_its_own_cancel_once() {
+    let mut world = pilot::PilotWorld::new(pilot::Contradiction::UnsentNamedElsewhere).await;
     assert_eq!(world.state().await, "ambiguous");
-    let mut service = world.service().await;
-    let waiting = ticks(&mut service, 3).await;
-    none_failed(&waiting);
-    assert!(
-        pages(&waiting)
-            .iter()
-            .any(|p| p.cause == "ambiguous"
-                && p.detail.contains("Resolve { attempt: 1, paid: false }")),
-        "a stranger's spend that pays elsewhere waits for both operators' not_paid: {waiting:?}"
+    world.verify_fixture().await;
+    world.not_paid_refused().await;
+    let mut service = world.service_capped(5_000).await;
+    let (cancel, before) = until_cancel_prepared(&world, &mut service).await;
+    none_failed(&before);
+    let cancel_txid = cancel["txid"].as_str().expect("a txid").to_owned();
+    assert_eq!(
+        world.state().await,
+        "ambiguous",
+        "a cancel leaves it ambiguous"
     );
+    let held = ticks(&mut service, 2).await;
+    none_failed(&held);
     assert!(
-        world.written().await.is_empty(),
-        "nothing is written before the operators decide"
+        world.chain.mempool().is_empty(),
+        "the cancel waits for the verified run to hold its preparation: {held:?}"
     );
-    let (status, answer) = world.resolve("not_paid").await;
-    assert_eq!(status, 200, "both operators' resolution is taken: {answer}");
-    assert_eq!(world.state().await, "failed");
-    let after = ticks(&mut service, 3).await;
-    none_failed(&after);
-    assert_eq!(pages_of(&after, "reversed"), 0, "{after:?}");
-    assert_eq!(pages_of(&after, "ambiguous"), 0, "{after:?}");
+    world.verify_head().await;
+    let sent = tick_until(&mut service, "the cancel's broadcast", async || {
+        world.chain.mempool().contains(&cancel_txid)
+    })
+    .await;
+    none_failed(&sent);
+    assert!(!world.send_seen(), "the send's bytes never reach the node");
+    world.not_paid_refused().await;
+    world.chain.mine(6);
+    let ended = tick_until(&mut service, "the failure naming the cancel", async || {
+        world.state().await == "failed"
+    })
+    .await;
+    none_failed(&ended);
     let written = world.written().await;
-    let kinds = pilot::kinds(&written);
+    one_cancel_then_one_failure(&written);
+    let failed = written
+        .iter()
+        .find(|r| r["kind"] == "withdrawal_failed")
+        .expect("the failure");
     assert_eq!(
-        kinds.iter().filter(|k| *k == "attempt_resolved").count(),
-        1,
-        "{kinds:?}"
-    );
-    assert!(
-        !kinds
-            .iter()
-            .any(|k| SENDS_AND_ENDS.contains(&k.as_str()) || k == "withdrawal_completed"),
-        "zero new sends, failures, completions or reversals: {kinds:?}"
+        failed["body"]["proof"][0]["spenders"][0]["txid"], cancel_txid,
+        "the failure names our own cancel: {failed}"
     );
     assert_eq!(
-        pilot::balances_of(&written, pilot::ACCOUNT),
-        [json!({
-            "asset": "BTC",
-            "available": pilot::DEPOSIT.to_string(),
-            "book": null,
-            "held": "0",
-            "reserved": "0",
-        })],
-        "exactly one terminal balance change: the hold returns"
+        failed["body"]["network_fee"], cancel["network_fee"],
+        "{failed}"
     );
-    assert!(world.chain.mempool().is_empty(), "nothing was broadcast");
+    hold_returned_once(&written);
+    assert!(!world.send_seen(), "the send's bytes never reach the node");
     drop(service);
     world.restart().await;
-    let mut again = world.service().await;
+    let mut again = world.service_capped(5_000).await;
     let reread = ticks(&mut again, 3).await;
     none_failed(&reread);
-    assert_eq!(pages_of(&reread, "reversed"), 0, "{reread:?}");
     assert_eq!(world.state().await, "failed");
     assert_eq!(
         world.written().await,
         written,
         "the journal reread and a new service write nothing"
     );
+}
+
+/// Plan 1zzc section 10, run 1: the send's bytes are in the node's mempool. Both operators'
+/// `not_paid` is refused; the service's cancel under the 5,000 sat cap replaces the send, is
+/// final after 6 blocks, and the failure naming it returns the hold once. The owner wallet is
+/// never paid.
+#[tokio::test]
+async fn a_pilot_journal_cancels_a_send_in_the_mempool_under_the_cap_once() {
+    let world = pilot::PilotWorld::new(pilot::Contradiction::SentNamedElsewhere).await;
+    assert_eq!(world.state().await, "ambiguous");
+    assert!(
+        world.chain.mempool().contains(&world.ambiguous.send_txid),
+        "the send is in the mempool"
+    );
+    world.verify_fixture().await;
+    world.not_paid_refused().await;
+    let mut service = world.service_capped(5_000).await;
+    let (cancel, before) = until_cancel_prepared(&world, &mut service).await;
+    none_failed(&before);
+    let cancel_txid = cancel["txid"].as_str().expect("a txid").to_owned();
+    assert_eq!(
+        cancel["network_fee"],
+        (pilot::FEE + 110 * 3).to_string(),
+        "the cancel pays the send's fee plus its size at 3 sat/vB: {cancel}"
+    );
+    world.verify_head().await;
+    let sent = tick_until(&mut service, "the cancel replaces the send", async || {
+        world.chain.mempool() == vec![cancel_txid.clone()]
+    })
+    .await;
+    none_failed(&sent);
+    world.chain.mine(6);
+    let ended = tick_until(&mut service, "the failure naming the cancel", async || {
+        world.state().await == "failed"
+    })
+    .await;
+    none_failed(&ended);
+    let written = world.written().await;
+    one_cancel_then_one_failure(&written);
+    hold_returned_once(&written);
+    assert!(
+        world.paid_to_owner().is_empty(),
+        "the owner wallet is never paid"
+    );
+}
+
+/// Plan 1zzc section 10, run 4: the cancel's fee would pass the cap. The service pages
+/// `cancel_blocked` with the fee and the cap, writes nothing, the send stays in the mempool and
+/// the hold stays; both operators' `not_paid` is still refused.
+#[tokio::test]
+async fn a_pilot_journal_pages_cancel_blocked_when_the_cancel_passes_the_cap() {
+    let world = pilot::PilotWorld::new(pilot::Contradiction::SentNamedElsewhere).await;
+    world.verify_fixture().await;
+    let cap = pilot::FEE + 100;
+    let mut service = world.service_capped(cap).await;
+    let reports = ticks(&mut service, 3).await;
+    none_failed(&reports);
+    let fee = (pilot::FEE + 110 * 3).to_string();
+    assert!(
+        pages(&reports).iter().any(|p| p.cause == "cancel_blocked"
+            && p.detail.contains(&fee)
+            && p.detail.contains(&cap.to_string())),
+        "the page names the cancel's fee {fee} and the cap {cap}: {reports:?}"
+    );
+    assert!(world.written().await.is_empty(), "nothing is written");
+    assert_eq!(
+        world.chain.mempool(),
+        vec![world.ambiguous.send_txid.clone()],
+        "the send stays in the mempool"
+    );
+    assert_eq!(world.state().await, "ambiguous", "the hold stays");
+    world.not_paid_refused().await;
+}
+
+/// A stranger's final spend on a real pilot-rules journal (spec 3a-4 test S2, reversing custody
+/// PR #33's refund by both operators; plan 1zzc section 11): both operators' `not_paid` is
+/// refused, the service pages `stranger_spend` and writes nothing, and the hold stays across a
+/// reread and a restart.
+#[tokio::test]
+async fn a_pilot_journal_holds_a_strangers_final_spend() {
+    let mut world = pilot::PilotWorld::new(pilot::Contradiction::StrangersSpend).await;
+    assert_eq!(world.state().await, "ambiguous");
+    let mut service = world.service().await;
+    let waiting = ticks(&mut service, 3).await;
+    none_failed(&waiting);
+    assert!(
+        pages(&waiting).iter().any(|p| p.cause == "stranger_spend"),
+        "a stranger's final spend of our coin pages: {waiting:?}"
+    );
+    world.not_paid_refused().await;
+    let after = ticks(&mut service, 3).await;
+    none_failed(&after);
+    assert!(world.written().await.is_empty(), "nothing is written");
+    assert!(world.chain.mempool().is_empty(), "nothing was broadcast");
+    drop(service);
+    world.restart().await;
+    let mut again = world.service().await;
+    let reread = ticks(&mut again, 3).await;
+    none_failed(&reread);
+    assert!(
+        pages(&reread).iter().any(|p| p.cause == "stranger_spend"),
+        "{reread:?}"
+    );
+    assert_eq!(world.state().await, "ambiguous", "the hold stays");
+    assert!(
+        world.written().await.is_empty(),
+        "the journal reread and a new service write nothing"
+    );
+}
+
+/// The cancel reserve (spec 3a-4 test S6; plan 1zzc section 5, step 4): a send whose fee would
+/// leave no cancel under the cap is never journaled, and the service pages `cancel_reserve`.
+#[tokio::test]
+async fn a_send_that_leaves_no_cancel_under_the_cap_is_never_journaled() {
+    let world = World::new().await;
+    let mut service = Service::new(
+        world.client(),
+        Lease::new(Holder::random(), SystemClock::new()),
+        vec![Rail {
+            id: RAIL.to_owned(),
+            backend: world.chain.backend().await,
+        }],
+        144,
+    )
+    .fee_cap(500);
+    let (user, _) = world.funded(&mut service).await;
+    let (id, _to) = world.withdraw(&user).await;
+    let reports = ticks(&mut service, 3).await;
+    assert!(
+        pages_of(&reports, "cancel_reserve") >= 1,
+        "the send is refused for the reserve: {reports:?}"
+    );
+    assert!(
+        world.attempts(id).await.is_empty(),
+        "no attempt is journaled"
+    );
+    assert!(world.chain.mempool().is_empty(), "nothing is sent");
 }
 
 #[tokio::test]
