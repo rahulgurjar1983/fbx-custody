@@ -1,11 +1,13 @@
 # Spec 6: the Variant M custody chain (slices 19 to 24)
 
-Status: plan, draft 1, 2026-12-23. Class A (custody, keys, money). Spec only: nothing here is
-built. It is the single source of truth for queue slices 19 to 24 and the hidden work H1 to H9
-that fbx-custody issue #37 found. Where it differs from custody specs 3a-3 and 3b, or from
-fbx-exchange specs 1m and 1zs, this spec wins, and each of those carries a pointer here. Facts
-about code are read at fbx-custody `origin/main` fd0ad79, the slice 18 branch `q/18` (a16ebcd)
-and fbx-exchange `origin/main` 1e088cd3, unless a line says otherwise. Nothing was compiled or run.
+Status: plan, draft 2, 2026-12-23, after review round 1 (Codex and Opus, both REWORK; section 10
+answers every finding). Class A (custody, keys, money). Spec only: nothing here is built. It is
+the single source of truth for queue slices 19 to 24 and the hidden work H1 to H10 that
+fbx-custody issue #37 and this review found. Where it differs from custody specs 3a-3 and 3b, or
+from fbx-exchange specs 1m, 1zr and 1zs, this spec wins, and each of those carries a pointer here.
+Facts about code are read at fbx-custody `origin/main` fd0ad79, the branches `q/18` (a16ebcd),
+`q/zzc-d` and `q/h4-token` (8e8ee26), and fbx-exchange `origin/main` 1e088cd3, unless a line says
+otherwise. Nothing was compiled or run.
 
 The first real-money phase is **Variant M** (exchange plan 1zs section 1, owner decision 1 of
 2026-12-04): one human owner signs every withdrawal, sweep, top-up and cancel on a hardware
@@ -15,16 +17,21 @@ specs were written before that decision and still describe automated custody. Th
 each place where they disagree, so no builder has to guess.
 
 **Summary for the owner.**
-- **Keys.** Bitcoin and Ethereum keys stay on your hardware wallet. The servers hold only public
-  keys. Every address is checked on the device's screen before both operator keys sign it.
-- **Two things wait on you:** the device vendor (and one physical test device), and a few
-  testnet inputs (section 7, owner questions).
-- **The cost.** About 33 to 40 agent-days for slices 19 to 24 with the hidden work, against about
-  22 the six briefs implied (issue #37). The order is in section 4.
+- **Keys.** The exchange's keys live on a hardware wallet used for nothing else. The servers hold
+  only public keys. You check every address on the device against what your operator tool is
+  about to sign, never against the adapter's screen.
+- **What the adapter checks.** Before the device is asked, the adapter decodes the whole
+  transaction itself and refuses anything but the authorized terms. After the device answers, it
+  checks every signature. A hostile node or host cannot make the device sign something else.
+- **Decisions waiting on you** (section 7): the device vendor, chosen after a display test on a
+  real device; a dedicated seed and three devices; the Bitcoin fee cap; the backup model; the
+  top-up cap; the test-token display on Sepolia.
+- **The cost.** About 36 to 44 agent-days for slices 19 to 24 with the hidden work (issue #37
+  priced 33 to 40; this draft adds H10 and the two-step check).
 
 ## 1. Today's code
 
-Each row was read, not assumed. Custody lines are at fd0ad79 unless marked `q/18`.
+Each row was read, not assumed. Custody lines are at fd0ad79 unless marked with a branch.
 
 | Claim | Where |
 | --- | --- |
@@ -40,25 +47,36 @@ Each row was read, not assumed. Custody lines are at fd0ad79 unless marked `q/18
 | Without pilot rules it creates a missing wallet and refuses an encrypted one | `crates/fbx-custody-node/src/lib.rs:628-631`, `:654-660` |
 | The wallet hands out deposit addresses itself (`getnewaddress`, label = account hex) | `crates/fbx-custody-node/src/lib.rs:874-887`, `:1012-1018` |
 | The house address is the wallet's address labelled `house`; under pilot rules none is made | `crates/fbx-custody-node/src/write.rs:1733-1744` |
-| `plan` funds a PSBT with `walletcreatefundedpsbt`, change to the house, at a constant fee rate | `crates/fbx-custody-node/src/write.rs:850-887` |
+| `plan` funds a PSBT with `walletcreatefundedpsbt`, change to the house, at a constant fee rate, and keeps only the outpoints | `crates/fbx-custody-node/src/write.rs:850-887` |
+| `plan_bump` and `plan_cancel` build no transaction; bump and cancel transactions are made only at sign time (`createpsbt`) | `crates/fbx-custody-node/src/write.rs:1425-1492`, `:1032`, `:1140` |
+| **The pre-sign check is `terms_met`** (exact coins, one payment, change only to the house, fee cap, BIP 125 minimum), on the node's `decodepsbt`, called only inside `sign` and `sign_bump`; `sign_cancel` has its own copy | `crates/fbx-custody-node/src/write.rs:912-988`, `:1155`, `:1583`, `:1040-1069` |
+| No check reads a sighash type, `nLockTime` or `nSequence` | `write.rs:912-988`, `:340-375`; exchange `crates/fbx-server/src/ledgers.rs:4502-4557` (`bitcoin_terms`) |
 | The fee rate is the constant 2 sat/vB | `crates/fbx-custody-node/src/write.rs:17` (`FEE_RATE`) |
-| Signing is the node wallet's own `walletprocesspsbt` with `sign` true, then `finalizepsbt` | `crates/fbx-custody-node/src/write.rs:318-338` |
+| A bump pays the sum of every replaced fee plus 3 sat/vB of its size; a cancel the same | `crates/fbx-custody-node/src/write.rs:1123-1129`, `:1176-1193` (`cancel_fee`) |
+| Signing is the node wallet's own `walletprocesspsbt` with `sign` true, then the node's `finalizepsbt` | `crates/fbx-custody-node/src/write.rs:318-338` |
+| Broadcast is the node's `sendrawtransaction` | `crates/fbx-custody-node/src/write.rs:1674` |
 | The service's 10 s and 5 s signing bounds | `crates/fbx-custody-service/src/pass.rs:32-36` (`SIGN_LEFT`, `SIGN_BOUND`) |
 | The backed-up-preparation gate (points 6 to 8) before a broadcast | `crates/fbx-custody-service/src/pass.rs:2322-2345` (`broadcast`) |
 | The listener client has no `authorize`, `rail_state`, `sweep`, `top_up`, `execution_failed`, `funding_stop`, `rail_pause` or `reference_price` call on main | `crates/fbx-custody-service/src/lib.rs:768-2202` (every `/internal/v1/` path it calls) |
 | Slice 18 adds `authorize` and `rail_state` to that client | `q/18:crates/fbx-custody-service/src/lib.rs:2320-2360` |
 | Slice 18's adapter is one-shot: `reach` or `withdraw <id>`, then exit | `q/18:crates/fbx-custody-manual/src/main.rs:41-107` |
 | Slice 18's `Device::sign(terms, fee_cap: u64) -> Signed` is Bitcoin-shaped | `q/18:crates/fbx-custody-manual/src/session.rs:35-47` |
-| The Ethereum crate does not depend on `fbx-custody-api` | `crates/fbx-custody-ethereum/Cargo.toml:12-20` |
+| PR D (custody #35, the ambiguous cancel) specifies the custody client of `recovered` and `recovered_executed` | `q/zzc-d:specs/003a-4-ambiguous-cancel.md:237-241` |
+| The Ethereum crate does not depend on `fbx-custody-api`; `bip39` is a normal dependency | `crates/fbx-custody-ethereum/Cargo.toml:12-20` |
 | It sends only through an unlocked node account (`eth_sendTransaction`) and calls only at `latest` | `crates/fbx-custody-ethereum/src/lib.rs:275-285` |
 | `account_xpub` takes a mnemonic; `derive_address` already derives from an `Xpub` alone | `crates/fbx-custody-ethereum/src/lib.rs:324-356`, `:363-375` |
 | The paired reader's startup checks that the two providers **agree** on chain id and block 0; it pins no expected value | `crates/fbx-custody-ethereum/src/providers.rs:191-202`, `:372-376` |
 | The paired finality reader | `crates/fbx-custody-ethereum/src/providers.rs:330-337` |
-| The test token's `transfer` returns `bool`; it has no fee, pause, deprecation or blacklist | `contracts/TestUsdt.sol:12-50` |
+| The test token on main returns `bool` and has no controls; H4 adds `UsdtShapedToken.sol` and keeps `TestUsdt.sol` | `contracts/TestUsdt.sol:12-50`; `q/h4-token:contracts/UsdtShapedToken.sol` |
 | Exchange custody routes, including `sweep`, `top_up`, `execution_failed`, `funding_stop`, `rail_pause`, `rail_state`, `reference_price` | fbx-exchange `crates/fbx-api/src/internal.rs:132-164` |
+| `reference_price` answers BTC only | fbx-exchange `crates/fbx-api/src/internal_protocol.rs:1953-1969` |
+| `verified_run` answers the trusted time of its verification (`verified_at`) | fbx-exchange `crates/fbx-api/src/internal_protocol.rs:2292-2321` |
 | Exchange signed address: `index`, `nonce`, `operators`, all three or none; `address_requests` answers the next index | fbx-exchange `crates/fbx-api/src/internal.rs:256-289`, `:426-428` |
-| Exchange `watch` names house operations by `kind`, failed executions, and authorizations without a time | fbx-exchange `crates/fbx-api/src/internal_protocol.rs:2134-2146`, `:2216-2233`, `:2260-2262` |
-| Exchange `GET journal` answers `mainnet` | fbx-exchange `crates/fbx-api/src/internal_protocol.rs:1928-1950` |
+| No custody route lists the rail's journaled seat addresses | fbx-exchange `crates/fbx-api/src/internal.rs:132-164` |
+| Exchange `watch` names house operations by `kind`, failed executions, and authorizations **without a time** | fbx-exchange `crates/fbx-api/src/internal_protocol.rs:2134-2146`, `:2216-2233`, `:2260-2262` |
+| Exchange `GET journal` answers `mainnet`, not whether pilot rules hold | fbx-exchange `crates/fbx-api/src/internal_protocol.rs:1928-1950` |
+| The writer caps outstanding top-ups **per source address** across sweeps, net of completed sweeps' fees | fbx-exchange `specs/001zr-usdt-ethereum-format-gate.md:592-603` |
+| The operator tool prints the body it is about to sign (`describe`) before it signs | fbx-exchange `crates/fbx-operator/src/main.rs:112-113`, `lib.rs:651` |
 | Exchange EIP-1559 parser and sender recovery, with `bitcoin::secp256k1`'s recoverable signatures and `sha3` | fbx-exchange `crates/fbx-journal/src/transaction.rs:215`, `:236-256`, `:261` |
 | The writer's recovery functions exist; no route calls them on main | fbx-exchange `crates/fbx-server/src/writer.rs:2324`, `:2343`, `:2366`; `internal.rs:132-164` has no `recovered` |
 
@@ -77,21 +95,38 @@ Each row was read, not assumed. Custody lines are at fd0ad79 unless marked `q/18
 
 ## 2. Decisions
 
-Each decision gives its reason and the lines it supersedes. "Owner" marks a choice that needs
-Rahul; those are in section 7 instead.
+Each decision gives its reason and the lines it supersedes. A choice that needs Rahul is written
+as an owner decision in section 7, with its numbers.
 
-### D1. Bitcoin is a watch-only descriptor wallet and a hardware signer, through PSBTs
+### D1. Bitcoin is a watch-only wallet, and every pilot-rules journal uses it
 
-**Decision.** For Variant M the node holds a watch-only descriptor wallet: public, ranged
-descriptors of the device's account key (`wpkh([fingerprint/84h/0h/0h]xpub/0/*)` on mainnet; coin
-type `1h` on testnet4 and regtest), imported by the operators at the ceremony. The node never
-holds a private key and has nothing to unlock. `plan` keeps building the funded PSBT
-(`walletcreatefundedpsbt`, change to the journaled house address). The node then adds key
-origins (`walletprocesspsbt` with `sign` false and `bip32derivs` true). The device signs the
-PSBT. The adapter finalizes it on the node (`finalizepsbt`) and checks the result (1zs 2.3 item 4).
+**The wallet.** The node holds one watch-only descriptor wallet with exactly one descriptor:
 
-**What changes in the backend.** A new constructor, `BitcoinNode::connect_watch_only(rpc,
-journal, keys)`, used only by `fbx-custody-manual`. Against today's `connect_pilot` checks:
+`wpkh([F/84h/C/Ah]XPUB/0/*)`
+
+- `F` is the device's master fingerprint. `XPUB` is the account key exported from the device.
+- `C` is `0h` on mainnet and `1h` on testnet4 and regtest. `A` is the dedicated account (D15).
+- The descriptor has `active` true, `internal` false, and a range that covers every journaled
+  index. It carries the original `timestamp`, kept in the backups, so a restore on a fresh pruned
+  node rescans from the right block (D17).
+- There is no internal (`/1/*`) branch: change goes to the house through `changeAddress`.
+- Index 0 is the house. Seat addresses take indices 1, 2, and so on.
+
+**Allocation is the adapter's, not the wallet's.** The adapter derives every address itself, with
+rust-bitcoin, from the configured `XPUB`. It never calls `getnewaddress`. At start, and before
+every new binding, it:
+
+1. reads every journaled Bitcoin `deposit_address` and `house_address` of the rail (H10 adds the
+   read);
+2. finds each one's index by deriving `/0/i` for `i` up to the descriptor's range, and stops the
+   start if any journaled address is not derived from the descriptor;
+3. takes the next index as one past the highest journaled one, and widens the descriptor's range
+   with `importdescriptors` when needed;
+4. refuses, before the device shows it, any address that equals a journaled one.
+
+So a wallet restored with an old next index cannot hand out an address that is already bound.
+
+**What `connect_watch_only(rpc, journal, keys)` checks**, against today's `connect_pilot`:
 
 | Today's check (`lib.rs`) | Under `connect_watch_only` |
 | --- | --- |
@@ -99,199 +134,323 @@ journal, keys)`, used only by `fbx-custody-manual`. Against today's `connect_pil
 | Block filter index (`:606-612`) | Kept |
 | A missing wallet is refused, none created (`:621-627`) | Kept |
 | A legacy wallet is refused (`:637-642`) | Kept |
-| An **unencrypted** wallet is refused (`:643-648`) | **Inverted.** Refuse a wallet with private keys enabled (`getwalletinfo.private_keys_enabled` true) and refuse an encrypted one (`unlocked_until` present). A watch-only wallet has nothing to encrypt |
-| Lock and confirm after opening (`:649-652`), the passphrase and `UNLOCK_SECONDS` | **Removed.** Nothing is ever unlocked |
-| — | **New.** Every active descriptor (`listdescriptors`, public form) names the configured device fingerprint and account xpub, and no other key |
-| — | **New.** The address labelled `house` derives from those descriptors and is the rail's journaled, two-key `house_address` |
+| An **unencrypted** wallet is refused (`:643-648`) | **Inverted.** Refuse a wallet with private keys enabled (`getwalletinfo.private_keys_enabled` true) and refuse an encrypted one (`unlocked_until` present) |
+| Lock and confirm (`:649-652`), the passphrase, `UNLOCK_SECONDS` | **Removed.** Nothing is ever unlocked |
+| — | **New.** `listdescriptors` returns exactly the one descriptor above, with the configured `F`, `C`, `A` and `XPUB`. Any other descriptor, active or not (an `addr(...)` one included), is refused |
+| — | **New.** The address labelled `house` is `/0/0` of that descriptor and is the rail's journaled, two-key `house_address` |
 | Wallet born after the pruned blocks (`:662`) | Kept |
 
-The fee rate stops being a constant on mainnet (H9): the node's `estimatesmartfee` for 6 blocks
-in conservative mode, never below `FEE_RATE`, and refused before the device is asked when the
-whole fee passes 5,000 sat (1m section 4). Regtest keeps `FEE_RATE`.
+**Where the node runs, and what it is trusted for.** The node stays where spec 1p puts it, on the
+custody host. The adapter trusts it only for chain reads (confirmations, spends, the mempool) and
+as the broadcast channel. It never trusts it for what is signed. Input amounts are read from each
+input's full previous transaction in the PSBT, whose txid the adapter checks against the outpoint
+(D4). Where the node runs is also an owner input (section 7).
 
-**How a mainnet journal selects the variant.** The journal does not, and cannot: a mainnet
-journal gains no key after its launch (1zr section 2), and the variant is about where keys live,
-which replay cannot see. The binary selects it. A mainnet journal is served only by
-`fbx-custody-manual` with `connect_watch_only`. `fbx-custody-service` reads `mainnet` from
-`GET journal` (exchange `internal_protocol.rs:1941`) and refuses to start when it is true, and
-`connect_pilot` refuses `Journal::Mainnet`. The encrypted hot wallet stays for the automated
-service on test journals, rehearsal journals included. A later amendment may lift the refusal.
+**Fees** are D5's.
 
-**Reason.** 1zs section 1: no spending key on any server. An encrypted hot wallet is a spending
-key on a server. Bitcoin Core's own external-signer design is exactly this split (watch-only
-wallet, PSBT, HWI).
+**Which journals take which path.** Every pilot-rules journal, the rehearsal journals included,
+uses `fbx-custody-manual`, this wallet and the device. The encrypted hot wallet is only for
+test-rules journals. The binary enforces this:
+
+- `fbx-custody-service`'s `main` reads `GET journal` and refuses to start when `mainnet` or
+  `pilot_rules` is true. H10 adds `pilot_rules` to that answer.
+- `fbx-custody-manual` has only `connect_watch_only`, which refuses a test-rules journal.
+- `connect_pilot` accepts regtest only. It stays because the service's library tests exercise the
+  pilot-rules logic on regtest, and the daemon reuses that logic (D7).
+- The testnet4 and Sepolia runs that gate the first mainnet send (1m section 4) count only when
+  `fbx-custody-manual` made them with this wallet and the physical device. Their record says so.
+
+The journal cannot carry the variant itself: a mainnet journal gains no key after launch (1zr
+section 2), and replay cannot see where keys live.
+
+**Reason.** 1zs section 1: no spending key on any server. Bitcoin Core's external-signer design is
+the same split. If rehearsals used the hot wallet, the device path would first meet a real chain
+on mainnet.
 
 **Supersedes.** 1m section 4 "Bitcoin wallet" (1m:311-317) for Variant M; it now applies to the
-automated variant only. Brief 19's "watch-only" was right.
+automated variant on test-rules journals only.
 
 ### D2. Ethereum keys never touch a server
 
-**Decision.** The adapter holds the account extended public key at `m/44'/60'/0'/0`, exported
-from the device once at the ceremony, with its fingerprint. It derives every address by public
-derivation (`derive_address`, which exists). Index 0 is the house, as today. Before an address
-is journaled, the device shows the address for its path, the owner compares it with the
-adapter's, and only then do both operators sign the `deposit_address` (or the `house_address`).
-Signing is on the device only. `account_xpub(mnemonic)` stays for anvil fixtures and is never
-called by the adapter; a test fails if the adapter binary links a mnemonic parser.
+**Decision.** The adapter holds the account extended public key at `m/44'/60'/A'/0` of the
+dedicated seed (D15), exported from the device at the ceremony with its fingerprint. It derives
+every address by public derivation (`derive_address`, which exists). Index 0 is the house.
+Before an address is journaled, the owner checks it on the device as D13 says, and only then do
+both operators sign it. Signing is on the device only.
 
-**Reason.** 1zs section 1, and 1zr's "both operators sign every seat address after the owner has
-seen the address on the device's screen" (1zr:158-162). The xpub links all seat addresses; it is
-kept on the adapter host and in the `age` backups, never in the journal (1zr open question 2).
+`account_xpub`, `bip39` and the `Anvil` harness move behind a `fixtures` feature that only tests
+enable. CI checks that `cargo tree -e normal -p fbx-custody-manual` lists no `bip39`.
 
-**Supersedes.** 3b:15 (seed in SSM, local signing) and 1m:318-321 ("One BIP-39 seed in SSM").
-Their text now applies to the automated variant.
+**Reason.** 1zs section 1, and 1zr:158-162 ("both operators sign every seat address after the
+owner has seen the address on the device's screen"). The xpub links all seat addresses; it stays
+on the adapter host and in the backups, never in the journal (1zr open question 2).
+
+**Supersedes.** 3b:15 (seed in SSM, local signing) and 1m:318-321. Their text now applies to the
+automated variant.
 
 ### D3. Deposit addresses are bound on the USDT rail only
 
 **Decision.** One `deposit_address` per seat per Ethereum network, on the `USDT/*` rail, with
-`index`, `nonce` and both operators' signatures. The `ETH/*` rail takes none. ETH is house gas
+`index`, `nonce` and both operators' signatures. The `ETH/*` rail takes none; ETH is house gas
 only. A top-up's destination is checked against the USDT binding. The house has two
 `house_address` records at index 0, one per rail.
 
-**Reason.** The exchange refuses the ETH binding today and will keep doing so (1zr:150-153). The
-exchange is the journal writer, so its format wins.
+**Reason.** The exchange refuses the ETH binding and will keep doing so (1zr:150-153).
 
-**Supersedes.** 3b:19 ("Both rails' `deposit_address` records bind that address").
+**Supersedes.** 3b:19.
 
-### D4. Ethereum transactions are encoded and checked by our own codec; a device signs them
+### D4. Sign what you see: the adapter checks before and after the device
 
-**Decision.** One approach. The adapter builds every unsigned EIP-1559 (type 2) transaction
+**The rule.** The adapter enforces what is signed, in its own process, with its own decoders
+(rust-bitcoin; the codec below for Ethereum). It never relies on the node or the device alone.
+Every attempt kind on both rails passes two checks: one before the device is asked, one after.
+
+**Before the device (Bitcoin).** The adapter decodes the complete PSBT and its unsigned
+transaction and refuses it unless all of these hold:
+
+- the inputs are exactly the authorized outpoints;
+- each input carries its full previous transaction, whose txid matches the outpoint; the amount
+  is read from it, never from `witness_utxo` alone, and the two must agree;
+- each input is P2WPKH, and its key derives from the configured `XPUB` at the path the PSBT names,
+  under the dedicated account;
+- by kind: a `send` or `bump` has one output paying exactly `amount` to `destination` and at most
+  one more, to the house; a `cancel` has exactly one output, to the house;
+- the fee (inputs minus outputs) is at most the request's cap, and meets D5's replacement rule;
+- `nVersion` is 2; every `nSequence` is `0xfffffffd`; `nLockTime` is 0 or a block height not above
+  the node's tip at the check (Core's anti-fee-sniping sets it to the tip);
+- no input carries a sighash-type field other than `ALL` (0x01);
+- no global, input or output map carries an unknown or proprietary key, a redeem script or a
+  witness script; output key paths, if present, are the house's only;
+- the terms equal the journaled authorization (destination, amount, outpoints), and, for a resumed
+  attempt, the journaled preparation.
+
+**After the device (Bitcoin).** The device returns a signed PSBT. The adapter:
+
+- checks the PSBT's unsigned transaction is byte for byte the one it checked;
+- requires, for every input, exactly one signature, from the key it derives at that input's path;
+  DER, low-S, ending in sighash byte 0x01; valid against the BIP 143 sighash for `SIGHASH_ALL`,
+  computed by rust-bitcoin with the checked amounts;
+- finalizes in its own process (witness `[signature, public key]`) and checks that the
+  transaction without witnesses is byte for byte the checked one.
+
+The node's `finalizepsbt` is not used. Signed bytes leave the adapter host only in the `prepared`
+call to the journal, and reach the node only at `broadcast`, after the backup gate. A resumed
+broadcast of the journal's bytes runs the after-check again against the authorization: every
+witness is re-verified against the BIP 143 sighash.
+
+**Before and after the device (Ethereum).** The adapter builds every unsigned type 2 transaction
 itself, with every field explicit: chain id, nonce, max priority fee, max fee, gas limit, `to`,
-value, data, and an empty access list. It encodes with a short codec written here (RLP through
-`alloy-rlp` 0.3.17, Keccak-256 through `sha3`, as 3b:129 measured). The device signs. The adapter
-then decodes the signed bytes with the same codec and refuses them unless the unsigned part is
-byte for byte the one it built and the recovered sender is the operation's sender. The exchange
-writer decodes the same bytes again with its own parser and recovers the signer at `prepared`
-(1zr check 5a; exchange `transaction.rs:215-261`). That is the independent second decoder.
+value, data, and an empty access list. Before the device it checks them against the authorization
+and the rail: the chain id and token (1zr section 3), the nonce, the sender's path, `to`, value
+and data by kind (1zs 2.3 item 4; 1zr check 4), the gas limit (D5), and the fee bound against the
+cap. After the device it decodes the signed bytes and refuses them unless the unsigned part is
+byte for byte the one it built, `s` is low, the y-parity is 0 or 1, and the recovered sender is
+the address it derives at that path. The exchange writer decodes the same bytes again with its own
+parser and recovers the signer at `prepared` (1zr check 5a), so there are two independent decoders.
 
-**The device tool's requirement.** The tool that drives the device is chosen **per the H3
-spike**, which is running now. Whatever it is, it must:
+**The codec.** A short codec written here: RLP through `alloy-rlp` 0.3.17, Keccak-256 through
+`sha3`, as 3b:129 measured. Not Alloy: it failed this workspace's audit (`paste`,
+RUSTSEC-2024-0436) and brings 163 crates.
 
-1. Sign a type 2 transaction from exactly the fields the adapter gives, filling none from a
-   provider and changing none.
-2. Sign from `m/44'/60'/0'/0/<i>` for index 0 and any seat index.
-3. Hand back the signed bytes, or y-parity, `r` and `s`, to the adapter's memory (standard output
-   or a library call). It writes no file and never broadcasts. It needs no RPC URL.
-4. Take nothing secret on its command line or in its environment.
-5. Show on the device the destination, the amount and the maximum fee. For mainnet Tether it
-   shows the token amount and destination in clear. For the test token it shows at least the
-   contract and the data; the adapter shows its decoded terms beside it (owner question 3).
-6. Drive the vendor's emulator headless in CI, with the confirmation pressed by the test, through
-   the same code path the physical device uses.
-7. Export the account xpub and show an address for a path.
-8. Be pinned by version and SHA-256, as `check/anvil.sh` pins Foundry.
+**The device tool.** The tool that drives the device is chosen **per the H3 spike**. It must:
 
-The same holds for Bitcoin with HWI's `signtx` (PSBT on standard input, spec 5), `getxpub` and
-`displayaddress`.
+1. sign exactly the PSBT or the type 2 fields the adapter gives, filling none from a provider;
+2. sign from the dedicated account's paths (D15) for index 0 and any seat index, with no
+   non-standard-path warning, or H3 records the warning;
+3. hand the signed PSBT or signed transaction back to the adapter's memory; write no file; never
+   broadcast; need no RPC URL;
+4. take nothing secret on its command line or in its environment;
+5. show destination, amount and fee on the device (D14);
+6. drive the vendor's emulator headless in CI, with the screen readable and the confirmation
+   pressed by the test, through the same code path the physical device uses;
+7. export the account xpub and show an address for a path;
+8. be pinned by version and SHA-256, as `check/anvil.sh` pins Foundry.
 
-**Reason, on the specs' own criteria.** Few dependencies: Alloy failed this workspace's audit
-(3b:129, `paste`, RUSTSEC-2024-0436) and brings 163 crates; `alloy-rlp` adds one crate (`bytes`).
-Bytes the adapter can check before and after the device: only bytes the adapter built can be
-compared byte for byte; a tool that builds its own transaction from arguments (`cast mktx`) leaves
-the adapter decoding someone else's choices. An emulator in CI: the codec is pure and runs
-anywhere; the tool's emulator path is what H3 measures.
+**Reason.** 1zs 2.3 item 4 already requires the full decode before the device. Code review found
+that a device can show the true outputs while signing with `SIGHASH_NONE`, and a hostile relay
+can then redirect the inputs. Only checks in the adapter close that.
 
-**Supersedes.** 1zs:135 ("Alloy for Ethereum"), 1zs:2300 (`cast mktx` as the choice; it becomes
-one candidate for the H3 tool), and 1m:320-321 ("Alloy's primitives and RLP"). 3b:129 stands.
+**Supersedes.** 1zs:135 ("Alloy for Ethereum"), 1zs:2300 (`cast mktx` as the choice; it is one H3
+candidate), 1m:320-321. 3b:129 stands.
 
-### D5. One top-up formula
+### D5. Fees, caps and the top-up formula
 
-**Decision.** For a sweep of seat address `s`:
+**The cap is checked before authorization.** `PlanRequest` carries the fee cap. `plan`,
+`plan_bump` and `plan_cancel` refuse a plan over it, so no authorization is journaled for an
+attempt that could never be signed.
 
-- `G_token` = 90,000 gas, the gas limit of every token transfer (a sweep or a USDT withdrawal).
-  `G_eth` = 21,000, the gas limit of a top-up and of a cancel. These are 1m section 3's numbers.
-  The planner also asks both providers for `eth_estimateGas` of the actual call and refuses to
-  plan when either answer is above the gas limit. The estimate is a check, not the limit.
-- `F` is the max fee per gas of the sweep. It is at most `F_max`.
+**Bitcoin, mainnet.** Sizes for P2WPKH: a send or bump with change is `73 + 68n` vB for `n`
+inputs (141 vB for one input); a cancel is `42 + 68n` vB (110 vB). Core's incremental relay fee
+is 1 sat/vB. The rate is the node's `estimatesmartfee` for 6 blocks, conservative, chosen by the
+journal's network; an estimator error refuses the plan, with no fallback. Regtest keeps `FEE_RATE`.
+
+The rules, all checked at plan time:
+
+1. **At most one bump per withdrawal.** After that, the way on is a cancel.
+2. **A cancel always fits.** A send may pay at most `cap − cancel size − send size`; a bump at
+   most `cap − cancel size`.
+3. **A replacement pays against what can be in a mempool, not the sum.** Our attempts conflict,
+   so only one is in any mempool. A bump pays `max(rate × size, send fee + size)`. A cancel pays
+   `max(rate × size, highest fee of our broadcast attempts + size)`. A cancel of an attempt that
+   was never broadcast pays `rate × size`, never 3 sat/vB.
+4. A plan that breaks a rule is refused and reported. Nothing is signed.
+
+Worked through for one input and the 5,000 sat cap of 1m section 4:
+
+| Step | Fee |
+| --- | --- |
+| Send at 25 sat/vB | 25 × 141 = 3,525 sat |
+| Bump: at least 3,525 + 141 = 3,666, at most 5,000 − 110 = 4,890 | up to 4,890 sat (34 sat/vB) |
+| Cancel after the largest bump | 4,890 + 110 = 5,000 sat, inside the cap |
+| Cancel of a never-broadcast attempt at 25 sat/vB | 25 × 110 = 2,750 sat |
+
+Today's code would charge 3,948 for that bump and 7,803 for the cancel (`cancel_fee`, the sum of
+every replaced fee plus 3 sat/vB), over the cap. D8 replaces it.
+
+The cap still bounds the market the pilot can use. With 5,000 sat, a one-input send is planned
+only up to 33 sat/vB (`(5000 − 110 − 141) / 141`), and a cancel alone fits up to 45 sat/vB. Above
+that, funds stay where they are and the rail reports. Owner decision 5 is whether to keep 5,000.
+
+**Ethereum.** Nodes take a replacement only when both the max fee and the priority fee rise by at
+least 10%. So:
+
+- a send or sweep is planned with `F ≤ F_max × 100 / 121`;
+- a bump with `F ≥ 1.1 × previous` and `F ≤ F_max × 10 / 11`;
+- a cancel with `F ≥ 1.1 × previous` and `F ≤ F_max`.
+
+At the certification profile's `F_max` = 11,235,955,056 wei: sends up to 9,285,913,269 wei, bumps
+up to 10,214,504,596 wei, cancels up to `F_max`. The house reserve, `111,000 × F_max` =
+1,247,191,011,216,000 wei, covers a withdrawal bumped to its ceiling plus a cancel at `F_max`
+(1,155,260,469,816,000 wei). The 1m section 3 inequality `267,000 × F_max ≤` the committed budget
+is unchanged. If the base fee passes `F_max`, nothing of ours can be mined. The hold stays, the
+rail pages, and raising the budget is the owner's call.
+
+**Choosing F.** `F = 2 × base fee + p`, where the base fee is the higher of the two providers'
+latest blocks and `p` is the higher of their `eth_maxPriorityFeePerGas`, at most `F / 2`. A plan
+whose `F` passes its ceiling above is refused.
+
+**The top-up formula.** For a sweep of seat address `s`:
+
+- `G_token` = 90,000 gas, the limit of every token transfer (a sweep or a USDT withdrawal).
+  `G_eth` = 21,000, the limit of a top-up and of a cancel. These are 1m section 3's numbers. The
+  planner asks both providers for `eth_estimateGas` of the actual call and refuses to plan when
+  either answer is above the limit. The estimate is a check, not the limit.
 - `B = G_token × F`, the sweep's fee bound.
 - `S` = the seat's final ETH balance at the agreed cut.
 - **Top-up = max(0, ceil(3 × B / 2) − S)**, in wei. Zero means no top-up.
-- The sweep is then planned with a fee bound at most the seat's final balance. If fees rose past
-  `F`, the sweep waits or a second top-up of the same sweep follows.
+- The 1.5 factor also pays for a bump of the sweep (`1.1 × B`) or a cancel by the seat.
 
-Limits on a top-up, all checked before authorization:
+**The two caps the writer enforces, both checked by the adapter first:**
 
-| Limit | Value | Set where |
-| --- | --- | --- |
-| Top-ups of one sweep, summed | 10^16 wei (0.01 ETH) | Exchange format constant (1zr check 2), checked by the writer and replay; the adapter checks it first |
-| `F_max` | The adapter's launch setting. It must satisfy `267,000 × F_max ≤` the committed ETH budget. For the certification profile's 0.003 ETH that is 11,235,955,056 wei (`python3 -c "print(3*10**15//267000)"`) | Adapter configuration; the start refuses a value that fails the inequality |
-| House reserve | After a top-up, its value and its own gas, the house's final ETH must still cover one withdrawal and one cancel, `111,000 × F_max` | Adapter planner (1m section 3's per-sender reserve) |
-| Profile budget | The committed funding (1m section 3) | The preflight |
+1. **Per sweep** (1zr check 2): this top-up plus every other top-up of the same sweep that is open
+   or has a live completion, at most 10^16 wei.
+2. **Per source address** (1zr:592-603): this top-up plus every top-up of any sweep from that seat
+   that is open or has a live completion, less the `network_fee` of every live completion of a
+   sweep from that seat, at most 10^16 wei. A reopened completion is no longer live: its top-up
+   stops counting only if the top-up itself is reopened, and its fee stops being subtracted.
 
-The gas-limit constants and the 3/2 factor live in the new planner module
-(`crates/fbx-custody-ethereum/src/plan.rs`). The cap constant mirrors the exchange's.
+When the formula asks for more than the source cap admits, the adapter asks for `cap − outstanding`
+if the seat can then pay `B`; otherwise it plans no sweep, pages `top_up_capped`, and the tokens
+wait. It never asks the writer for an amount it knows the writer refuses.
 
-**Reason.** 1m section 3 (2026-12-13) is the newest and most exact text, and its formula
-is this one with `S` = 0. The `− S` term from 3b:57 and brief 22 makes an already funded seat
-cost nothing. 3b's separate "launch-configured per-top-up cap, default 0.01 ETH" duplicated the
-format constant and is dropped.
+**Planner rules.** One live operation per sender: the planner is stricter than the writer, which
+allows several at different nonces (1zr check 5). No new sweep or top-up for a seat while one of
+the same kind is open. A `client_id` is deterministic: for a top-up, `sweep id × 16 + ordinal`;
+for a sweep, `seat index × 2^20 + the count of sweeps from that seat in the journal`. A crash
+after the call and a retry then repeat the same request instead of funding the seat twice. The
+house reserve subtracts the fee bounds of live house attempts. `F_max` is checked at start: a value
+that fails the 1m inequality stops the daemon.
 
-**Supersedes.** 3b:57 (the launch-configured cap), 3b:217 (the owner approving that cap), and
-1m:212-213 ("1.5 times the sweep's estimated fee", now the formula above). Brief 22's "estimate
-the actual call" becomes a check against the fixed limit.
+**Reason.** 1m section 3 (2026-12-13) gives the formula with `S` = 0; the `− S` term from 3b:57 and
+brief 22 makes an already funded seat cost nothing. 3b's separate launch cap duplicated the format
+constant and is dropped.
+
+**Supersedes.** 3b:57, 3b:217 and 1m:212-213.
 
 ### D6. R1x and recovery use the exchange's two recovery routes
 
-**Decision.** A mined attempt that the journal holds no preparation for is recorded by:
+**Decision.** A mined attempt the journal holds no preparation for is recorded by:
 
 - `POST /internal/v1/recovered`: form (a), the preparation with its final completion in one
-  writer transaction. On Ethereum it carries the receipt gas. This covers 1zs R1x (an expired
-  attempt mined while the rail is paused) and plan 1zzc's recovery from `ambiguous`.
+  writer transaction (with receipt gas on Ethereum). It covers 1zs R1x and plan 1zzc's recovery
+  from `ambiguous`.
 - `POST /internal/v1/recovered_executed`: form (b), Ethereum only, the preparation with its final
   `attempt_execution_failed`.
 
-Neither is on exchange main 1e088cd3 (`internal.rs:132-164`). Both are specified in plan 1zzc
-section 15 (exchange commit 9acd5aa1) and are being built as PR E (H6). Slice 23 uses both; slice
-19 uses `recovered` for Bitcoin. Neither slice's recovery test starts before PR E merges and
-custody's exchange pin moves to it.
+Neither is on exchange main 1e088cd3. Both are in plan 1zzc section 15 (exchange commit 9acd5aa1),
+being built as PR E (H6). Their custody client calls belong to custody PR D (#35,
+`q/zzc-d:specs/003a-4-ambiguous-cancel.md:237-241`); H2 does not add them, and the daemon reuses
+them. Bitcoin's recovery test is slice 19b, after PR E merges; Ethereum's is in slice 23.
 
-**Reason.** 1zs:191-199: R1x bytes enter the journal only with their final inclusion, in one
-writer call. Brief 23 left this out.
+**Reason.** 1zs:191-199: R1x bytes enter the journal only with their final inclusion.
 
-### D7. One long-running adapter daemon holds the lease and runs the monitor
+### D7. One adapter daemon holds the lease, runs the monitor and records outcomes
 
-**Decision.**
+**One process.** `fbx-custody-manual run` is one process with a fresh holder id per start (1zs
+2.3 item 1). It takes the lease and renews every 10 s from one renewal task for its whole life.
 
-- `fbx-custody-manual run` is one process with a fresh holder id per start (1zs 2.3 item 1). It
-  takes the lease and renews every 10 s from one renewal task, for the life of the process.
-- The same process runs the **unattended monitor** every minute: provider and node checks, token
-  checks, the deposit feed and cursor, reconciliation, holdings and the funding stop, explorer
-  checks, pages for an expired attempt at 30 and 60 minutes, and the stale-backup stop. Every one
-  of these writes is fenced, so the writer of them must be the lease holder. That is why monitor
-  and signer are one process.
-- A **device session** is a sub-task of the daemon. Operator commands (`withdraw <id>`,
-  `cancel <id>`, `bump <id>`, `sweep`, `top-up`, `bind <account> <rail>`, `recover`) are thin
-  clients of a local Unix socket the daemon owns (mode 0600, owner only). At most one device
-  session runs at a time. The device is attached only during a session (1zs owner ruling 2).
-- **Killing a client** ends its session: the daemon drops every unjournaled signature of it. The
+**The monitor** runs in the same process every minute: provider and node checks, token checks, the
+deposit feed and cursor, reconciliation, holdings and the funding stop, explorer checks, expiry
+pages at 30 and 60 minutes, and the stale-backup stop. Every one of these writes is fenced, so the
+writer of them must be the lease holder. That is why monitor and signer are one process.
+
+**Outcomes.** The daemon runs 3a-3 section 6's outcome legs for Bitcoin from slice 19 and for
+Ethereum from slice 23: removals (6a), status, `completed` at finality, `failed` with proof,
+`paid_twice`, `reopened`, `failure_reversed`, `paid_twice_reversed`, and the broadcast of journaled
+bytes. It uses the service's `Pass` code. H1 splits `Pass` so its outcome legs need only a
+`CustodyWrite` backend, and the new-attempt legs (plan, authorize, sign) take a signing step that
+is injected: the hot `Signer` for the service, the device session for the daemon (D8).
+
+**Device sessions** are sub-tasks:
+
+- Operator commands (`withdraw`, `cancel`, `bump`, `sweep`, `top-up`, `bind`, `recover`) are thin
+  clients of a local Unix socket. A client sends only an operation id. `recover` decides from the
+  daemon's own chain reads, never from a txid or block a client gives.
+- The daemon runs as a dedicated system user. The socket sits in a 0700 directory, and the daemon
+  checks each client's uid with `SO_PEERCRED`. A lock file stops a second daemon from taking the
+  socket.
+- At most one device session runs at a time. The device is attached only during a session (1zs
+  owner ruling 2). Device calls run off the async runtime (a child process or `spawn_blocking`),
+  so they cannot starve renewals. `KillMode=control-group` ends an orphaned tool child.
+- Authorization happens inside the session, just before the device is asked, so queued requests
+  do not age.
+- Killing a client ends its session; the daemon drops every unjournaled signature of it. The
   monitor keeps running.
-- **Lease loss** (a renewal refused, failed, late, or answered with another token): the daemon
-  drops every unjournaled signature, stops every task, pages `lease_lost`, and exits with slice
-  18's "start again" code. systemd restarts it. The new process is a new holder, so the token
-  rises and the writer's fence refuses anything the old one might still send.
-- **No silent displacement.** The exchange refuses another holder while the lease is live (409
-  `held`). A takeover is possible only after 30 s without renewal. The daemon pages on every
-  start (the token it took) and every loss. systemd's watchdog (`WatchdogSec`) restarts and pages
-  a daemon whose monitor misses two runs.
-- **After a restart** the daemon resumes a prepared attempt from the journal's bytes (spec 5, gate
-  8). It cannot resume an authorization an earlier process made, because `watch` gives no
-  authorization time (exchange `internal_protocol.rs:2216-2233`); it pages and the operator
-  cancels (1zs 2.4). Overseer question 1 asks whether to add that time.
+
+**Lease loss** (a renewal refused, failed, late, or answered with another token): the daemon drops
+every unjournaled signature, stops every task, pages `lease_lost`, and exits with slice 18's
+"start again" code. systemd restarts it as a new holder; the token rises and the writer's fence
+refuses anything the old process might still send.
+
+**Resume, not cancel.** After a restart the daemon resumes an inherited attempt under its own,
+higher token, as 1zs 2.4 says:
+
+- a prepared attempt from the journal's bytes, after D4's after-check;
+- an authorized `send` or `bump` by asking the device again for the same terms, when its age is
+  under the limit. The age is `verified_at` (from `verified_run`) minus the authorization's `time`
+  (H10). The daemon refuses when that passes 45 minutes: the 50-minute rule less the 5 minutes by
+  which `verified_at` can be old;
+- a cancel, a sweep or a top-up with no age limit: R1 to R3 apply to withdrawal sends and bumps
+  only (1zs R1; 1zs section 0).
+
+**Nothing stops silently.**
+- The daemon pages on every start (with the token it took) and every loss.
+- systemd's watchdog restarts a daemon whose monitor misses two runs, except during a device
+  session, when the session's own renewal is the liveness signal.
+- **Outside the host:** the exchange pages when the custody lease has gone unrenewed for 5
+  minutes. It already holds the lease state. This is the minimum this chain needs from the paging
+  work (queue slice 28), and it is a condition for mainnet funding. Its test belongs to slice 28:
+  `an_unrenewed_custody_lease_pages_from_outside_the_adapter_host`.
 
 **How slice 18 becomes the daemon (H8).** The renewal task moves from the session to the process.
-`Session::withdraw(self, id)` becomes a sub-task that borrows the daemon's lease handle and
-returns when the attempt is broadcast or refused. `reach` stays a one-shot command. `withdraw
-<id>` becomes a client of the socket. Slice 18's tests keep their names and run through the
-daemon.
+`Session::withdraw(self, id)` becomes a sub-task that borrows the daemon's lease handle. `reach`
+stays a one-shot command. `withdraw <id>` becomes a client of the socket. Slice 18's tests keep
+their names and run through the daemon.
 
-**Supersedes.** Nothing in another spec says otherwise. 1zs:403 gains a sentence that names this
-topology.
+### D8. The target interface (H1)
 
-### D8. The interface amendment, written out (H1)
-
-**Decision.** This is the target API. It replaces spec 3b's "Interface amendment" (3b:104-123),
-which was never adopted, and spec 3a-3's shape of the interface. Names follow the built crate
-where 3b and the crate differ.
+This replaces spec 3b's "Interface amendment" (3b:104-123), which was never adopted, and 3a-3's
+shape of the interface. Names follow the built crate where 3b and the crate differ.
 
 ```rust
 pub enum Network {
@@ -309,21 +468,24 @@ pub struct BlockRef { pub hash: String, pub height: u64 } // 64 lower-case hex, 
 pub struct Identity { pub network: Network, pub txid: String, pub token: Option<String>,
                       pub to: Address, pub amount: u128, pub k: u32 }
 pub struct Holdings { pub cut: BlockRef, pub by_address: Vec<(Address, u128)>, pub pending: u128 }
-pub struct KeyOrigin { pub fingerprint: [u8; 4], pub path: Vec<u32> } // hardened bit set as in BIP 32
+pub struct KeyOrigin { pub fingerprint: [u8; 4], pub path: Vec<u32> } // hardened bit as in BIP 32
 pub struct Gas { pub used: u64, pub effective_price: u128 }
 
 pub enum Reservation {
-    Outpoints { outpoints: Vec<Outpoint>, fee: u128 },          // sorted, each once
-    Nonce { sender: Address, nonce: u64, fee_bound: u128 },     // fee_bound = gas_limit × max_fee
+    Outpoints { outpoints: Vec<Outpoint>, fee: u128 },       // sorted, each once
+    Nonce { sender: Address, nonce: u64, fee_bound: u128 },  // fee_bound = gas_limit × max_fee
 }
 pub enum Operation { Withdrawal, Sweep { source: Address }, TopUp { sweep: String } }
 pub struct Eip1559 { pub chain_id: u64, pub nonce: u64, pub max_priority_fee_per_gas: u128,
                      pub max_fee_per_gas: u128, pub gas_limit: u64, pub to: Address,
                      pub value: u128, pub data: Vec<u8> }
-pub enum Unsigned { Psbt(String), Eip1559(Eip1559) }
+pub enum Unsigned { Psbt(Vec<u8>), Eip1559(Eip1559) }
+pub enum SignedBytes { Psbt(Zeroizing<Vec<u8>>), Eip1559(Zeroizing<Vec<u8>>) } // memory only
 pub struct Terms { pub operation: String, pub attempt: u32, pub kind: AttemptKind,
                    pub to: Address, pub amount: u128, pub reserved: Reservation,
                    pub unsigned: Unsigned }
+/// Only `check_unsigned` makes one; a device or a signer takes nothing else.
+pub struct Checked { terms: Terms, fee: u128 }
 pub struct Signed { pub operation: String, pub attempt: u32, pub kind: AttemptKind,
                     pub tx: String, pub txid: String, pub reserved: Reservation,
                     pub fee: u128, pub change: Option<u32> }
@@ -336,7 +498,8 @@ pub enum Status {
 }
 pub struct Spender { pub txid: String, pub block: BlockRef, pub gas: Option<Gas> }
 pub struct PlanRequest { pub operation: String, pub attempt: u32, pub of: Operation,
-                         pub to: Address, pub amount: u128, pub next_nonce: Option<u64> }
+                         pub to: Address, pub amount: u128, pub fee_cap: u128,
+                         pub next_nonce: Option<u64> }
 
 pub trait Custody {
     fn network(&self) -> Network;
@@ -355,9 +518,14 @@ pub trait Custody {
 
 pub trait CustodyWrite: Custody {
     fn plan(&self, request: &PlanRequest, live: &[Terms]) -> impl Future<Output = Result<Terms, CustodyError>> + Send;
-    fn plan_bump(&self, live: &Terms, next: u32) -> impl Future<Output = Result<Terms, CustodyError>> + Send;
-    fn plan_cancel(&self, live: &[Terms], next: u32) -> impl Future<Output = Result<Terms, CustodyError>> + Send;
-    fn verify_signed(&self, terms: &Terms, replaces: &[Signed], fee_cap: u128, signed: &[u8]) -> impl Future<Output = Result<Signed, CustodyError>> + Send;
+    fn plan_bump(&self, live: &Terms, next: u32, fee_cap: u128) -> impl Future<Output = Result<Terms, CustodyError>> + Send;
+    fn plan_cancel(&self, live: &[Terms], next: u32, fee_cap: u128) -> impl Future<Output = Result<Terms, CustodyError>> + Send;
+    /// Before any signature: D4's check of the complete unsigned transaction.
+    fn check_unsigned(&self, terms: &Terms, replaces: &[Signed], fee_cap: u128) -> impl Future<Output = Result<Checked, CustodyError>> + Send;
+    /// After the signature: D4's check, then finalizing in this process.
+    fn verify_signed(&self, checked: &Checked, signed: &SignedBytes) -> impl Future<Output = Result<Signed, CustodyError>> + Send;
+    /// Before a resumed broadcast: every signature of journaled bytes against the authorization.
+    fn verify_journaled(&self, authorized: &Terms, signed: &Signed) -> impl Future<Output = Result<(), CustodyError>> + Send;
     fn payment(&self, signed: &Signed) -> Result<(Address, u128), CustodyError>;
     fn restore(&self, operation: &str, attempt: u32, kind: AttemptKind, tx: &str, network_fee: u128, change: Option<u32>) -> Result<Signed, CustodyError>;
     fn relock(&self, live: &[Reservation]) -> impl Future<Output = Result<(), CustodyError>> + Send;
@@ -369,40 +537,63 @@ pub trait CustodyWrite: Custody {
     fn spenders(&self, reserved: &Reservation) -> impl Future<Output = Result<Vec<Spender>, CustodyError>> + Send;
 }
 
-/// Keys the backend itself holds: the automated service on test journals only.
+/// Keys the backend itself holds: the hot node wallet, test-rules journals and library tests only.
 pub trait Signer: CustodyWrite {
-    fn sign(&self, terms: &Terms, replaces: &[Signed], fee_cap: u128) -> impl Future<Output = Result<Signed, CustodyError>> + Send;
+    fn sign(&self, checked: &Checked) -> impl Future<Output = Result<SignedBytes, CustodyError>> + Send;
+}
+/// The manual adapter's device (slice 18's trait, generalized).
+pub trait Device {
+    fn sign(&self, checked: &Checked, origin: &KeyOrigin) -> impl Future<Output = Result<SignedBytes, DeviceError>> + Send;
 }
 ```
 
-`prepare`, `bump` and `cancel` (the pre-authorization signing calls) leave `CustodyWrite`; they
-were superseded by 3a-3's `plan` boundary and move to `Signer` as test conveniences or go.
-`CustodyError` gains `Evidence(String)`: two providers disagree, one is stale or one names a
+**Where today's `terms_met` lives after H1.** In `check_unsigned`, rewritten on rust-bitcoin's own
+decoding (not the node's `decodepsbt`), with D4's sighash, lock-time, sequence and previous-
+transaction checks added, and `sign_cancel`'s copy merged into it. `Signer::sign` and
+`Device::sign` take only a `Checked`, which only `check_unsigned` can make, so no path can skip
+the check. Both paths call `verify_signed` after. `check_unsigned` also checks that
+`Terms.reserved` agrees with `Terms.unsigned` (the outpoints and fee, or the sender, nonce and fee
+bound).
+
+**Two node types.** `BitcoinNode<Hot>` (from `connect` and `connect_pilot`) implements `Signer`.
+`BitcoinNode<WatchOnly>` (from `connect_watch_only`) does not, so the type system keeps keys off
+the Variant M path.
+
+**`Pass` is split.** Its outcome legs are generic over `B: CustodyWrite`. Its new-attempt legs
+take an injected signing step. The service passes its `Signer`. The daemon runs only the outcome
+legs in its loop; new attempts happen in device sessions (D7).
+
+`prepare`, `bump` and `cancel` (the old sign-without-authorization calls) leave the traits.
+`CustodyError` gains `Evidence(String)`: two providers disagree, one is stale, or one names a
 finalized block its own chain does not hold. It pauses the rail. The Ethereum crate maps its
 `PairError` so: timeouts and unavailable answers to `Transport`, malformed answers to `Decode`,
-the rest to `Evidence`.
-
-Rules carried from 3b and kept: Bitcoin widens `u64` values losslessly; Ethereum converts 256-bit
-values with checked arithmetic; a value above the journal's 2^126 bound is refused, never
+the rest to `Evidence`. Rules carried from 3b: Bitcoin widens `u64` losslessly; Ethereum converts
+256-bit values with checked arithmetic; a value above the journal's 2^126 bound is refused, never
 truncated. `address` takes `None` on Bitcoin (1zr: `index` is null there) and `Some(i)` with
-`i ≥ 1` on Ethereum, refusing anything else. `origin` stays sorted and distinct.
+`i ≥ 1` on Ethereum, refusing anything else.
 
-**What changes, crate by crate.** H1 changes signatures and moves code. It adds no behaviour.
+**What H1 changes, crate by crate.** H1 moves code and changes signatures. It adds two kinds of
+behaviour on purpose: transaction building moves from `sign*` into `plan*` (so `Terms.unsigned`
+exists before authorization), and `check_unsigned` gains D4's new checks. The new `Holdings` and
+`balance(&BlockRef)` shapes are also new behaviour.
 
 | Crate | Change |
 | --- | --- |
 | `fbx-custody-api` | The types and traits above |
-| `fbx-custody-node` | Implements them. `final_height`, `in_chain` and `balance` take and give `BlockRef`. `sign`, `prepare`, `bump` and `cancel` move to `impl Signer`, available only from `connect` and `connect_pilot`. `verify_signed` is today's post-sign checks, moved. `key_origin` reads `getaddressinfo` |
-| `fbx-custody-service` | Takes `Signer`; amounts widen; `Reserved` becomes `Reservation`. Every existing test passes with type changes only |
+| `fbx-custody-node` | Implements them; `plan`, `plan_bump` and `plan_cancel` build and keep the PSBT; `check_unsigned` replaces `terms_met`; `verify_signed` replaces the node's `finalizepsbt`; D5's fee rules replace `replacing_rate` and `cancel_fee`; `Hot` and `WatchOnly` types |
+| `fbx-custody-service` | `Pass` split as above; amounts widen; `Reserved` becomes `Reservation` |
 | `fbx-custody-drill` | Amounts widen |
-| `fbx-custody-manual` (slice 18) | `Device::sign(&self, terms: &Terms, origin: &KeyOrigin) -> Result<Zeroizing<Vec<u8>>, DeviceError>`; the adapter then calls `verify_signed`. The test emulator signs through `Signer` |
-| `fbx-custody-ethereum` | Gains the `fbx-custody-api` dependency. The paired reader returns the shared `BlockRef` (hash without `0x`) and maps errors as above. It implements no trait yet; slices 20 to 23 fill it in |
+| `fbx-custody-manual` (slice 18) | `Device` as above; its test emulator signs through `Signer` |
+| `fbx-custody-ethereum` | Gains the `fbx-custody-api` dependency; returns the shared `BlockRef` (no `0x`) and maps errors; moves `bip39`, `account_xpub` and `Anvil` behind `fixtures` |
 
-**The landing rule.** H1 lands alone. No other custody change merges while it is open, and every
-open custody branch rebases onto it before its next push. It touches every crate's signatures, so
-a parallel change would conflict everywhere.
+**Tests H1 may change.** In the node crate, `tests/write.rs`, `tests/plan.rs` and `tests/pilot.rs`
+change call shapes; a fee assertion changes only where D5's new bump and cancel fees replace the
+old sums. Service, drill and manual tests change types only. Every other assertion stays.
 
-**Reason.** Issue #37's first finding: slices 19 to 24 all assume this API and none builds it.
+**The landing rule.** H1 opens only after these have merged, in this order: custody PR D (#35,
+the ambiguous cancel; it waits on exchange PR E and the pin move), slice 18 (`q/18`) and H4
+(`q/h4-token`). While H1 is open nothing else merges in custody, and every open custody branch
+rebases onto it before its next push.
 
 ### D9. The listener-client calls (H2)
 
@@ -418,17 +609,17 @@ Each call is a method on `fbx_custody_service::Exchange`. Each route was checked
 | `execution_failed {id, attempt, txid, block, gas}` | `POST /internal/v1/execution_failed` | `internal.rs:143`; body `:586` |
 | `funding_stop {rail, on}` | `POST /internal/v1/funding_stop` | `internal.rs:146`; body `:1560` |
 | `rail_pause {rail, cause}` | `POST /internal/v1/rail_pause` | `internal.rs:153`; body `:1546` |
-| `reference_price {asset}` | `GET /internal/v1/reference_price` | `internal.rs:156`, handler `:933-951` |
+| `reference_price {asset}` | `GET /internal/v1/reference_price` | `internal.rs:156`, handler `:933-951`. **BTC only** (`internal_protocol.rs:1953-1969`); ETH's price comes from the two public sources (1m section 3) |
 | `completed` and `paid_twice` with `gas` | existing routes | `internal.rs:138`, `:149`; `Completed.gas` at `internal_protocol.rs:1380-1399` |
 | `failed` with each spender's `gas` | existing route | `internal.rs:144` (1zr section 6, S6 amendment) |
 | `address` with `index`, `nonce`, `operators` | `POST /internal/v1/address` | `internal.rs:256-289` |
 | `address_requests` with the next `index` | `GET /internal/v1/address_requests` | `internal.rs:410-428` |
-| `watch` parsing: house operations (`kind`, `source`, `sweep`), `executions`, authorizations | `GET /internal/v1/watch` | `internal_protocol.rs:2134-2146`, `:2216-2233`, `:2260-2262` |
-| `reconcile` with an ETH gas entry and `u128` amounts | `POST /internal/v1/reconcile` | `internal.rs:155`; body `:1586` |
-| `recovered` (form (a)) | `POST /internal/v1/recovered` | **Not on main.** Plan 1zzc section 15, PR E (H6) |
-| `recovered_executed` (form (b)) | `POST /internal/v1/recovered_executed` | **Not on main.** Plan 1zzc section 15, PR E (H6) |
+| `watch` parsing: house operations (`kind`, `source`, `sweep`), `executions`, authorizations (with `time` after H10) | `GET /internal/v1/watch` | `internal_protocol.rs:2134-2146`, `:2216-2233`, `:2260-2262` |
+| `reconcile` on the ETH asset: each unjournaled final execution's gas is a `final_unjournaled_out` entry whose `amount` is that gas (1zr check 12); no new field | `POST /internal/v1/reconcile` | `internal.rs:155`; body `:1586`, entry `:1036-1045` |
+| The rail's journaled bindings | **H10** | — |
+| `recovered`, `recovered_executed` | **Not on main.** PR E (H6); client in custody PR D | — |
 
-### D10. The Ethereum reader pins the chain, not only agreement
+### D10. The Ethereum reader pins the chain, and a wrong pin cannot ship quietly
 
 **Decision.** Two providers agreeing with each other is not enough: two endpoints of the wrong
 chain agree. The paired reader takes an expected chain id and genesis hash from the journal's
@@ -438,45 +629,134 @@ network, and refuses to start, and pauses, unless both providers return exactly 
 | --- | --- | --- |
 | `ethereum` | 1 | `0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3` |
 | `ethereum-sepolia` | 11,155,111 | `0x25a5cc106eea7138acab33231d7160d69cb777ee0c2c553fcddf5138993e6dd9` |
-| `ethereum-anvil` | 31,337 | The harness's own anvil block 0, read once at start and passed in |
+| `ethereum-anvil` | 31,337 | Read by the harness from its own anvil process at start, not through the two endpoints under test or the fault proxy |
 
-The two genesis hashes are from general knowledge, **not measured here**. The 2026-11-16 spike
-found both providers agree on genesis (3b:27) but did not record the value. Slice 20 measures
-both on the owner's two providers, records the read command and the answer, and pins them in code
-beside the chain ids. The check runs at start, on every reconnect, every minute with the token
-checks, and immediately before every send.
+**Provenance.** The two hashes above are from general knowledge; one reviewer's recall agrees,
+which is still not a measurement. Slice 20 records each pin with three independent sources: the
+owner's two providers and a third that is not a provider (a local client's built-in genesis or
+the client's published source). For each source it records the command and the answer.
 
-**Supersedes.** 3b:29's "both must agree on chain id, genesis hash ..." gains "and equal the
-pinned values". Brief 20's "Verify chain ID, genesis" means against the pins.
+**An offline test.** Slice 20 adds a test that rebuilds each genesis header from the chain's
+published genesis definition (its fields and their source written in the test), RLP-encodes it,
+and checks its Keccak-256 against the pin. A typo cannot match any header.
 
-### D11. The test token is Tether-shaped (H4)
+**A mismatch is a stop.** If the providers answer something else, the reader stops and reports.
+That is never a reason to change the pin. A pin changes only with a new three-source record and a
+review.
 
-**Decision.** `contracts/TestUsdt.sol` gains Tether's behaviours, each because our code must
-survive it on mainnet and a test must prove that:
+**When it runs.** At start, on every reconnect, every minute with the token checks, before the
+device is asked for a send, and again before its broadcast.
 
-| Behaviour | Why |
+**Supersedes.** 3b:29 gains "and equal the pinned values".
+
+### D11. The test token is H4's Tether-shaped token
+
+**Decision.** The token is `contracts/UsdtShapedToken.sol` from the H4 branch (`q/h4-token`,
+8e8ee26); `TestUsdt.sol` stays for the capped public mint (`mint_stops_at_the_cap`). Names below
+are the branch's; if its PR changes them, the PR's names hold.
+
+| Behaviour (H4 test) | Why our code needs it |
 | --- | --- |
-| `transfer` and `transferFrom` return nothing | Tether's do not (1m section 4). Code that decodes a `bool` return would fail on mainnet only |
-| `basisPointsRate` and `maximumFee`; a non-zero fee sends a second `Transfer` log to the owner | The token check must stop sends when either is non-zero, and the evidence rule must call a receipt with an extra log uncertain |
-| `paused` and `pause()`/`unpause()`; a paused token reverts transfers | The check must stop sends; a revert must book as a failed execution, not a payment |
-| `deprecated` and `upgradedAddress`; a deprecated token forwards calls | Logs would come from another contract. The check must stop sends |
-| `isBlackListed(address)` and `addBlackList`; a blacklisted sender reverts | The check must find any controlled address on the list |
-| The capped public mint and six decimals | Kept from slice 7a |
+| `transfer` and `transferFrom` return nothing (`a_no_return_transfer_is_read_as_a_transfer`, `a_caller_expecting_a_bool_reverts_against_it`) | Tether's do not; code that decodes a `bool` fails on mainnet only |
+| Six decimals and the standard `Transfer` log (`a_transfer_log_has_the_standard_shape_and_six_decimals`) | The evidence rule reads that log |
+| Every control reads off at start (`a_fresh_token_reads_every_control_off`) | The token check's baseline |
+| `basisPointsRate` and `maximumFee`; a fee sends a second `Transfer` to the owner first (`a_fee_on_transfer_credits_what_arrived`, `a_transfer_fee_stops_at_its_cap`) | The check stops sends on a non-zero fee; an extra log makes a receipt uncertain |
+| `paused`, `pause()`; a paused token reverts with gas used (`a_paused_token_reverts_with_gas_used`) | A revert books as a failed execution, not a payment |
+| `isBlackListed`, `getBlackListStatus`; a blacklisted sender reverts (`a_blacklisted_sender_reverts`) | The check must find any controlled address on the list |
+| `destroyBlackFunds` zeroes a balance with no `Transfer` log (`a_blacklisted_address_funds_can_be_destroyed`); `issue` and `redeem` also emit none | A balance change with no log must make reconciliation and the evidence rule uncertain, not silently agree |
+| `deprecated`, `upgradedAddress`; a deprecated token forwards (`a_deprecated_token_is_detected`, `a_deprecated_token_forwards_to_its_upgrade`, `a_deprecated_token_without_an_upgrade_reverts`) | Logs would come from another contract; the check stops sends |
+| Only the owner switches the controls (`only_the_owner_switches_the_controls`) | The test's own integrity |
 
-The checked-in artifact stays reproducible with the pinned solc (`check/token_artifact.sh`).
-Deploying and pinning it on Sepolia needs the owner's Sepolia ETH.
+The H4 branch also edits 3b's build-or-buy and tests tables; this spec's 3b edits touch other
+paragraphs, so the two merge without overlap. Deploying and pinning on Sepolia needs the owner's
+Sepolia ETH.
 
-**Supersedes.** 3b:63's "Test contracts expose equivalent controls" now names this contract; it
-had none (`TestUsdt.sol:12-50`).
+**Supersedes.** 3b:63's "Test contracts expose equivalent controls" now names this contract.
 
 ### D12. The records are plan 1zr's
 
-**Decision.** 3b's records table (3b:85-100) was a request to the exchange. Plan 1zr section 4 is
-what the exchange built, and it wins: one id space for withdrawals and house operations (no
-`operation` field), `client_id` on house requests, no `destination` or `token` on
-`sweep_requested`, `gas {used, effective_price}` on outcomes, and no ETH-rail binding.
+3b's records table (3b:85-100) was a request to the exchange. Plan 1zr section 4 is what the
+exchange built, and it wins: one id space for withdrawals and house operations (no `operation`
+field), `client_id` on house requests, no `destination` or `token` on `sweep_requested`, `gas
+{used, effective_price}` on outcomes, and no ETH-rail binding.
 
-### Recorded, not changed: the deposit identity's `k`
+### D13. What the owner compares against: never the adapter's screen
+
+**Binding an address.** The owner compares the address the device shows for its path with the
+address in the exact body the operator tool is about to sign. `fbx-operator` prints that body
+(`describe`) before it signs (exchange `crates/fbx-operator/src/main.rs:112-113`), on the
+operator's own machine, where the operator keys live (1m section 7). If the two differ, he signs
+nothing. The adapter host's screen is never the reference.
+
+**The ceremony card.** At the ceremony the owner writes a printed card: the Bitcoin and Ethereum
+house addresses and every bound seat address, each with its path, each checked on the device and
+against the signed body. He keeps it with his operator device. A new seat binding adds a line,
+checked the same way.
+
+**Signing.** What the owner checks the device's screen against:
+
+| Operation | Reference |
+| --- | --- |
+| Withdrawal | His own wallet's address, which is an active owner-inventory address |
+| Sweep | The card: the token transfer's destination is the house |
+| Top-up | The card: the destination is that seat's address |
+| Cancel | The card: Bitcoin pays only the house (a device may show it as change and show only the fee); Ethereum is a zero-value send from the sender to itself |
+| Bump | The same as the attempt it replaces, with a higher fee |
+
+**Reason.** A hostile adapter host can show the true address on its own screen and hand the
+operators a body with another one. The device and the operator tool are the two places the host
+cannot write to.
+
+**Supersedes.** Round 1's D2 sentence "the owner compares it with the adapter's".
+
+### D14. What the device shows is tested, and a display proof chooses the device
+
+- **In CI.** H3, slice 19 and slice 22 assert the emulator's screen text (Trezor's debug link or
+  Speculos' screen API) for every kind: send (destination, amount, fee), bump, cancel, sweep and
+  top-up.
+- **Mainnet display, without mainnet.** A chain-id-1 Tether transfer is signed on the emulator and
+  never broadcast. The test asserts the screen shows `USDT`, the amount and the recipient.
+- **On the physical device, at the ceremony.** The owner signs, on the production device, three
+  transactions that cannot be mined, and confirms the screen shows destination, amount and fee:
+  - a Bitcoin send spending an output of a made-up parent transaction that spends no real coin,
+    so the outpoint can never exist on chain;
+  - an ETH transfer and a chain-id-1 Tether transfer at nonce `current + 2^32`, which the account
+    cannot reach.
+  The bytes are discarded in memory and never broadcast. The record says what the screen showed.
+- **Blind signing is off** on the production device.
+- **Rehearsal.** The Sepolia test token appears as raw contract data. That is accepted for
+  rehearsal only, because the emulator test and the ceremony prove the mainnet display.
+- **The owner's selection criterion** (owner decision 1): a vendor is chosen only after a physical
+  device of that model passes the ceremony display proof above, refuses or warns on any sighash
+  but `ALL` (H3 records which), lets CI read its emulator's screen, and signs from D15's paths.
+
+### D15. The exchange's keys are on a dedicated seed and dedicated devices
+
+**Decision.** A new BIP-39 seed used for nothing else, on a device used for nothing else. Not a
+passphrase wallet on the owner's personal device: anyone who types the passphrase into a personal
+wallet app opens the exchange's wallet there, and the device would still be plugged into personal
+use every day. Account paths are not the defaults either: Bitcoin `m/84'/C/1'`, Ethereum
+`m/44'/60'/1'/0/<i>`. That is defence in depth: a personal app opened on that seed by mistake
+shows account 0, which is empty. H3 confirms the device signs from account 1 without a warning;
+if it warns, account 0 of the dedicated seed is used and the record says why.
+
+**Reason.** On default accounts, the owner's everyday wallet apps would show exchange coins as his
+balance, could spend them, and could take a house nonce, which pauses the rail.
+
+**Devices.**
+
+| Device | Seed | Use |
+| --- | --- | --- |
+| Production | The dedicated seed | Every mainnet signature; the ceremony display proof |
+| Recovery | Uninitialized, same model, sealed | Loaded from the seed words only for a real recovery |
+| Test | A test seed | H3 on hardware, testnet4 and Sepolia rehearsals, and the recovery-signer rehearsal |
+
+**What the owner does.** Buys three devices of the chosen model. Makes the dedicated seed on the
+production device and writes it down as D17 says. Never opens that device in a personal wallet
+app. Turns blind signing off. Checks at the ceremony that no owner-inventory address derives from
+the dedicated seed.
+
+### D16. Recorded, not changed: the deposit identity's `k`
 
 A deposit's identity is `(network, txid, token, to, amount, k)`, where `k` counts identical
 transfers earlier in the same transaction (custody spec 3:104; exchange 1c:83). This is by design.
@@ -487,46 +767,71 @@ suggested the output index instead. Its concern is real but small: with `k`, an 
 depends on the other transfers in its transaction, and a person cannot read it straight off a
 block explorer, so a cross-check with outside tools must count again. The pilot keeps `k`.
 
+### D17. The backup model (proposed; owner decision 6)
+
+Under Variant M no private key exists off the hardware wallet. The proposal:
+
+| What | Where | Why |
+| --- | --- | --- |
+| The dedicated seed's words | Two copies, on paper or steel, in two separate places the owner controls; or SLIP-39 shares (2 of 3) if the device supports them | One fire or theft does not lose the only copy |
+| The account xpubs, fingerprints and descriptors with their birth `timestamp`, the journaled address list, the ceremony card's content | `age`-encrypted to two `age` keys, in S3 (versioned, Object Lock) and on one offline device, as 1m section 7 has it | No secret, but private: the xpubs link every address |
+
+**The drill**, before funding and whenever the descriptor range grows: import the descriptors with
+their timestamps into a fresh watch-only wallet on a fresh node; check every journaled address
+derives the same and the wallet sees the same coins; sign a transaction that cannot be mined (D14)
+on the **production** device. The recovery signer (seed words into a second device) is rehearsed
+once, on the test seed and the test device, never with the production seed. Once a quarter the
+owner opens each `age` key and sees that both seed copies are where he left them, without typing
+them anywhere.
+
+**What it changes in 1m, once approved.** The threat row "Lost wallet keys" (1m section 6) becomes:
+stops it — the device plus two seed copies in separate places; left — losing the device and both
+copies together, or a copy stolen, which loses up to the holdings. Done-when 19 becomes: "the
+public backups restore to a fresh node's watch-only wallet that derives every journaled address
+and sees the same coins, and the production device signs a transaction that cannot be mined".
+These 1m edits wait for the owner's approval; until then 1m section 7 only points here.
+
 ## 3. The hidden work
 
 | ID | Work | Repo | Owner input |
 | --- | --- | --- | --- |
-| H1 | The target API (D8). Lands alone | custody | — |
-| H2 | The listener calls (D9) | custody | — |
-| H3 | Device spike: pinned HWI and vendor emulator harness; which tool meets D4's requirement | custody | Vendor choice |
+| H1 | The target API (D8). Lands alone, after PR D, slice 18 and H4 | custody | — |
+| H2 | The listener calls (D9), without the recovery calls (PR D's) | custody | — |
+| H3 | Device spike: pinned HWI and vendor emulator harness with a readable screen; which tool meets D4's requirement; sighash behaviour; account-1 paths | custody | Vendor choice |
 | H4 | Tether-shaped test token (D11); Sepolia deploy and pin | custody | Sepolia ETH |
 | H5 | The codec (D4): encode, decode, signing hash, txid, sender recovery; raw broadcast to both providers; paired reads of nonce, balance, code, logs, receipts, fee history and gas estimate | custody | — |
 | H6 | The recovery routes (D6), plan 1zzc PR E | exchange | — |
 | H7 | This spec and its pointers | both | — |
 | H8 | The daemon and lease topology (D7) | custody | — |
-| H9 | Mainnet Bitcoin fee estimation (D1); device xpub export with an on-screen address check (D1, D2) | custody | A test device |
+| H9 | Mainnet Bitcoin fees (D5); device xpub export with an on-screen address check (D1, D2, D13) | custody | A test device |
+| H10 | Exchange, class B: `time` on each `watch` authorization; `pilot_rules` in `GET journal`; a custody read of the rail's journaled `deposit_address` and `house_address` bindings | exchange | — |
 
 ## 4. Order
 
 | Step | Starts after | May run beside |
 | --- | --- | --- |
-| H7 (this spec), H3, H4, H6 | now | slice 18 and each other |
-| H1 | slice 18 merged, H7 | nothing in custody |
+| H7, H3, H4, H6, H10 | now | slice 18 and each other |
+| PR D (#35) | H6 merged and custody's exchange pin moved | slice 18, H4 |
+| H1 | PR D, slice 18 and H4 merged; H7 | nothing in custody |
 | H2 | H1 | H8 |
-| H8 | H1 | H2 |
+| H8 | H1, H10 | H2 |
 | H9 | H1, H3 | H2, H8 |
 | H5 | H1 | 19, 20 |
-| 19 | H2, H8, H9 (H6 for its recovery test) | 20, H5 |
-| 20 | H2, H3, H4, H8, H9 | 19, H5 |
+| 19 | H2, H3, H8, H9, H10 | 20, H5 |
+| 19b (Bitcoin recovery) | 19, H6 merged and pinned | 20, 21 |
+| 20 | H2, H3, H4, H8, H9, H10 | 19, H5 |
 | 21 | 20, H5 | 19 |
 | 22 | 21, H3, H4, H5 | — |
 | 23 | 22, H6 merged and pinned, queue slices 14 and 17 | — |
 | 24 | 19, 23 | — |
+| Mainnet funding | 24, the outside dead-man page (slice 28), the ceremony display proof (D14), owner decisions 1 to 7 | — |
 
-- H1 starts when slice 18 has merged and runs with nothing else in custody (D8).
 - H2 and H8 may run together: H2 is the listener client (`fbx-custody-service/src/lib.rs`), H8 is
   the manual crate.
 - 19, 20 and H5 may run together if H5 puts its code in new files (`codec.rs`, `reads.rs`) and 20
   owns `providers.rs` (D10) and `contract.rs`. 19 touches the node crate and the manual crate's
   Bitcoin module. 19 and 20 share only the manual crate's command dispatch; the second to land
   rebases.
-- 21 needs H5's reads. 22 needs H5's codec, H3's tool and H4's token. 23 needs H6 merged and
-  pinned. 24 needs 19 and 23.
 
 ## 5. Each slice's acceptance
 
@@ -536,17 +841,19 @@ hidden work and this spec add. Every test fails without its slice's code.
 | Slice | From the brief | Added here |
 | --- | --- | --- |
 | 18 (building) | `the_adapter_host_reaches_the_custody_listener`, `renews_every_ten_seconds_while_the_owner_signs_for_five_minutes`, `a_lost_lease_discards_the_signature_and_nothing_is_posted_or_broadcast`, `asks_the_device_only_after_the_authorization_is_verified`, `broadcasts_only_after_the_preparation_is_verified`, `never_writes_signed_bytes_to_disk` | `refuses_to_ask_the_device_for_an_attempt_older_than_fifty_minutes` (in spec 5, prose only in the brief) |
-| H1 | — | `an_ethereum_network_name_and_chain_id_match_its_rails`, `a_nonce_reservation_round_trips_through_terms_and_signed`, `a_final_status_carries_its_outcome_and_actual_fee`, `an_amount_above_the_journal_bound_is_refused_never_truncated`; and every existing test green with type changes only |
-| H2 | — | `a_sweep_and_its_top_up_are_journaled_through_the_listener`, `a_failed_execution_is_journaled_with_its_gas`, `a_funding_stop_and_a_rail_pause_are_journaled_and_repeat_safely`, `the_reference_price_is_read_with_its_age`, `an_ethereum_completion_carries_its_gas`, `a_signed_seat_address_carries_its_index_nonce_and_both_signatures`, `watch_lists_house_operations_and_failed_executions`; after H6, `a_recovery_journals_its_preparation_and_outcome_in_one_call` |
-| H3 | — | A spike, not a slice. Its record: the pinned tool, emulator image and hashes; for each of D4's eight requirements, pass or fail with the command and output |
-| H4 | `mint_stops_at_the_cap` (kept) | `transfer_returns_nothing`, `a_nonzero_fee_adds_a_second_transfer_log`, `a_paused_token_reverts_transfers`, `a_deprecated_token_forwards_its_calls`, `a_blacklisted_sender_cannot_transfer` |
+| H1 | — | `an_ethereum_network_name_and_chain_id_match_its_rails`, `a_nonce_reservation_round_trips_through_terms_and_signed`, `a_final_status_carries_its_outcome_and_actual_fee`, `an_amount_above_the_journal_bound_is_refused_never_truncated`, `a_psbt_asking_for_a_non_default_sighash_is_refused_before_signing`, `an_unsigned_transaction_with_another_lock_time_or_sequence_is_refused`, `an_input_amount_is_read_from_its_checked_parent_transaction`, `a_reservation_that_disagrees_with_the_unsigned_transaction_is_refused`, `a_fee_over_the_cap_is_refused_before_authorization`, `a_cancel_after_a_bump_fits_under_the_cap` |
+| H2 | — | `a_sweep_and_its_top_up_are_journaled_through_the_listener`, `a_failed_execution_is_journaled_with_its_gas`, `a_funding_stop_and_a_rail_pause_are_journaled_and_repeat_safely`, `the_reference_price_is_read_with_its_age`, `an_ethereum_completion_carries_its_gas`, `a_signed_seat_address_carries_its_index_nonce_and_both_signatures`, `watch_lists_house_operations_and_failed_executions` |
+| H3 | — | A spike record: the pinned tool, emulator image and hashes; for each of D4's eight requirements, pass or fail with the command and output; the emulator screen text per kind; the device's answer to a non-`ALL` sighash; account-1 paths |
+| H4 | `mint_stops_at_the_cap` (kept) | The branch's thirteen tests (D11) |
 | H5 | — | `an_eip1559_transaction_round_trips_through_the_codec`, `the_signing_hash_and_txid_match_anvil`, `the_recovered_sender_is_the_signing_address`, `the_exchange_writer_takes_every_transaction_the_codec_makes`, `a_raw_broadcast_goes_to_both_providers_and_a_mixed_answer_is_unknown`, `nonce_balance_code_and_fee_reads_need_both_providers` |
-| H8 | slice 18's tests, through the daemon | `one_process_holds_the_lease_and_runs_the_monitor`, `killing_a_device_session_leaves_the_monitor_running`, `a_lost_lease_ends_every_task_and_the_process_exits_to_restart`, `only_one_device_session_runs_at_a_time`, `the_control_socket_is_owner_only`, `a_restart_resumes_a_prepared_attempt_from_the_journals_bytes` |
-| H9 | — | `a_mainnet_fee_rate_comes_from_the_node_estimate_and_passing_5000_sat_is_refused`, `the_device_xpub_derives_the_address_the_device_shows` |
-| 19 | `refuses_an_unsigned_transaction_with_an_extra_output_or_wrong_calldata`, `a_signed_transaction_with_other_terms_or_a_fee_above_the_cap_is_refused_before_posting`, `the_recovery_signer_from_seed_words_signs_a_cancel` | `a_watch_only_wallet_with_private_keys_or_encryption_is_refused`, `the_automated_service_refuses_a_mainnet_journal`, `connect_pilot_refuses_a_mainnet_journal`, `a_psbt_input_value_is_read_from_our_node_not_the_psbt`, `change_pays_only_the_journaled_house`, `a_seat_address_is_bound_only_after_device_display_and_two_signatures`, `a_rehearsal_transaction_uses_the_network_chain_id_and_rail_token` (Bitcoin: `tb`, `bcrt`); after H6, `a_mined_expired_bitcoin_attempt_is_recorded_with_its_completion_in_one_call` |
-| 20 | `addresses_survive_concurrency_and_restore`, `wrong_chain_or_contract_cannot_start`, `provider_pin_matches_spec_1m`, `unsafe_token_state_stops_sends` | `two_agreeing_providers_on_the_wrong_chain_cannot_start`, `the_adapter_derives_from_the_device_xpub_and_loads_no_mnemonic`, `the_eth_rail_takes_no_deposit_address`, `account_index_zero_and_gaps_are_refused` (3b, 7d) |
-| 21 | `deposit_waits_for_finality`, `identical_transfers_keep_their_identities`, `failed_or_incomplete_receipts_do_not_advance_the_cursor`, `reorg_removes_and_recredits_deposit`, `eth_funding_requires_owner_top_level_transfer`, `internal_transfers_are_not_funding` | From 3b: `ethereum_origin_and_holdings`, `missing_history_stops_the_scan`, `balances_include_all_controlled_addresses_at_the_cut`, `block_balance_matches_transfer_log_sum`, `receipts_logs_and_balances_need_both_providers` |
-| 22 | `top_up_formula_and_cap`, `one_live_operation_per_sender`, `unexplained_nonce_stops_sends`, `replacement_preserves_nonce_and_cancel_self_sends`, `signs_a_bitcoin_and_an_ethereum_cancel` | `top_up_then_sweep_preserves_principal` (3b), `authorization_precedes_signing` (3b), `uncertain_broadcast_keeps_the_hold` (3b), `a_rehearsal_transaction_uses_the_network_chain_id_and_rail_token` (Ethereum), `signed_bytes_decode_to_the_authorized_terms_and_sender`, `a_top_up_that_leaves_no_withdrawal_and_cancel_reserve_is_refused`, `a_gas_estimate_above_the_limit_refuses_the_plan` |
+| H8 | slice 18's tests, through the daemon | `one_process_holds_the_lease_and_runs_the_monitor`, `killing_a_device_session_leaves_the_monitor_running`, `a_lost_lease_ends_every_task_and_the_process_exits_to_restart`, `only_one_device_session_runs_at_a_time`, `a_client_with_another_uid_is_refused_by_the_socket`, `a_second_daemon_cannot_take_the_socket`, `every_start_pages_with_the_token_it_took`, `a_restart_resumes_the_same_terms_under_a_higher_token`, `an_inherited_authorization_older_than_45_minutes_is_not_signed`, `an_inherited_cancel_or_house_operation_resumes_at_any_age`, `a_restart_resumes_a_prepared_attempt_after_rechecking_its_signatures` |
+| H9 | — | `a_mainnet_fee_rate_comes_from_the_node_estimate_and_an_estimator_error_refuses`, `the_device_xpub_derives_the_address_the_device_shows` |
+| H10 | — | Exchange: `watch_authorizations_carry_their_time`, `the_journal_read_says_whether_pilot_rules_hold`, `the_bindings_read_lists_every_journaled_address_with_its_account` |
+| 19 | `refuses_an_unsigned_transaction_with_an_extra_output_or_wrong_calldata`, `a_signed_transaction_with_other_terms_or_a_fee_above_the_cap_is_refused_before_posting`, `the_recovery_signer_from_seed_words_signs_a_cancel` | `a_watch_only_wallet_with_private_keys_or_encryption_is_refused`, `a_watch_only_wallet_with_any_other_descriptor_is_refused`, `the_house_must_derive_from_the_device_descriptor`, `a_restored_wallet_hands_out_no_journaled_address`, `a_journaled_address_outside_the_descriptor_stops_the_start`, `the_automated_service_refuses_a_mainnet_or_pilot_rules_journal`, `connect_pilot_refuses_any_chain_but_regtest`, `a_signature_with_a_sighash_other_than_all_is_refused_before_posting`, `the_adapter_finalizes_and_the_node_sees_no_signature_before_the_backup_gate`, `change_pays_only_the_journaled_house`, `a_seat_address_is_bound_only_after_device_display_and_two_signatures`, `a_rehearsal_transaction_uses_the_network_chain_id_and_rail_token` (`tb`, `bcrt`), `signs_a_bitcoin_bump_and_cancel_on_the_device`, `the_emulator_screen_shows_destination_amount_and_fee_for_each_kind`, `a_mined_bitcoin_withdrawal_is_completed_by_the_daemon_at_six_confirmations`, `a_removed_completion_is_reopened_by_the_daemon` |
+| 19b | — | `a_mined_expired_bitcoin_attempt_is_recorded_with_its_completion_in_one_call` |
+| 20 | `addresses_survive_concurrency_and_restore`, `wrong_chain_or_contract_cannot_start`, `provider_pin_matches_spec_1m`, `unsafe_token_state_stops_sends` | `two_agreeing_providers_on_the_wrong_chain_cannot_start`, `each_genesis_pin_matches_its_rebuilt_header`, `the_chain_is_checked_before_the_device_and_before_broadcast`, `the_adapter_links_no_mnemonic_parser` (the `cargo tree` check), `the_eth_rail_takes_no_deposit_address`, `account_index_zero_and_gaps_are_refused` (3b, 7d) |
+| 21 | `deposit_waits_for_finality`, `identical_transfers_keep_their_identities`, `failed_or_incomplete_receipts_do_not_advance_the_cursor`, `reorg_removes_and_recredits_deposit`, `eth_funding_requires_owner_top_level_transfer`, `internal_transfers_are_not_funding` | From 3b: `ethereum_origin_and_holdings`, `missing_history_stops_the_scan`, `balances_include_all_controlled_addresses_at_the_cut`, `block_balance_matches_transfer_log_sum`, `receipts_logs_and_balances_need_both_providers`. New: `a_balance_change_with_no_log_is_uncertain` |
+| 22 | `top_up_formula_and_cap`, `one_live_operation_per_sender`, `unexplained_nonce_stops_sends`, `replacement_preserves_nonce_and_cancel_self_sends`, `signs_a_bitcoin_and_an_ethereum_cancel` | `top_up_then_sweep_preserves_principal` (3b), `authorization_precedes_signing` (3b), `uncertain_broadcast_keeps_the_hold` (3b), `a_rehearsal_transaction_uses_the_network_chain_id_and_rail_token` (Ethereum), `an_unsigned_ethereum_transaction_is_checked_before_the_device`, `signed_bytes_decode_to_the_authorized_terms_and_sender`, `a_top_up_that_leaves_no_withdrawal_and_cancel_reserve_is_refused`, `a_top_up_over_the_source_cap_is_never_requested`, `a_repeated_top_up_request_reuses_its_client_id`, `a_gas_estimate_above_the_limit_refuses_the_plan`, `an_attempt_at_the_highest_planned_fee_can_still_be_cancelled`, `f_max_over_the_budget_stops_the_start`, `the_emulator_screen_shows_each_ethereum_kind`, `a_mainnet_tether_transfer_shows_usdt_amount_and_recipient_on_the_emulator` |
 | 23 | `token_payment_requires_chain_evidence`, `reverted_transfer_is_not_payment`, `uncertain_receipt_requires_resolution`, `reorg_reopens_and_recompletes`, `reconciliation_accounts_for_unjournaled_gas`, `restart_rebroadcasts_only_backed_up_bytes` | From 3b: `failed_execution_records_actual_fee`, `every_execution_charges_actual_gas_once`, `nonce_conflict_is_dead_only_when_final`, `reorg_reverses_nonce_failure`, `paid_twice_survives_reorgs`. New: `a_fee_log_makes_a_receipt_uncertain`, `a_mined_expired_ethereum_attempt_is_recorded_with_its_completion_in_one_call`, `a_mined_reverted_unprepared_attempt_is_recorded_with_its_failed_execution` |
 | 24 | none named; the brief's outcomes become: | `a_one_unit_surplus_or_shortage_pauses_and_pages_for_each_asset`, `holdings_over_100_dollars_or_unpriced_stop_funding_and_lift_only_below_90_with_fresh_prices`, `the_btc_explorer_divergence_lag_stall_and_pruning_checks_pause`, `killing_the_device_session_leaves_the_watch_running`, `a_second_lease_holder_cannot_silently_displace_monitoring`, `a_clean_later_reading_does_not_resume_a_paused_rail`, `the_daily_report_lists_liabilities_and_holdings` |
 
@@ -555,17 +862,18 @@ hidden work and this spec add. Every test fails without its slice's code.
 | Slice | Offline (CI) | Needs the owner |
 | --- | --- | --- |
 | 18 | regtest, the pinned exchange, a software signer | The route from his small host to the listener |
-| H1, H2, H8 | regtest, anvil, the pinned exchange | — |
-| H3 | Vendor emulators | The vendor choice; then one physical device to repeat the record |
+| H1, H2, H8, H10 | regtest, anvil, the pinned exchange | — |
+| H3 | Vendor emulators | The vendor choice; one physical device to repeat the record |
 | H4 | anvil, pinned solc | Sepolia ETH for the deploy |
 | H5 | anvil, the fault proxy, the pinned exchange | — |
-| H9 | regtest `estimatesmartfee` needs mined fee history; the emulator's xpub | The device's xpub at the ceremony |
-| 19 | Emulator on regtest | Physical device on a synced testnet4 node |
-| 20 | Emulator, anvil, fault proxy | Two Sepolia endpoints (his provider keys exist); a read-only mainnet pin check |
+| H9 | regtest `estimatesmartfee` with mined fee history; the emulator's xpub | The device's xpub at the ceremony |
+| 19, 19b | Emulator on regtest | Test device on a synced testnet4 node |
+| 20 | Emulator, anvil, fault proxy, the offline genesis test | Two Sepolia endpoints (his provider keys exist); a read-only mainnet pin check |
 | 21 | anvil reorgs and truncated history | Sepolia: a test USDT deposit and ETH house funding |
-| 22 | Emulator on anvil | Physical device on Sepolia; a fee spike is simulated only |
+| 22 | Emulator on anvil, including the chain-id-1 display test | Test device on Sepolia; a fee spike is simulated only |
 | 23 | anvil block replacement | Sepolia: a replacement and a cancel |
 | 24 | regtest, anvil, a fake price source and explorer behind the fault proxy | Two price sources and two explorers; the small host |
+| Mainnet funding | — | The ceremony (D13 to D15, D17): production device, card, display proof |
 
 ## 6. Build or buy
 
@@ -574,69 +882,97 @@ From the specs (S) or general knowledge (G); no network was used.
 | Option | What it gives | Use |
 | --- | --- | --- |
 | HWI (Bitcoin Core's Hardware Wallet Interface) | `signtx` on a PSBT, `getxpub`, `displayaddress`, `--emulators`; the interface Core's `-signer` uses (S: 1zs:2299, spec 5). Bitcoin only (G) | **Bitcoin signer**, per H3 |
-| Bitcoin Core's external signer (`-signer`) | Core calls HWI itself (S) | Not used: it would let the node reach the device. The adapter drives HWI so the gates stay in the adapter |
-| Trezor emulator | Trezor firmware's emulator, headless, with a debug link that presses confirm; HWI's own tests use it (S: spec 5; G) | Candidate for H3 |
-| Ledger Speculos | Ledger's emulator for its apps (S: 1zs:2260) | Candidate for H3 |
-| `cast mktx --ledger` / `--trezor` (Foundry) | Builds and signs a transaction without broadcasting (S: 1zs:2300). Foundry 1.9.0 is already pinned (S: 3b:196). Whether it takes every field without a provider is not known (G) | Candidate **tool** for H3 under D4; never the builder of the bytes |
-| Vendor client libraries (`trezorlib`, Ledger's Ethereum app clients) | Direct device calls, including Ethereum EIP-1559 signing and address display (G) | Candidates for H3 |
-| Alloy (`alloy-consensus`, `alloy-signer-ledger`, `alloy-signer-trezor`) | Typed EIP-1559 and device signers (G) | Not used: fails this workspace's audit and brings 163 crates (S: 3b:129) |
+| Bitcoin Core's external signer (`-signer`) | Core calls HWI itself (S) | Not used: the node would reach the device and the checks would leave the adapter |
+| rust-bitcoin's PSBT, sighash and finalizer types | Decoding, BIP 143 sighash, signature checks and P2WPKH finalizing in our process (G); the crate is already a dependency | **Used** for D4 |
+| Trezor emulator | Trezor firmware's emulator, headless, with a debug link that reads the screen and presses confirm; HWI's own tests use it (S: spec 5; G) | Candidate for H3 |
+| Ledger Speculos | Ledger's emulator, with a screen API (S: 1zs:2260; G) | Candidate for H3 |
+| `cast mktx --ledger` / `--trezor` (Foundry) | Builds and signs a transaction without broadcasting (S: 1zs:2300). Foundry 1.9.0 is pinned (S: 3b:196). Whether it takes every field without a provider is not known (G) | Candidate **tool** for H3; never the builder of the bytes |
+| Vendor client libraries (`trezorlib`, Ledger's Ethereum app clients) | Direct device calls, including EIP-1559 signing and address display (G) | Candidates for H3 |
+| Alloy (`alloy-consensus`, `alloy-signer-ledger`, `alloy-signer-trezor`) | Typed EIP-1559 and device signers (G) | Not used: fails this workspace's audit, 163 crates (S: 3b:129) |
 | `alloy-rlp` alone | RLP, one new crate (S: 3b:129) | **Used** by the codec |
 | ethers-rs | Unmaintained in favour of Alloy (S: 3b:129) | Not used |
-| The exchange's `fbx_journal::ethereum_transaction` | A hand-written EIP-1559 parser with sender recovery (S: exchange `transaction.rs:215-261`) | Not linked: it is the independent second decoder, at `prepared` and in tests |
-| Python `eth-account` and similar | Reference vectors (G) | Not needed: EIP-1559's vectors and anvil suffice, and the exchange checker has its own parser |
+| The exchange's `fbx_journal::ethereum_transaction` | A hand-written EIP-1559 parser with sender recovery (S) | Not linked: it is the independent second decoder |
+| systemd `WatchdogSec`, `KillMode` | Liveness and child cleanup (G) | **Used** (D7) |
 
-## 7. Open questions
+## 7. Decisions for the owner, and the overseer's answers
 
-### For the overseer
+### Owner decisions
 
-1. **Authorization time in `watch`.** A restarted daemon cannot prove an earlier authorization's
-   age, so it cannot resume it and must cancel (D7). Recommended: a class B exchange change adds
-   `time` to each `watch` authorization (encoding 4 already keeps it, 1zs 2.4). Cost: one small
-   exchange PR and a custody pin move. Without it: every crash mid-signature costs a cancel, its
-   fee and a device session.
-2. **Where 19's Bitcoin R1x test lands.** Recommended: in 19, started once H6 merges. Cost of the
-   other choice (moving it to 23): Bitcoin recovery waits for the Ethereum chain.
-3. **A shared codec crate later.** Recommended: no for the pilot. Sharing the exchange's parser
-   would remove the second, independent decoder that D4 relies on.
-4. **Briefs.** Section 9 lists the corrections; the briefs should change before slice 19 starts.
+1. **Device vendor.** Chosen only after a physical device of that model passes D14's ceremony
+   display proof, H3 records its answer to a non-`ALL` sighash, CI can read its emulator's screen,
+   and it signs from D15's paths. Recommended: Trezor, if it passes: its emulator is open source
+   and headless, and HWI's own tests use it. Ledger needs blind signing on for the test token,
+   which D14 forbids on the production device. Cost of waiting: slices 19, 20 and 22 cannot
+   finish.
+2. **A dedicated seed and three devices** (D15): production, recovery (sealed) and test.
+   Recommended: yes. Cost of no: the owner's personal apps can spend exchange coins and take house
+   nonces.
+3. **The top-up cap.** Confirm 1zr's open question 3: 10^16 wei, as a format constant, per sweep
+   and per source address (D5). Recommended: yes. Cost of no: a format change before launch.
+4. **The test token's display on Sepolia.** Accept raw contract data for rehearsal only, on the
+   basis of the emulator's chain-id-1 test and the ceremony proof (D14). Recommended: yes. Cost of
+   no: no device rehearsal of a token transfer.
+5. **The Bitcoin fee cap** (D5), for a one-input transaction and at most one bump:
 
-### For the owner
+   | Cap | Highest send rate | Highest lone-cancel rate | Two-input send |
+   | --- | --- | --- | --- |
+   | 5,000 sat (today, 1m section 4) | 33 sat/vB | 45 sat/vB | 22 sat/vB |
+   | 10,000 sat | 69 sat/vB | 90 sat/vB | 45 sat/vB |
 
-1. **Device vendor and one test device.** Recommended: decide after the H3 spike reports. Trezor
-   is the likely choice: its emulator is open source, headless, and the one HWI's own tests use.
-   Ledger works through Speculos but needs blind signing turned on for the test token's data.
-   Cost of waiting: slices 19, 20 and 22 cannot finish without it.
-2. **The top-up cap.** Confirm plan 1zr's open question 3: 10^16 wei per sweep as a format
-   constant, with no separate launch setting (D5). Recommended: yes. Cost of no: a format change
-   before launch.
-3. **How the test token looks on the device.** On Sepolia the device shows the test token's
-   transfer as raw contract data, not an amount. Recommended: accept that for rehearsal only, with
-   the adapter's decoded terms on the host screen beside it; on mainnet, refuse to sign unless the
-   device shows Tether's amount and destination in clear. Cost of refusing it for rehearsal too:
-   no device rehearsal of a token transfer at all.
-4. **Inputs.** A synced testnet4 node; Sepolia ETH for the token deploy and the rehearsal; two
-   price sources and two explorers; the small adapter host. These are inputs, not choices.
+   (`python3 -c "print((5000-110-141)//141, 5000//110, (5000-178-209)//209)"` and the same with
+   10,000.) Above the highest send rate nothing is sent; funds wait, safely. Recommended: keep
+   5,000 for the certification profile, whose BTC fee allowance is 20,000 sat (1m section 3), and
+   decide again before phase 2. Cost of raising it: more of the fee allowance per transaction.
+6. **The backup model** (D17): two separate seed copies (or SLIP-39 2 of 3), public backups in
+   `age`, the drill signing on the production device, and the recovery signer rehearsed on the
+   test seed only. Recommended: approve. Then 1m's threat row and done-when 19 change as D17 says.
+7. **Inputs and places.** Where the Bitcoin node runs (recommended: the custody host, as spec 1p
+   has it; the adapter trusts it only as D1 says); a synced testnet4 node; Sepolia ETH; two price
+   sources and two explorers; the small adapter host; the printed card; blind signing off. A
+   restore on a fresh pruned node needs the descriptors' original birth timestamps, which D17's
+   backup keeps.
 
-## 8. Edits to other specs in the same change
+### The overseer's answers (round 1)
 
-| Spec | Edit |
-| --- | --- |
-| custody 3b, status | Amended by this spec; this spec wins |
-| custody 3b:15 | Variant M keeps no seed on a server (D2); the paragraph describes the automated variant |
-| custody 3b:19 | The binding is on the USDT rail only (D3) |
-| custody 3b:29 | Chain id and genesis equal the pins (D10) |
-| custody 3b:57 | The cap is 1zr's format constant; the formula's terms are D5's |
-| custody 3b:63 | The test token gains the controls (D11) |
-| custody 3b:83 | Plan 1zr's records win (D12) |
-| custody 3b:104 | The interface amendment is not adopted as written; D8 replaces it |
-| custody 3b:217 | The owner confirms 1zr's cap instead of a launch cap |
-| custody 3a-3, status | A pointer to D1 and D8 |
-| exchange 1m:212-213 | The top-up formula (D5) |
-| exchange 1m section 4, "Bitcoin wallet" and "Ethereum keys" | Automated variant only; Variant M per D1 and D2 |
-| exchange 1m section 7, backups | Under Variant M the backups hold no private key |
-| exchange 1zs:135 | The adapter's own codec, not Alloy (D4) |
-| exchange 1zs:403 | The monitor runs in the adapter's one lease-holding process (D7) |
-| exchange 1zs:2300 | The tool is chosen by the H3 spike against D4 |
+1. `time` on `watch` authorizations: yes, as H10, and slice 19 depends on it (D7).
+2. Bitcoin's recovery test: slice 19b, after PR E merges (D6).
+3. No shared codec crate (D4).
+4. Briefs are corrected from section 9 before slice 19 starts.
+
+### Still open, for the overseer
+
+5. **A writer check of the Bitcoin sighash byte and witness shape.** D4 makes the adapter refuse
+   anything but `SIGHASH_ALL`. The writer and replay could refuse a `withdrawal_prepared` whose
+   witnesses are not `[sig ending in 0x01, pubkey]` as a second layer. It adds no record or field,
+   but replay of a mainnet journal cannot gain the rule after launch. Recommended: yes, as a small
+   exchange PR before G5. Cost: one class A exchange change.
+
+## 8. Edits to other specs
+
+| Spec | Edit | Round |
+| --- | --- | --- |
+| custody 3b, status | Amended by this spec; this spec wins | 1 |
+| custody 3b:15 | Variant M keeps no seed on a server (D2) | 1 |
+| custody 3b:19 | The binding is on the USDT rail only (D3) | 1 |
+| custody 3b:29 | Chain id and genesis equal the pins (D10) | 1 |
+| custody 3b:57 | The caps and terms are D5's | 1, 2 |
+| custody 3b:63 | The test token is H4's (D11) | 1, 2 |
+| custody 3b:83 | Plan 1zr's records win (D12) | 1 |
+| custody 3b:104 | The interface amendment is not adopted; D8 replaces it | 1 |
+| custody 3b:217 | The owner confirms 1zr's cap | 1 |
+| custody 3a-3, status | Points to D1, D7 and D8; no longer says spec 6 adopts 3b's amendment | 1, 2 |
+| exchange 1m:212-213 | The top-up formula (D5) | 1 |
+| exchange 1m:262-266 | The stranded seat ETH is counted by the next top-up (D5) | 2 |
+| exchange 1m section 4, "Bitcoin wallet" | Variant M per D1; every pilot-rules journal | 1, 2 |
+| exchange 1m section 4, "Ethereum keys" | Device xpub, dedicated account (D2, D15) | 1, 2 |
+| exchange 1m section 4, the certification profile's rails | The gating runs are the manual adapter's (D1) | 2 |
+| exchange 1m section 7 | Round 1's backup rewrite reverted to a pointer to D17, pending the owner | 1, 2 |
+| exchange 1m build or buy, "Ethereum signing" | Custody's codec (D4) | 2 |
+| exchange 1m done-when 18 | The wallet rule depends on the variant (D1) | 2 |
+| exchange 1zr:97-98 | The account level of the Ethereum path is spec 6's (D15) | 2 |
+| exchange 1zs:135 | The adapter's own codec, not Alloy (D4) | 1 |
+| exchange 1zs:403 | One lease-holding process (D7) | 1 |
+| exchange 1zs:2300 | The tool is chosen by the H3 spike against D4 | 1 |
 
 ## 9. Brief corrections
 
@@ -645,20 +981,63 @@ From the specs (S) or general knowledge (G); no network was used.
 | 18 | Reuse the backed-up-preparation check at `pass.rs:2039` | `pass.rs:2322-2345` (`broadcast`, points 6 to 8) |
 | 18 | The 50-minute rule in prose only | Name `refuses_to_ask_the_device_for_an_attempt_older_than_fifty_minutes` (spec 5) |
 | 18 | A one-shot process | Becomes a sub-task of the daemon in H8 (D7); the brief stands for slice 18 itself |
-| 19 | Depends: 18 | 18, H1, H2, H3, H8, H9; H6 for its recovery test |
-| 19 | Spec: 1m sections 2, 4-5 | Add this spec, D1. 1m's encrypted-wallet rule does not apply |
-| 19 | Accept: three named tests | Add section 5's row 19 tests, including the mainnet refusal and the rehearsal address check |
-| 20 | Depends: 16, 18 | 16, 18, H1, H2, H3, H4, H8, H9 |
-| 20 | Verify chain ID, genesis | Against the pinned values (D10), not only agreement |
-| 20 | Spec: 3b "Keys and addresses" | This spec, D2 and D3: device xpub; no ETH-rail binding |
+| 19 | Depends: 18 | 18, H1, H2, H3, H8, H9, H10 |
+| 19 | Spec: 1m sections 2, 4-5 | Add this spec, D1, D4, D5, D13, D14. 1m's encrypted-wallet rule does not apply |
+| 19 | Before device approval and after signing verify ... | D4's full list, in the adapter with rust-bitcoin: sighash `ALL` only, lock time, sequences, parent transactions, signatures against BIP 143; finalize in the adapter |
+| 19 | Accept: three named tests | Add section 5's row 19 tests, including outcomes posted by the daemon and Bitcoin bump and cancel |
+| 19 | Prove-on: the recovery case | Bitcoin recovery is slice 19b, after PR E |
+| 20 | Depends: 16, 18 | 16, 18, H1, H2, H3, H4, H8, H9, H10 |
+| 20 | Verify chain ID, genesis | Against the pins with provenance and the offline header test (D10) |
+| 20 | Spec: 3b "Keys and addresses" | This spec, D2, D3, D13, D15: device xpub on a dedicated seed; no ETH-rail binding; the owner compares with the operator tool and the card |
 | 21 | Depends: 20 | 20 and H5 |
 | 21 | Use checked wei-width amounts; the common identity uses `u64` at `lib.rs:120` | After H1 the shared identity is `u128`; the check is at the RPC boundary only |
 | 22 | Depends: 18, 21 | 18, 21, H3, H4, H5 |
-| 22 | Estimate the actual call, reserve `gasLimit × maxFeePerGas` | The gas limit is fixed (90,000 for a token transfer, 21,000 for ETH); the estimate is a check; `F ≤ F_max`; cap 10^16 per sweep; the house keeps `111,000 × F_max` (D5) |
-| 22 | Hardware-sign with the device | The adapter builds and checks the bytes with its codec; the tool is per H3 (D4) |
-| 22 | Accept: five named tests | Add section 5's row 22 tests, including the rehearsal chain-id test from 1zs slice 4 |
+| 22 | Estimate the actual call, reserve `gasLimit × maxFeePerGas` | Fixed gas limits; the estimate is a check; send `F ≤ F_max × 100/121`, replacements up to `F_max`; per-sweep and per-source caps; deterministic client ids (D5) |
+| 22 | Hardware-sign with the device | The adapter builds and checks the bytes before and after; the tool is per H3 (D4); screens asserted (D14) |
+| 22 | Accept: five named tests | Add section 5's row 22 tests |
 | 23 | Depends: 14, 17, 22 | 14, 17, 22 and H6 merged and pinned |
-| 23 | No recovery route | R1x and recovery through `recovered` and `recovered_executed` (D6) |
+| 23 | No recovery route | `recovered` and `recovered_executed` (D6); client calls from PR D |
 | 24 | Depends: 19, 23 | 19, 23 and H8 |
 | 24 | Funding-stop route at `internal.rs:145` | `internal.rs:146` |
 | 24 | No named tests | Name them as in section 5 |
+| 24 | Show that a second lease holder cannot silently displace monitoring | Also the outside page when the lease goes unrenewed (D7), from slice 28 |
+
+## 10. Review round 1: findings and answers
+
+Codex (`codex-spec-r1.txt`) and Opus (`opus-spec-r1.md`), both REWORK. Each finding was checked
+against the code before it was answered.
+
+| Finding | Answer |
+| --- | --- |
+| Codex P1: H1 had no pre-sign check; `terms_met` runs before signing today | Fixed in D4 and D8: `check_unsigned` before, `verify_signed` after, a `Checked` type so no path skips it |
+| Codex P2: a restored watch-only wallet can reissue a bound address | Fixed in D1: one exact descriptor, allocation by the adapter past every journaled index, duplicates refused before display; H10's bindings read; tests in row 19 |
+| Codex P2: the per-source top-up cap was missing | Fixed in D5: both caps, open and reopened records, and what the adapter asks when the formula passes the cap |
+| Opus P1-1: no sighash, lock-time or sequence check; a hostile relay steals inputs | Fixed in D4: every check listed, run in the adapter with rust-bitcoin, again before a resumed broadcast; writer layer as overseer question 5 |
+| Opus P1-2: the owner compared against the adapter's own screen | Fixed in D13: the operator tool's printed body and the ceremony card; references for each kind |
+| Opus P2-1: no place for the pre-sign check; H1 not buildable as "no behaviour" | Fixed in D8: `check_unsigned`; building moves into `plan*`; the tests H1 may change are listed |
+| Opus P2-2: fee cap checked after authorization | Fixed in D5 and D8: `fee_cap` in `PlanRequest` and the plan calls |
+| Opus P2-3: nothing records Bitcoin outcomes; H1 needed a `Signer` in the loop | Fixed in D7 and D8: the daemon runs `Pass`'s outcome legs over `CustodyWrite`; tests in row 19 |
+| Opus P2-4: refusing inherited authorizations contradicts 1zs 2.4 | Fixed in D7 with H10: resume under a higher token; no age limit for cancels and house operations |
+| Opus P2-5: bump and cancel fees summed; no cancel fits after a bump | Fixed in D5: one bump, cancel headroom, fees against what a mempool can hold; worked numbers; owner decision 5. Changed from the suggestion: the floor is our highest broadcast fee, not only what our node's mempool shows, since other mempools may hold the bump |
+| Opus P2-6: an attempt at `F_max` cannot be replaced; reserve short | Fixed in D5: sends at `F_max × 100/121`, replacements up to `F_max`; reserve arithmetic shown |
+| Opus P2-7: `finalizepsbt` puts the signature on the node before the gate | Fixed in D4: finalize in the adapter; where the node runs and what it is trusted for in D1 |
+| Opus P2-8: default accounts collide with the owner's wallet apps | Fixed in D15: dedicated seed, account 1, three devices |
+| Opus P2-9: gating evidence could come from the hot wallet | Fixed in D1: every pilot-rules journal uses the device path; the service refuses them; the gating runs count only from the adapter |
+| Opus P2-10: no device-screen tests | Fixed in D14: emulator screens per kind, a chain-id-1 Tether display test, the ceremony proof, the selection criterion |
+| Opus P2-11: the 1m section 7 edit changed the backup rule | Fixed: reverted to a pointer; the model is D17, owner decision 6 |
+| Opus P2-12: nothing pages when the owner's host is down | Fixed in D7: the exchange pages on an unrenewed lease; slice 28; a mainnet funding condition |
+| Opus P3-1: D11 did not match the H4 branch | Fixed in D11: the branch's contract and test names; no-log balance changes are uncertain |
+| Opus P3-2: `bip39` is a normal dependency | Fixed in D2: a `fixtures` feature and a `cargo tree` check |
+| Opus P3-3: descriptor check too loose; untested | Fixed in D1 and row 19 |
+| Opus P3-4: estimator fallback and selection | Fixed in D5: an error refuses; chosen by the journal's network |
+| Opus P3-5: socket and process rules thin | Fixed in D7 |
+| Opus P3-6: pins' provenance; anvil's source; when the check runs | Fixed in D10 |
+| Opus P3-7: the F policy, client ids, reserve and one-live-operation rules | Fixed in D5 |
+| Opus P3-8: duplicated reservation data; device output; `Signer` typing; new shapes are behaviour | Fixed in D8 |
+| Opus P3-9: reconcile wording; BTC-only price; owner of the recovery calls | Fixed in D9 and D6 |
+| Opus P3-10: "H1 lands alone" against branches in flight | Fixed in D8 and section 4: PR D, slice 18 and H4 merge first |
+| Opus P3-11: sections 4 and 9 disagreed; Bitcoin bump and cancel in 22 | Fixed in section 4 and row 19 |
+| Opus P3-12: the 3a-3 pointer contradicted 3b | Fixed in the 3a-3 status pointer |
+| Opus P3-13: stale 1m text | Fixed where it contradicts this spec: done-when 18, build-or-buy "Ethereum signing", the stranded-ETH sentence; the SSM row and the threat row wait for owner decision 6 |
+| Opus P3-14: owner inputs understated | Fixed in owner decisions 2 and 7 |
+| Opus P3-15: weak tests | Fixed: the socket test checks a peer's uid, plus tests for the start page, `F_max` and the chain check before sends |
