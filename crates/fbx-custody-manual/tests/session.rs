@@ -1,9 +1,10 @@
-//! The manual adapter's lease and verified-backup boundary (spec 5; fbx-exchange plan 1zs
-//! sections 2.2 to 2.4 and slice 4), against a real fbx-exchange at the pinned commit
-//! (`check/exchange.sh`) on a pilot-rules journal built over real regtest transactions
-//! (`check/bitcoind.sh`), its verifier listener deciding the verified run. The device is the
-//! slice's emulator: Bitcoin Core's own wallet signing exactly the terms, never broadcasting,
-//! holding its answer while the owner reads the screen for a time of the test's clock.
+//! The manual adapter's lease and verified-backup boundary (spec 5; fbx-exchange plan 1zs).
+//!
+//! Every test runs against a real fbx-exchange at the pinned commit (`check/exchange.sh`) on a
+//! pilot-rules journal built over real regtest transactions (`check/bitcoind.sh`), its verifier
+//! listener deciding the verified run. The device is the slice's emulator: Bitcoin Core's own
+//! wallet signing the PSBT our node planned (or a forgery of it), never broadcasting, holding its
+//! answer while the owner reads the screen.
 
 #[path = "../../fbx-custody-service/tests/common/mod.rs"]
 mod common;
@@ -17,32 +18,47 @@ mod pilot;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use bitcoin::{Amount, Network as BtcNetwork};
 use chain::Chain;
 use common::{Authority, Leaf, Loser, Pki, Rewriter, Server, env, owner_file};
-use fbx_custody_api::{AccountId, Custody, CustodyWrite, Signed, Terms};
-use fbx_custody_manual::{Device, Ended, RENEW_EVERY, Session};
-use fbx_custody_node::BitcoinNode;
-use fbx_custody_service::{Clock, Exchange, FIRST_CALL_BOUND, Holder, Lease, TICK, TestClock};
+use fbx_custody_api::{
+    AccountId, Address, Broadcast, Custody, CustodyError, CustodyWrite, Outpoint, Signed, Status,
+    Terms,
+};
+use fbx_custody_manual::{Device, Ended, Node, RENEW_EVERY, Session};
+use fbx_custody_node::{BitcoinNode, Planned};
+use fbx_custody_service::{
+    Attempt, Clock, Exchange, FIRST_CALL_BOUND, Holder, Lease, TICK, TestClock,
+};
 use pilot::{ACCOUNT, AMOUNT, DEPOSIT, Fixture, HOUSE, Operators, RAIL, nonce, time_ago};
 use rcgen::ExtendedKeyUsagePurpose;
 use serde_json::{Value, json};
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 const BACKUP: &str = "fbx-custody-backup";
 const EVIDENCE: &str = "Akcwbo8S6Bi9nnCv2YfUGzTdEIKOR0HIi76HQw2U0PpdMCgs0+hVybsLyXe2LWUnLhyVnHIxUWUM2dEeGWA1HqQAITcTirMKISECkM5k8peO0kOYDmoRrvmf1pLs8yKry2oirlwfVjjB/JY=";
 const FEE_CAP: u64 = 10_000;
 const OWNER_SIGNS: Duration = Duration::from_mins(5);
 const STEP: Duration = Duration::from_secs(1);
-const STEP_REAL: Duration = Duration::from_millis(10);
+const STEP_REAL: Duration = Duration::from_millis(2);
+/// A clock second per 20 ms of real time, where a step's real time must stay a few seconds of
+/// the clock: near the 50-minute mark.
+const STEP_REAL_NEAR_A_BOUND: Duration = Duration::from_millis(20);
 const RENEWAL_WAIT_REAL: Duration = Duration::from_mins(1);
 const SESSION_LIMIT_REAL: Duration = Duration::from_mins(15);
 const LEASE_PATH: &str = "/internal/v1/lease";
-/// The exchange keeps a holder's lease 30 s of its own clock from the last renewal it took; a
-/// second holder is granted it once that has passed.
-const LAPSED: Duration = Duration::from_secs(31);
+const PREPARED_PATH: &str = "/internal/v1/prepared";
+const HELD_AT_MOST_REAL: Duration = Duration::from_mins(3);
+/// The custody lease (spec 1o section 4) and a second: the exchange keeps a holder's lease that
+/// long from the last renewal it took, and a second holder is granted it after.
+const LAPSED: Duration = FIRST_CALL_BOUND.saturating_add(Duration::from_secs(1));
+/// How many worlds run at once: each holds a bitcoind and an exchange, and every renewal waits
+/// on its exchange's answer, so a world's real time grows with how many others run beside it.
+/// A world waits for its turn before it starts, before any of its test's waits are timed.
+static WORLDS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(6));
 
 fn account_id() -> AccountId {
     let mut bytes = [0u8; 16];
@@ -124,6 +140,7 @@ struct World {
     head: u64,
     verified: u64,
     _dir: tempfile::TempDir,
+    _turn: SemaphorePermit<'static>,
 }
 
 /// The regtest facts the journal names: the seat and house addresses of the custody wallet, the
@@ -291,6 +308,7 @@ async fn serving(server: &mut Server, client: &Exchange) -> String {
 
 impl World {
     async fn new() -> Self {
+        let turn = WORLDS.acquire().await.expect("the worlds' turns");
         let chain = Chain::start();
         let facts = facts(&chain).await;
         let (fixture, id) = journal(&facts);
@@ -330,6 +348,7 @@ impl World {
             head,
             verified: 0,
             _dir: dir,
+            _turn: turn,
         };
         world.verified = world.verify_through(head).await;
         world
@@ -342,8 +361,14 @@ impl World {
     /// Posts, as the verifier, a checkpoint at the end of the run the bucket holds once that end
     /// reaches `seq`: every record up to it is then inside the verified run. Gives the end.
     async fn verify_through(&self, seq: u64) -> u64 {
+        let run = self.backed_up_through(seq).await;
+        self.checkpoint(&run).await
+    }
+
+    /// The end of the run the bucket holds, with its hash, once that end reaches `seq`.
+    async fn backed_up_through(&self, seq: u64) -> (u64, String) {
         let start = tokio::time::Instant::now();
-        let (end, hash) = loop {
+        loop {
             let out = tokio::process::Command::new(env("FBX_EXCHANGE_EXE"))
                 .arg("check-records")
                 .env_clear()
@@ -363,14 +388,19 @@ impl World {
                     (generation == self.generation && at >= seq).then(|| (at, hash.to_owned()))
                 });
             if let Some(end) = end {
-                break end;
+                return end;
             }
             assert!(
                 start.elapsed() < Duration::from_mins(1),
                 "the bucket never reached seq {seq}: {stdout}"
             );
             tokio::time::sleep(Duration::from_millis(200)).await;
-        };
+        }
+    }
+
+    /// Posts, as the verifier, a checkpoint at the end of a backed-up `run`. Gives the end.
+    async fn checkpoint(&self, run: &(u64, String)) -> u64 {
+        let (end, hash) = run;
         let body = json!({
             "bucket": BACKUP,
             "generation": self.generation,
@@ -388,7 +418,7 @@ impl World {
             )
             .await;
         assert_eq!(status, 200, "the exchange takes the checkpoint: {answer}");
-        end
+        *end
     }
 
     /// Every journal record after the fixture's, read from the database itself.
@@ -428,51 +458,329 @@ impl World {
     }
 }
 
-/// The device emulator: asked, it signs exactly the terms with Bitcoin Core's wallet at once,
-/// then holds its answer until the owner has read the screen for `reads` of the test's clock.
+/// What the device emulator does with the plan it is asked to sign.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum How {
+    /// Signs the planned PSBT with our node's wallet, `SIGHASH_ALL`.
+    Signs,
+    /// Must never be asked: the test fails at once if it is.
+    Forbidden,
+    /// Signs, then answers an error whose text carries the signed transaction's hex.
+    FailsQuotingTheSignature,
+    /// Signs the plan's inputs with its change paid to a stranger.
+    MovesTheChange,
+    /// Signs the plan's inputs with 1,000 sat less change, so more fee than planned.
+    PaysMoreFee,
+    /// Signs the planned transaction itself with `SIGHASH_NONE`.
+    SighashNone,
+    /// Signs the planned transaction itself with `SIGHASH_SINGLE|ANYONECANPAY`.
+    SighashSingleAnyoneCanPay,
+    /// Signs the plan's inputs and outputs with a lock time one higher.
+    OtherLockTime,
+    /// Signs the plan, then answers it in upper-case hex.
+    SignsInUpperCase,
+    /// Signs the plan, then flips one bit of the first signature's `r`, keeping it well formed.
+    CorruptsASignature,
+    /// Signs the plan, then answers the first signature with its high-S twin.
+    HighS,
+}
+
+/// The order of secp256k1's group, big-endian.
+const ORDER: [u8; 32] = [
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe,
+    0xba, 0xae, 0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c, 0xd0, 0x36, 0x41, 0x41,
+];
+
+/// `hex` with its first input's signature replaced by `edit` of it.
+fn with_first_signature(hex: &str, edit: impl FnOnce(Vec<u8>) -> Vec<u8>) -> String {
+    let mut tx: bitcoin::Transaction =
+        bitcoin::consensus::encode::deserialize_hex(hex).expect("a transaction");
+    let mut items: Vec<Vec<u8>> = tx.input[0].witness.iter().map(<[u8]>::to_vec).collect();
+    items[0] = edit(items[0].clone());
+    tx.input[0].witness = bitcoin::Witness::from_slice(&items);
+    bitcoin::consensus::encode::serialize_hex(&tx)
+}
+
+/// A DER signature and its hash type byte with the last byte of `r` flipped: still well formed.
+fn corrupted(mut signature: Vec<u8>) -> Vec<u8> {
+    let r_length = usize::from(signature[3]);
+    signature[3 + r_length] ^= 0x01;
+    signature
+}
+
+/// The same signature with `s` replaced by the group order less `s`: valid in value, high-S.
+fn high_s(signature: &[u8]) -> Vec<u8> {
+    let (der, hash_type) = signature.split_at(signature.len() - 1);
+    let compact = bitcoin::secp256k1::ecdsa::Signature::from_der(der)
+        .expect("a DER signature")
+        .serialize_compact();
+    let mut flipped = compact;
+    let mut borrow = 0u16;
+    for i in (0..32).rev() {
+        let take = u16::from(compact[32 + i]) + borrow;
+        let (byte, next) = if u16::from(ORDER[i]) >= take {
+            (u16::from(ORDER[i]) - take, 0)
+        } else {
+            (u16::from(ORDER[i]) + 256 - take, 1)
+        };
+        flipped[32 + i] = u8::try_from(byte).expect("a byte");
+        borrow = next;
+    }
+    let mut out = bitcoin::secp256k1::ecdsa::Signature::from_compact(&flipped)
+        .expect("a compact signature")
+        .serialize_der()
+        .to_vec();
+    out.extend_from_slice(hash_type);
+    out
+}
+
+/// When the device emulator answers once it has signed.
+enum Release {
+    /// After the owner has read the screen for this long of the test's clock.
+    After(Duration),
+    /// When the test says so, in real time.
+    Signal(Arc<tokio::sync::Notify>),
+}
+
+/// Records whether a signing future was dropped before it answered.
+struct Unfinished {
+    dropped: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if self.armed {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// The device emulator: asked, it signs at once, as `how` says, then holds its answer until it is
+/// released. It logs when it was asked, what it signed, and whether its future was dropped
+/// before it answered.
 struct Owner {
-    backend: BitcoinNode,
+    node: BitcoinNode,
+    wallet: corepc_node::Client,
+    stranger: String,
     clock: TestClock,
-    reads: Duration,
+    release: Release,
+    how: How,
     asked: Arc<Mutex<Vec<Duration>>>,
-    signed: Arc<Mutex<Vec<Signed>>>,
+    signed: Arc<Mutex<Vec<String>>>,
+    dropped: Arc<AtomicBool>,
 }
 
 impl Owner {
-    async fn new(chain: &Chain, clock: &TestClock, reads: Duration) -> Self {
+    async fn new(chain: &Chain, clock: &TestClock, release: Release, how: How) -> Self {
         Self {
-            backend: chain.backend().await,
+            node: chain.backend().await,
+            wallet: chain.fbx(),
+            stranger: chain.miner_address().to_string(),
             clock: clock.clone(),
-            reads,
+            release,
+            how,
             asked: Arc::default(),
             signed: Arc::default(),
+            dropped: Arc::default(),
         }
+    }
+
+    async fn reads(chain: &Chain, clock: &TestClock, reads: Duration) -> Self {
+        Self::new(chain, clock, Release::After(reads), How::Signs).await
     }
 
     fn asked(&self) -> Arc<Mutex<Vec<Duration>>> {
         Arc::clone(&self.asked)
     }
 
-    fn signed(&self) -> Arc<Mutex<Vec<Signed>>> {
+    fn signed(&self) -> Arc<Mutex<Vec<String>>> {
         Arc::clone(&self.signed)
+    }
+
+    fn dropped(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.dropped)
+    }
+
+    fn process(&self, psbt: &str, sighash: &str) -> String {
+        let processed: Value = self
+            .wallet
+            .call(
+                "walletprocesspsbt",
+                &[json!(psbt), json!(true), json!(sighash)],
+            )
+            .expect("the wallet processes the plan");
+        let finalized: Value = self
+            .wallet
+            .call("finalizepsbt", &[processed["psbt"].clone()])
+            .expect("the PSBT finalizes");
+        assert_eq!(finalized["complete"], json!(true), "{finalized}");
+        finalized["hex"].as_str().expect("hex").to_owned()
+    }
+
+    /// The plan's transaction rebuilt with `edit` applied to its outputs (address, sats) and lock
+    /// time, then signed by the wallet, `SIGHASH_ALL`.
+    fn rebuilt(&self, psbt: &str, edit: impl FnOnce(&mut Vec<(String, u64)>, &mut u64)) -> String {
+        let decoded: Value = self
+            .wallet
+            .call("decodepsbt", &[json!(psbt)])
+            .expect("the plan decodes");
+        let tx = &decoded["tx"];
+        let inputs: Vec<Value> = tx["vin"]
+            .as_array()
+            .expect("inputs")
+            .iter()
+            .map(|i| json!({"txid": i["txid"], "vout": i["vout"], "sequence": i["sequence"]}))
+            .collect();
+        let mut outputs: Vec<(String, u64)> = tx["vout"]
+            .as_array()
+            .expect("outputs")
+            .iter()
+            .map(|o| {
+                (
+                    o["scriptPubKey"]["address"]
+                        .as_str()
+                        .expect("an address")
+                        .to_owned(),
+                    Amount::from_btc(o["value"].as_f64().expect("a value"))
+                        .expect("an amount")
+                        .to_sat(),
+                )
+            })
+            .collect();
+        let mut lock_time = tx["locktime"].as_u64().expect("a lock time");
+        edit(&mut outputs, &mut lock_time);
+        let outputs: Vec<Value> = outputs
+            .iter()
+            .map(|(to, sats)| json!({to: Amount::from_sat(*sats).to_btc()}))
+            .collect();
+        let raw: String = self
+            .wallet
+            .call(
+                "createrawtransaction",
+                &[json!(inputs), json!(outputs), json!(lock_time)],
+            )
+            .expect("a raw transaction");
+        let signed: Value = self
+            .wallet
+            .call("signrawtransactionwithwallet", &[json!(raw)])
+            .expect("signed");
+        assert_eq!(signed["complete"], json!(true), "{signed}");
+        signed["hex"].as_str().expect("hex").to_owned()
+    }
+
+    fn change_of(outputs: &[(String, u64)], planned: &Planned) -> usize {
+        let change =
+            usize::try_from(planned.change.expect("the plan has change")).expect("in range");
+        assert!(change < outputs.len(), "the change is one of the outputs");
+        change
+    }
+}
+
+impl Owner {
+    async fn signs(&self, planned: &Planned) -> String {
+        self.node
+            .sign_planned(planned)
+            .await
+            .expect("the wallet signs the plan")
     }
 }
 
 impl Device for Owner {
-    async fn sign(&self, terms: &Terms, fee_cap: u64) -> Result<Signed, String> {
+    async fn sign(&self, planned: &Planned) -> Result<String, String> {
         let at = self.clock.now();
         self.asked.lock().expect("the device's log").push(at);
-        let signed = self
-            .backend
-            .sign(terms, &[], fee_cap)
-            .await
-            .map_err(|e| e.to_string())?;
+        assert!(
+            self.how != How::Forbidden,
+            "the device was asked to sign an attempt it must never be asked for"
+        );
+        let stranger = self.stranger.clone();
+        let hex = match self.how {
+            How::Signs | How::FailsQuotingTheSignature | How::Forbidden => {
+                self.signs(planned).await
+            }
+            How::SignsInUpperCase => self.signs(planned).await.to_uppercase(),
+            How::CorruptsASignature => with_first_signature(&self.signs(planned).await, corrupted),
+            How::HighS => with_first_signature(&self.signs(planned).await, |sig| high_s(&sig)),
+            How::SighashNone => self.process(&planned.psbt, "NONE"),
+            How::SighashSingleAnyoneCanPay => self.process(&planned.psbt, "SINGLE|ANYONECANPAY"),
+            How::MovesTheChange => self.rebuilt(&planned.psbt, |outputs, _| {
+                let change = Self::change_of(outputs, planned);
+                outputs[change].0 = stranger;
+            }),
+            How::PaysMoreFee => self.rebuilt(&planned.psbt, |outputs, _| {
+                let change = Self::change_of(outputs, planned);
+                outputs[change].1 -= 1_000;
+            }),
+            How::OtherLockTime => self.rebuilt(&planned.psbt, |_, lock_time| *lock_time += 1),
+        };
         self.signed
             .lock()
             .expect("the device's log")
-            .push(signed.clone());
-        self.clock.until(at + self.reads).await;
-        Ok(signed)
+            .push(hex.clone());
+        let mut unfinished = Unfinished {
+            dropped: Arc::clone(&self.dropped),
+            armed: true,
+        };
+        match &self.release {
+            Release::After(reads) => self.clock.until(at + *reads).await,
+            Release::Signal(go) => go.notified().await,
+        }
+        unfinished.armed = false;
+        if self.how == How::FailsQuotingTheSignature {
+            return Err(format!("the device failed after signing {hex}"));
+        }
+        Ok(hex)
+    }
+}
+
+/// Our node, except that its broadcast answers with text that carries the bytes: an error, or
+/// when `refuses`, a refusal whose reason quotes them.
+struct Leaky {
+    node: BitcoinNode,
+    refuses: bool,
+}
+
+impl Node for Leaky {
+    async fn plan(
+        &self,
+        withdrawal: &str,
+        attempt: u32,
+        to: &Address,
+        amount: u64,
+        live: &[Outpoint],
+    ) -> Result<Terms, CustodyError> {
+        Node::plan(&self.node, withdrawal, attempt, to, amount, live).await
+    }
+
+    async fn planned(&self, terms: &Terms, fee_cap: u64) -> Result<Planned, CustodyError> {
+        Node::planned(&self.node, terms, fee_cap).await
+    }
+
+    fn signed_as_planned(&self, planned: &Planned, hex: &str) -> Result<Signed, CustodyError> {
+        Node::signed_as_planned(&self.node, planned, hex)
+    }
+
+    fn restore(&self, id: u64, attempt: &Attempt) -> Result<Signed, CustodyError> {
+        Node::restore(&self.node, id, attempt)
+    }
+
+    async fn broadcast(&self, signed: &Signed) -> Result<Broadcast, CustodyError> {
+        if self.refuses {
+            return Ok(Broadcast::Refused {
+                code: -26,
+                reason: format!("bad-txns {}", signed.tx),
+            });
+        }
+        Err(CustodyError::Rpc {
+            method: "sendrawtransaction",
+            code: -1,
+            message: format!("could not relay {}", signed.tx),
+        })
+    }
+
+    async fn status(&self, signed: &Signed) -> Result<Status, CustodyError> {
+        Node::status(&self.node, signed).await
     }
 }
 
@@ -483,36 +791,50 @@ impl Device for Owner {
 /// never comes stops the clock and is recorded.
 struct Driver {
     clock: TestClock,
+    lease: Lease<TestClock>,
     stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    ended: Arc<AtomicBool>,
     missed: Arc<Mutex<Option<Duration>>>,
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl Driver {
     fn start(clock: &TestClock, lease: &Lease<TestClock>) -> Self {
+        Self::paced(clock, lease, STEP_REAL)
+    }
+
+    /// As [`Driver::start`], a clock second per `step_real`: a slower clock for a test whose
+    /// steps take real time near a bound of the clock.
+    fn paced(clock: &TestClock, lease: &Lease<TestClock>, step_real: Duration) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let missed = Arc::new(Mutex::new(None));
-        let (clock_, lease, stop_, missed_) = (
+        let paused = Arc::new(AtomicBool::new(false));
+        let (clock_, lease_, stop_, missed_, paused_) = (
             clock.clone(),
             lease.clone(),
             Arc::clone(&stop),
             Arc::clone(&missed),
+            Arc::clone(&paused),
         );
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let due_left = FIRST_CALL_BOUND.saturating_sub(RENEW_EVERY);
             while !stop_.load(Ordering::SeqCst) {
-                tokio::time::sleep(STEP_REAL).await;
+                tokio::time::sleep(step_real).await;
                 let now = clock_.now();
-                match lease.holding() {
+                match lease_.holding() {
                     None => continue,
                     Some(held) if held.deadline > now + due_left => {
-                        clock_.advance(STEP);
+                        if !paused_.load(Ordering::SeqCst) {
+                            clock_.advance(STEP);
+                        }
                         continue;
                     }
                     Some(_) => {}
                 }
                 let start = tokio::time::Instant::now();
                 loop {
-                    match lease.holding() {
+                    match lease_.holding() {
                         None => break,
                         Some(held) if held.deadline >= now + FIRST_CALL_BOUND => break,
                         Some(_) => {}
@@ -527,9 +849,55 @@ impl Driver {
         });
         Self {
             clock: clock.clone(),
+            lease: lease.clone(),
             stop,
+            paused,
+            ended: Arc::default(),
             missed,
+            task: Mutex::new(Some(task)),
         }
+    }
+
+    /// Stops moving the clock once the renewal due, if one is, has landed: after it no renewal is
+    /// on its way, and none is due before the clock is moved by hand.
+    async fn halt(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let task = self.task.lock().expect("the driver").take();
+        if let Some(task) = task {
+            task.await.expect("the driver ends");
+        }
+        let due_left = FIRST_CALL_BOUND.saturating_sub(RENEW_EVERY);
+        common::poll("the last renewal to land", RENEWAL_WAIT_REAL, || async {
+            self.lease
+                .holding()
+                .is_some_and(|held| held.deadline > self.clock.now() + due_left)
+                .then_some(())
+        })
+        .await;
+    }
+
+    /// The verifier's checkpoint at the end of a backed-up `run`, the clock standing only while
+    /// it is posted: posting takes real time, in which the clock would otherwise run on, and no
+    /// renewal is sent while the clock stands. In the test no other holder exists, so the lease is
+    /// renewed with its own token when the clock moves again.
+    async fn verify_standing(&self, world: &World, run: &(u64, String)) {
+        self.paused.store(true, Ordering::SeqCst);
+        world.checkpoint(run).await;
+        self.paused.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether the session has ended.
+    fn has_ended(&self) -> bool {
+        self.ended.load(Ordering::SeqCst)
+    }
+
+    /// Waits until the clock reads `at` or the session has ended; says which.
+    async fn until_or_ended(&self, at: Duration) -> bool {
+        self.wait_for(&format!("the clock reaching {at:?}"), || async {
+            (self.has_ended() || self.now() >= at).then_some(())
+        })
+        .await;
+        self.has_ended()
     }
 
     fn missed(&self) -> Option<Duration> {
@@ -577,7 +945,12 @@ impl Driver {
         session: impl Future<Output = Ended>,
         steps: impl Future<Output = T>,
     ) -> (Ended, T) {
-        let mut session = Box::pin(session);
+        let ended = Arc::clone(&self.ended);
+        let mut session = Box::pin(async move {
+            let out = session.await;
+            ended.store(true, Ordering::SeqCst);
+            out
+        });
         let mut steps = Box::pin(steps);
         let first = self
             .ends(async {
@@ -641,6 +1014,53 @@ async fn verify_both(world: &World, driver: &Driver) {
         .await;
 }
 
+/// Holds the next answer to `path` once armed: arming sets the first flag; the held answer sets
+/// the second, and goes on when the test clears it, or after [`HELD_AT_MOST_REAL`] if a failed
+/// test never does, so that no runtime thread is held for ever.
+fn hold_once(rewriter: &Rewriter, path: &str) -> (Arc<AtomicBool>, Arc<AtomicBool>) {
+    let (arm, held) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (armed, holding) = (Arc::clone(&arm), Arc::clone(&held));
+    rewriter.rewrite(path, move |_| {
+        if armed.swap(false, Ordering::SeqCst) {
+            holding.store(true, Ordering::SeqCst);
+            tokio::task::block_in_place(|| {
+                let start = std::time::Instant::now();
+                while holding.load(Ordering::SeqCst) && start.elapsed() < HELD_AT_MOST_REAL {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+        }
+    });
+    (arm, held)
+}
+
+/// Waits up to [`SESSION_LIMIT_REAL`] for the first record of `kind`, failing when the renewal
+/// schedule stopped the clock.
+async fn journaled(world: &World, driver: &Driver, kind: &str) -> Value {
+    driver.wait_for(kind, || world.record(kind)).await
+}
+
+/// The checkpoint covering the first record of `kind`, once it is journaled.
+async fn verify_record(world: &World, driver: &Driver, kind: &str) -> Value {
+    let record = journaled(world, driver, kind).await;
+    world
+        .verify_through(record["seq"].as_u64().expect("a seq"))
+        .await;
+    record
+}
+
+/// Panics if the node has `txid` at any time during the next 2 s of real time.
+async fn never_seen_for_a_while(world: &World, txid: &str, what: &str) {
+    let start = tokio::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(2) {
+        assert!(!world.seen(txid), "{what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn renews_every_ten_seconds_while_the_owner_signs_for_five_minutes() {
     let world = World::new().await;
@@ -655,7 +1075,7 @@ async fn renews_every_ten_seconds_while_the_owner_signs_for_five_minutes() {
     });
     let lease = Lease::new(world.holder, clock.clone());
     let driver = Driver::start(&clock, &lease);
-    let owner = Owner::new(&world.chain, &clock, OWNER_SIGNS).await;
+    let owner = Owner::reads(&world.chain, &clock, OWNER_SIGNS).await;
     let asked = owner.asked();
     let session = world
         .session(world.pki.client_of(rewriter.port), lease, owner)
@@ -695,17 +1115,13 @@ async fn renews_every_ten_seconds_while_the_owner_signs_for_five_minutes() {
         "every lease answer is the first token: {answers:?}"
     );
     let times: Vec<Duration> = answers.iter().map(|(at, _)| *at).collect();
-    assert!(
-        times.len() > 2 && times[1].saturating_sub(times[0]) <= RENEW_EVERY,
-        "the first renewal comes within 10 s of the grant: {times:?}"
-    );
-    let gaps: Vec<Duration> = times[1..]
+    let gaps: Vec<Duration> = times
         .windows(2)
         .map(|w| w[1].saturating_sub(w[0]))
         .collect();
     assert!(
-        gaps.iter().all(|gap| *gap == RENEW_EVERY),
-        "a renewal every 10 s of the clock, whatever the device does: {times:?}"
+        times.len() > 2 && gaps.iter().all(|gap| *gap == RENEW_EVERY),
+        "a renewal every 10 s of the clock from the grant, whatever the device does: {times:?}"
     );
     let while_signing = times.iter().filter(|at| **at > from && **at <= to).count();
     assert!(
@@ -722,19 +1138,21 @@ async fn a_lost_lease_discards_the_signature_and_nothing_is_posted_or_broadcast(
     let loser = Loser::start(&world.pki, world.server.custody_port).await;
     let lease = Lease::new(world.holder, clock.clone());
     let driver = Driver::start(&clock, &lease);
-    let owner = Owner::new(&world.chain, &clock, OWNER_SIGNS).await;
-    let signed = owner.signed();
+    let go = Arc::new(tokio::sync::Notify::new());
+    let owner = Owner::new(
+        &world.chain,
+        &clock,
+        Release::Signal(Arc::clone(&go)),
+        How::Signs,
+    )
+    .await;
+    let (signed, dropped) = (owner.signed(), owner.dropped());
     let session = world
-        .session(world.pki.client_of(loser.port), lease, owner)
+        .session(world.pki.client_of(loser.port), lease.clone(), owner)
         .await;
 
     let steps = async {
-        let authorized = driver
-            .wait_for("attempt_authorized", || world.record("attempt_authorized"))
-            .await;
-        world
-            .verify_through(authorized["seq"].as_u64().expect("a seq"))
-            .await;
+        verify_record(&world, &driver, "attempt_authorized").await;
         driver
             .wait_for("the device's signature", || async {
                 let signed = signed.lock().expect("the device's log");
@@ -742,6 +1160,17 @@ async fn a_lost_lease_discards_the_signature_and_nothing_is_posted_or_broadcast(
             })
             .await;
         loser.lose_next(LEASE_PATH);
+        common::poll("the lost renewal", Duration::from_mins(1), || async {
+            (loser.lost() == 1 && lease.holding().is_none()).then_some(())
+        })
+        .await;
+        common::poll(
+            "the signing dropped at the loss",
+            Duration::from_secs(30),
+            || async { dropped.load(Ordering::SeqCst).then_some(()) },
+        )
+        .await;
+        go.notify_one();
     };
     let (ended, ()) = driver.both(session.withdraw(world.id), steps).await;
 
@@ -749,19 +1178,27 @@ async fn a_lost_lease_discards_the_signature_and_nothing_is_posted_or_broadcast(
         matches!(ended, Ended::LeaseLost(_)),
         "the session ends when a renewal's answer is lost: {ended:?}"
     );
-    assert_eq!(loser.lost(), 1, "one renewal's answer was lost");
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "the signing was dropped at the loss, before the device answered"
+    );
     let signed = signed.lock().expect("the device's log").clone();
     assert_eq!(signed.len(), 1, "the device signed once");
     let records = world.records().await;
     assert!(
         records
             .iter()
-            .all(|r| r["kind"] != "withdrawal_prepared" && !r.to_string().contains(&signed[0].tx)),
+            .all(|r| r["kind"] != "withdrawal_prepared" && !r.to_string().contains(&signed[0])),
         "nothing of the signature is journaled: {:?}",
         pilot::kinds(&records)
     );
+    let planned_txid =
+        bitcoin::consensus::encode::deserialize_hex::<bitcoin::Transaction>(&signed[0])
+            .expect("a transaction")
+            .compute_txid()
+            .to_string();
     assert!(
-        !world.seen(&signed[0].txid),
+        !world.seen(&planned_txid),
         "the node never saw the signed transaction"
     );
 }
@@ -772,15 +1209,13 @@ async fn asks_the_device_only_after_the_authorization_is_verified() {
     let clock = TestClock::default();
     let lease = Lease::new(world.holder, clock.clone());
     let driver = Driver::start(&clock, &lease);
-    let owner = Owner::new(&world.chain, &clock, Duration::ZERO).await;
+    let owner = Owner::reads(&world.chain, &clock, Duration::ZERO).await;
     let asked = owner.asked();
     let session = world.session(world.client(), lease, owner).await;
 
     let held_back = Arc::new(Mutex::new(None));
     let steps = async {
-        let authorized = driver
-            .wait_for("attempt_authorized", || world.record("attempt_authorized"))
-            .await;
+        let authorized = journaled(&world, &driver, "attempt_authorized").await;
         let journaled_at = driver.now();
         driver.until(journaled_at + Duration::from_mins(1)).await;
         *held_back.lock().expect("the step's note") =
@@ -788,14 +1223,7 @@ async fn asks_the_device_only_after_the_authorization_is_verified() {
         world
             .verify_through(authorized["seq"].as_u64().expect("a seq"))
             .await;
-        let prepared = driver
-            .wait_for("withdrawal_prepared", || {
-                world.record("withdrawal_prepared")
-            })
-            .await;
-        world
-            .verify_through(prepared["seq"].as_u64().expect("a seq"))
-            .await;
+        verify_record(&world, &driver, "withdrawal_prepared").await;
     };
     let (ended, ()) = driver.both(session.withdraw(world.id), steps).await;
 
@@ -824,40 +1252,214 @@ async fn asks_the_device_only_after_the_authorization_is_verified() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn refuses_to_ask_the_device_for_an_attempt_older_than_fifty_minutes() {
+/// The checkpoint covering the authorization `late` after it was journaled, then the
+/// preparation's if the session prepares one; how the session ended and what it asked.
+async fn verified_late(late: Duration, how: How) -> (World, Ended, Vec<Duration>) {
     let world = World::new().await;
     let clock = TestClock::default();
     let lease = Lease::new(world.holder, clock.clone());
-    let driver = Driver::start(&clock, &lease);
-    let owner = Owner::new(&world.chain, &clock, Duration::ZERO).await;
+    let driver = Driver::paced(&clock, &lease, STEP_REAL_NEAR_A_BOUND);
+    let owner = Owner::new(&world.chain, &clock, Release::After(Duration::ZERO), how).await;
     let asked = owner.asked();
     let session = world.session(world.client(), lease, owner).await;
-
     let steps = async {
-        let authorized = driver
-            .wait_for("attempt_authorized", || world.record("attempt_authorized"))
-            .await;
+        let authorized = journaled(&world, &driver, "attempt_authorized").await;
         let journaled_at = driver.now();
-        driver.until(journaled_at + Duration::from_mins(51)).await;
-        world
-            .verify_through(authorized["seq"].as_u64().expect("a seq"))
+        let run = world
+            .backed_up_through(authorized["seq"].as_u64().expect("a seq"))
             .await;
+        if driver.until_or_ended(journaled_at + late).await {
+            return;
+        }
+        driver.verify_standing(&world, &run).await;
+        if how == How::Signs {
+            verify_record(&world, &driver, "withdrawal_prepared").await;
+        }
     };
     let (ended, ()) = driver.both(session.withdraw(world.id), steps).await;
+    let asked = asked.lock().expect("the device's log").clone();
+    (world, ended, asked)
+}
 
+#[tokio::test(flavor = "multi_thread")]
+async fn refuses_to_ask_the_device_for_an_attempt_older_than_fifty_minutes() {
+    let (world, ended, asked) = verified_late(Duration::from_mins(51), How::Forbidden).await;
     assert!(
         matches!(&ended, Ended::Refused(why) if why.contains("50 minutes")),
         "an authorization verified after 51 minutes is not signed: {ended:?}"
     );
-    assert!(
-        asked.lock().expect("the device's log").is_empty(),
-        "the device was never asked"
-    );
+    assert!(asked.is_empty(), "the device was never asked");
     assert!(
         world.record("withdrawal_prepared").await.is_none(),
         "nothing was prepared"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refuses_to_ask_the_device_when_fifty_minutes_pass_during_the_rail_read() {
+    let world = World::new().await;
+    let rewriter = Rewriter::start(&world.pki, world.server.custody_port).await;
+    let (arm, held) = hold_once(&rewriter, "/internal/v1/rail_state");
+    let clock = TestClock::default();
+    let lease = Lease::new(world.holder, clock.clone());
+    let driver = Driver::paced(&clock, &lease, STEP_REAL_NEAR_A_BOUND);
+    let owner = Owner::new(
+        &world.chain,
+        &clock,
+        Release::After(Duration::ZERO),
+        How::Forbidden,
+    )
+    .await;
+    let session = world
+        .session(world.pki.client_of(rewriter.port), lease, owner)
+        .await;
+    let steps = async {
+        let authorized = journaled(&world, &driver, "attempt_authorized").await;
+        let journaled_at = driver.now();
+        let run = world
+            .backed_up_through(authorized["seq"].as_u64().expect("a seq"))
+            .await;
+        arm.store(true, Ordering::SeqCst);
+        driver.until(journaled_at + Duration::from_mins(49)).await;
+        driver.verify_standing(&world, &run).await;
+        common::poll(
+            "the rail read before the device",
+            Duration::from_mins(2),
+            || async { held.load(Ordering::SeqCst).then_some(()) },
+        )
+        .await;
+        driver
+            .until(journaled_at + Duration::from_mins(50) + Duration::from_secs(30))
+            .await;
+        held.store(false, Ordering::SeqCst);
+    };
+    let (ended, ()) = driver.both(session.withdraw(world.id), steps).await;
+    assert!(
+        matches!(&ended, Ended::Refused(why) if why.contains("50 minutes")),
+        "the age is read after the rail, just before the device: {ended:?}"
+    );
+    assert!(world.record("withdrawal_prepared").await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signs_an_authorization_verified_at_forty_nine_minutes() {
+    let (world, ended, asked) = verified_late(Duration::from_mins(49), How::Signs).await;
+    assert_eq!(asked.len(), 1, "the device was asked once");
+    assert!(
+        matches!(ended, Ended::Broadcast { attempt: 1, .. }),
+        "an authorization verified at 49 minutes is signed and broadcast: {ended:?}"
+    );
+    assert!(world.record("withdrawal_broadcast").await.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stops_waiting_for_the_authorization_checkpoint_at_fifty_minutes() {
+    let world = World::new().await;
+    let clock = TestClock::default();
+    let lease = Lease::new(world.holder, clock.clone());
+    let driver = Driver::start(&clock, &lease);
+    let owner = Owner::new(
+        &world.chain,
+        &clock,
+        Release::After(Duration::ZERO),
+        How::Forbidden,
+    )
+    .await;
+    let session = world.session(world.client(), lease, owner).await;
+    let steps = async {
+        journaled(&world, &driver, "attempt_authorized").await;
+        let journaled_at = driver.now();
+        let ended = driver
+            .until_or_ended(journaled_at + Duration::from_mins(51))
+            .await;
+        assert!(
+            ended,
+            "51 minutes after the authorization, with no checkpoint, the session still holds the lease"
+        );
+    };
+    let (ended, ()) = driver.both(session.withdraw(world.id), steps).await;
+    assert!(
+        matches!(&ended, Ended::Refused(why) if why.contains("50 minutes")),
+        "with no checkpoint the session ends when the device can no longer be asked: {ended:?}"
+    );
+    assert!(world.record("withdrawal_prepared").await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signature_after_the_authorization_lifetime_is_never_posted() {
+    let world = World::new().await;
+    let clock = TestClock::default();
+    let lease = Lease::new(world.holder, clock.clone());
+    let driver = Driver::start(&clock, &lease);
+    let owner = Owner::reads(&world.chain, &clock, Duration::from_mins(61)).await;
+    let (signed, dropped) = (owner.signed(), owner.dropped());
+    let session = world.session(world.client(), lease, owner).await;
+    let steps = async {
+        verify_record(&world, &driver, "attempt_authorized").await;
+        let verified_at = driver.now();
+        let ended = driver
+            .until_or_ended(verified_at + Duration::from_mins(62))
+            .await;
+        assert!(
+            ended,
+            "62 minutes after the authorization the session still runs: it waited for the device past the lifetime"
+        );
+        assert!(
+            world.record("withdrawal_prepared").await.is_none(),
+            "nothing is posted past the lifetime"
+        );
+    };
+    let (ended, ()) = driver.both(session.withdraw(world.id), steps).await;
+    assert!(
+        matches!(&ended, Ended::Refused(why) if why.contains("60 minutes")),
+        "a device that answers past the lifetime is not waited for: {ended:?}"
+    );
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "the signing was dropped at the lifetime"
+    );
+    let signed = signed.lock().expect("the device's log").clone();
+    let records = world.records().await;
+    assert!(
+        records
+            .iter()
+            .all(|r| r["kind"] != "withdrawal_prepared" && !r.to_string().contains(&signed[0])),
+        "nothing is posted: {:?}",
+        pilot::kinds(&records)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renewal_after_its_deadline_ends_the_session() {
+    let world = World::new().await;
+    let clock = TestClock::default();
+    let lease = Lease::new(world.holder, clock.clone());
+    let driver = Driver::start(&clock, &lease);
+    let go = Arc::new(tokio::sync::Notify::new());
+    let owner = Owner::new(&world.chain, &clock, Release::Signal(go), How::Signs).await;
+    let asked = owner.asked();
+    let session = world.session(world.client(), lease.clone(), owner).await;
+    let steps = async {
+        verify_record(&world, &driver, "attempt_authorized").await;
+        driver
+            .wait_for("the device asked", || async {
+                (!asked.lock().expect("the device's log").is_empty()).then_some(())
+            })
+            .await;
+        driver.halt().await;
+        clock.advance(FIRST_CALL_BOUND + Duration::from_secs(1));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(
+            lease.holding().is_none(),
+            "a renewal sent after the lease's deadline was taken: the lease is held again"
+        );
+    };
+    let (ended, ()) = driver.both(session.withdraw(world.id), steps).await;
+    assert_eq!(
+        ended,
+        Ended::LeaseLost("the lease's deadline passed before its renewal".to_owned())
+    );
+    assert!(world.record("withdrawal_prepared").await.is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -868,22 +1470,20 @@ async fn broadcasts_only_after_the_preparation_is_verified() {
     let loser = Loser::start(&world.pki, world.server.custody_port).await;
     let lease = Lease::new(world.holder, clock.clone());
     let driver = Driver::start(&clock, &lease);
-    let owner = Owner::new(&world.chain, &clock, Duration::ZERO).await;
+    let owner = Owner::reads(&world.chain, &clock, Duration::ZERO).await;
     let first = world
         .session(world.pki.client_of(loser.port), lease, owner)
         .await;
     let steps = async {
-        let authorized = driver
-            .wait_for("attempt_authorized", || world.record("attempt_authorized"))
-            .await;
-        world
-            .verify_through(authorized["seq"].as_u64().expect("a seq"))
-            .await;
-        let prepared = driver
-            .wait_for("withdrawal_prepared", || {
-                world.record("withdrawal_prepared")
-            })
-            .await;
+        verify_record(&world, &driver, "attempt_authorized").await;
+        let prepared = journaled(&world, &driver, "withdrawal_prepared").await;
+        let txid = prepared["body"]["txid"].as_str().expect("a txid");
+        never_seen_for_a_while(
+            &world,
+            txid,
+            "the node has the transaction before its preparation is verified",
+        )
+        .await;
         let at = driver.now();
         driver.until(at + Duration::from_mins(1)).await;
         loser.lose_next(LEASE_PATH);
@@ -909,8 +1509,13 @@ async fn broadcasts_only_after_the_preparation_is_verified() {
     let clock = TestClock::default();
     let lease = Lease::new(Holder::random(), clock.clone());
     let driver = Driver::start(&clock, &lease);
-    let owner = Owner::new(&world.chain, &clock, Duration::ZERO).await;
-    let asked = owner.asked();
+    let owner = Owner::new(
+        &world.chain,
+        &clock,
+        Release::After(Duration::ZERO),
+        How::Forbidden,
+    )
+    .await;
     let second = world.session(world.client(), lease.clone(), owner).await;
     let not_yet = Arc::new(AtomicBool::new(false));
     let steps = async {
@@ -944,15 +1549,489 @@ async fn broadcasts_only_after_the_preparation_is_verified() {
         Some(2),
         "under a higher token"
     );
-    assert!(
-        asked.lock().expect("the device's log").is_empty(),
-        "the second holder never asked the device"
-    );
     let broadcast = world
         .record("withdrawal_broadcast")
         .await
         .expect("the broadcast is journaled");
     assert_eq!(broadcast["body"]["result"], json!("broadcast"));
+}
+
+/// `tx` with every witness removed: the same transaction id, and no valid signature.
+fn without_witnesses(tx: &str) -> String {
+    let mut tx: bitcoin::Transaction =
+        bitcoin::consensus::encode::deserialize_hex(tx).expect("a transaction");
+    for input in &mut tx.input {
+        input.witness = bitcoin::Witness::new();
+    }
+    bitcoin::consensus::encode::serialize_hex(&tx)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn broadcasts_the_journal_bytes_not_the_device_bytes() {
+    let world = World::new().await;
+    let rewriter = Rewriter::start(&world.pki, world.server.custody_port).await;
+    rewriter.rewrite("/internal/v1/watch", |answer| {
+        for withdrawal in answer["withdrawals"].as_array_mut().into_iter().flatten() {
+            for attempt in withdrawal["attempts"].as_array_mut().into_iter().flatten() {
+                let stripped = without_witnesses(attempt["tx"].as_str().expect("a tx"));
+                attempt["tx"] = json!(stripped);
+            }
+        }
+    });
+    let clock = TestClock::default();
+    let lease = Lease::new(world.holder, clock.clone());
+    let driver = Driver::start(&clock, &lease);
+    let owner = Owner::reads(&world.chain, &clock, Duration::ZERO).await;
+    let session = world
+        .session(world.pki.client_of(rewriter.port), lease, owner)
+        .await;
+    let (ended, ()) = driver
+        .both(session.withdraw(world.id), verify_both(&world, &driver))
+        .await;
+    let prepared = world
+        .record("withdrawal_prepared")
+        .await
+        .expect("the device's bytes were posted");
+    let txid = prepared["body"]["txid"].as_str().expect("a txid");
+    assert!(
+        matches!(&ended, Ended::Refused(why) if why.contains("the node refused attempt 1")),
+        "the journal's bytes, as watch serves them here without witnesses, are what was broadcast: {ended:?}"
+    );
+    assert!(
+        !world.seen(txid),
+        "the device's valid bytes never reached the node"
+    );
+    let broadcast = world
+        .record("withdrawal_broadcast")
+        .await
+        .expect("the broadcast is journaled");
+    assert_eq!(broadcast["body"]["result"], json!("refused"));
+}
+
+/// A session whose device signs as `how`, its authorization's checkpoint posted; how it ended,
+/// and what the device signed.
+async fn signed_as(how: How) -> (World, Ended, Vec<String>) {
+    let world = World::new().await;
+    let clock = TestClock::default();
+    let lease = Lease::new(world.holder, clock.clone());
+    let driver = Driver::start(&clock, &lease);
+    let owner = Owner::new(&world.chain, &clock, Release::After(Duration::ZERO), how).await;
+    let signed = owner.signed();
+    let session = world.session(world.client(), lease, owner).await;
+    let steps = async {
+        verify_record(&world, &driver, "attempt_authorized").await;
+        if matches!(how, How::Signs | How::SignsInUpperCase) {
+            let prepared = driver
+                .wait_for("withdrawal_prepared", || async {
+                    if let Some(record) = world.record("withdrawal_prepared").await {
+                        return Some(Some(record));
+                    }
+                    driver.has_ended().then_some(None)
+                })
+                .await;
+            let prepared = prepared.unwrap_or_else(|| {
+                panic!("{how:?}: the session ended without posting the device's answer")
+            });
+            world
+                .verify_through(prepared["seq"].as_u64().expect("a seq"))
+                .await;
+        } else {
+            let verified_at = driver.now();
+            assert!(
+                driver
+                    .until_or_ended(verified_at + Duration::from_mins(5))
+                    .await,
+                "{how:?}: five minutes after the checkpoint the session still runs: it took the device's answer"
+            );
+        }
+    };
+    let (ended, ()) = driver.both(session.withdraw(world.id), steps).await;
+    let signed = signed.lock().expect("the device's log").clone();
+    (world, ended, signed)
+}
+
+/// The device's answer under `how` is refused before anything is posted, saying `why`, and the
+/// node never has it.
+async fn refused_before_posting(how: How, why: &str) {
+    let (world, ended, signed) = signed_as(how).await;
+    assert!(
+        matches!(&ended, Ended::Refused(text) if text.contains("refused before posting") && text.contains(why)),
+        "{how:?}: {ended:?}"
+    );
+    assert_eq!(signed.len(), 1, "the device signed once");
+    let records = world.records().await;
+    assert!(
+        records
+            .iter()
+            .all(|r| r["kind"] != "withdrawal_prepared" && !r.to_string().contains(&signed[0])),
+        "{how:?}: nothing is posted: {:?}",
+        pilot::kinds(&records)
+    );
+    let txid = bitcoin::consensus::encode::deserialize_hex::<bitcoin::Transaction>(&signed[0])
+        .expect("a transaction")
+        .compute_txid()
+        .to_string();
+    assert!(!world.seen(&txid), "{how:?}: the node never has it");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn takes_the_planned_transaction_signed_sighash_all_and_journals_its_own_fee() {
+    let (world, ended, signed) = signed_as(How::Signs).await;
+    assert!(
+        matches!(ended, Ended::Broadcast { attempt: 1, .. }),
+        "the control: {ended:?}"
+    );
+    let prepared = world
+        .record("withdrawal_prepared")
+        .await
+        .expect("the preparation");
+    assert_eq!(prepared["body"]["tx"], json!(signed[0]));
+    let tx: bitcoin::Transaction =
+        bitcoin::consensus::encode::deserialize_hex(&signed[0]).expect("a transaction");
+    let paid_out: u64 = tx.output.iter().map(|o| o.value.to_sat()).sum();
+    assert_eq!(tx.input.len(), 1, "the one deposit coin");
+    assert_eq!(
+        prepared["body"]["network_fee"],
+        json!((DEPOSIT - paid_out).to_string()),
+        "the journaled fee is the coin's value on our node less the outputs"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refuses_a_signature_that_moves_the_change() {
+    refused_before_posting(How::MovesTheChange, "not the transaction our node planned").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refuses_a_signature_that_pays_more_fee_than_planned() {
+    refused_before_posting(How::PaysMoreFee, "not the transaction our node planned").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refuses_a_signature_with_another_lock_time() {
+    refused_before_posting(How::OtherLockTime, "not the transaction our node planned").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refuses_a_signature_with_sighash_none() {
+    refused_before_posting(How::SighashNone, "not SIGHASH_ALL").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refuses_a_signature_with_sighash_single_anyonecanpay() {
+    refused_before_posting(How::SighashSingleAnyoneCanPay, "not SIGHASH_ALL").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn errors_from_the_device_and_the_node_never_carry_the_transaction() {
+    let (world, ended, signed) = signed_as(How::FailsQuotingTheSignature).await;
+    let text = ended.to_string();
+    assert!(
+        text.contains("the device refused or could not sign") && !text.contains(&signed[0]),
+        "the device's own words are not shown: {text}"
+    );
+    assert!(world.record("withdrawal_prepared").await.is_none());
+    drop(world);
+
+    let (world, ended) = with_leaky_node(false).await;
+    let prepared = world
+        .record("withdrawal_prepared")
+        .await
+        .expect("the preparation");
+    let tx = prepared["body"]["tx"].as_str().expect("a tx");
+    let text = ended.to_string();
+    assert!(
+        text.contains("the node's broadcast of attempt 1 failed") && !text.contains(tx),
+        "the node's own words are not shown: {text}"
+    );
+    let watch = world.client().watch(RAIL, TICK).await.expect("watch");
+    let attempt = watch.attempt(world.id, 1).expect("the attempt").clone();
+    assert!(
+        !format!("{attempt:?}").contains(tx),
+        "an attempt's Debug leaves out its bytes"
+    );
+    let signed = Node::restore(&world.chain.backend().await, world.id, &attempt).expect("restored");
+    assert!(
+        !format!("{signed:?}").contains(tx),
+        "a signed attempt's Debug leaves out its bytes"
+    );
+    drop(world);
+
+    let (world, ended) = with_leaky_node(true).await;
+    let prepared = world
+        .record("withdrawal_prepared")
+        .await
+        .expect("the preparation");
+    let tx = prepared["body"]["tx"].as_str().expect("a tx");
+    let broadcast = world
+        .record("withdrawal_broadcast")
+        .await
+        .expect("the refusal is journaled");
+    assert_eq!(broadcast["body"]["result"], json!("refused"));
+    assert!(
+        !broadcast.to_string().contains(tx),
+        "a refusal whose reason quotes the bytes is journaled with a fixed reason: {broadcast}"
+    );
+    assert!(!ended.to_string().contains(tx), "{ended}");
+}
+
+/// A whole run whose node answers its broadcast with text quoting the bytes (`refuses`: a
+/// refusal; otherwise an error).
+async fn with_leaky_node(refuses: bool) -> (World, Ended) {
+    let world = World::new().await;
+    let clock = TestClock::default();
+    let lease = Lease::new(world.holder, clock.clone());
+    let driver = Driver::start(&clock, &lease);
+    let owner = Owner::reads(&world.chain, &clock, Duration::ZERO).await;
+    let session = Session::new(
+        world.client(),
+        lease,
+        RAIL,
+        &world.journal,
+        Leaky {
+            node: world.chain.backend().await,
+            refuses,
+        },
+        owner,
+        FEE_CAP,
+    );
+    let (ended, ()) = driver
+        .both(session.withdraw(world.id), verify_both(&world, &driver))
+        .await;
+    (world, ended)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refuses_a_signature_that_does_not_verify() {
+    refused_before_posting(
+        How::CorruptsASignature,
+        "does not verify against the planned transaction",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refuses_a_high_s_signature() {
+    refused_before_posting(How::HighS, "not low-S").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn posts_the_transactions_own_bytes_not_the_devices_spelling() {
+    let (world, ended, signed) = signed_as(How::SignsInUpperCase).await;
+    assert!(
+        matches!(ended, Ended::Broadcast { attempt: 1, .. }),
+        "an answer in upper-case hex is the same transaction: {ended:?}"
+    );
+    let prepared = world
+        .record("withdrawal_prepared")
+        .await
+        .expect("the preparation");
+    assert_eq!(
+        prepared["body"]["tx"],
+        json!(signed[0].to_lowercase()),
+        "what is posted is the transaction's own serialisation"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_answered_after_its_bound_is_reported_unknown_and_journaled() {
+    reported_unknown_and_journaled(|rewriter| {
+        rewriter.rewrite(PREPARED_PATH, |_| {
+            tokio::task::block_in_place(|| {
+                std::thread::sleep(FIRST_CALL_BOUND + Duration::from_secs(10));
+            });
+        });
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_answered_500_after_its_commit_is_reported_unknown_and_journaled() {
+    reported_unknown_and_journaled(|rewriter| rewriter.answer_status(PREPARED_PATH, 500)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_answered_302_after_its_commit_is_reported_unknown_and_journaled() {
+    reported_unknown_and_journaled(|rewriter| rewriter.answer_status(PREPARED_PATH, 302)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_answered_200_that_does_not_decode_is_reported_unknown_and_journaled() {
+    reported_unknown_and_journaled(|rewriter| {
+        rewriter.rewrite(PREPARED_PATH, |answer| {
+            *answer = json!("not a written record");
+        });
+    })
+    .await;
+}
+
+/// A session whose `prepared` the exchange journals and whose answer `spoil` keeps from the
+/// adapter: the outcome is reported unknown, with the journal to read, never as not posted.
+async fn reported_unknown_and_journaled(spoil: impl FnOnce(&Rewriter)) {
+    let world = World::new().await;
+    let rewriter = Rewriter::start(&world.pki, world.server.custody_port).await;
+    spoil(&rewriter);
+    let clock = TestClock::default();
+    let lease = Lease::new(world.holder, clock.clone());
+    let driver = Driver::start(&clock, &lease);
+    let owner = Owner::reads(&world.chain, &clock, Duration::ZERO).await;
+    let session = world
+        .session(world.pki.client_of(rewriter.port), lease, owner)
+        .await;
+    let steps = async {
+        verify_record(&world, &driver, "attempt_authorized").await;
+        journaled(&world, &driver, "withdrawal_prepared").await;
+    };
+    let (ended, ()) = driver.both(session.withdraw(world.id), steps).await;
+    let text = ended.to_string();
+    assert!(
+        text.contains("prepared was sent and its outcome is not known")
+            && text.contains("read the journal")
+            && !text.contains("nothing is posted"),
+        "a post sent whose answer does not say what happened is reported as unknown, never as not posted: {text}"
+    );
+    assert!(
+        world.record("withdrawal_prepared").await.is_some(),
+        "the exchange did journal it"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renewal_answered_after_the_previous_deadline_ends_the_session() {
+    let world = World::new().await;
+    let rewriter = Rewriter::start(&world.pki, world.server.custody_port).await;
+    let (arm, held) = hold_once(&rewriter, LEASE_PATH);
+    let clock = TestClock::default();
+    let lease = Lease::new(world.holder, clock.clone());
+    let driver = Driver::start(&clock, &lease);
+    let go = Arc::new(tokio::sync::Notify::new());
+    let owner = Owner::new(&world.chain, &clock, Release::Signal(go), How::Signs).await;
+    let asked = owner.asked();
+    let session = world
+        .session(world.pki.client_of(rewriter.port), lease.clone(), owner)
+        .await;
+    let steps = async {
+        verify_record(&world, &driver, "attempt_authorized").await;
+        driver
+            .wait_for("the device asked", || async {
+                (!asked.lock().expect("the device's log").is_empty()).then_some(())
+            })
+            .await;
+        driver.halt().await;
+        let deadline = lease.holding().expect("the lease is held").deadline;
+        arm.store(true, Ordering::SeqCst);
+        let due = deadline
+            .saturating_sub(FIRST_CALL_BOUND)
+            .saturating_add(RENEW_EVERY);
+        clock.advance(due.saturating_sub(clock.now()));
+        common::poll(
+            "the renewal on its way",
+            Duration::from_secs(30),
+            || async { held.load(Ordering::SeqCst).then_some(()) },
+        )
+        .await;
+        clock.advance(
+            deadline
+                .saturating_add(Duration::from_secs(1))
+                .saturating_sub(clock.now()),
+        );
+        held.store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(
+            lease.holding().is_none(),
+            "a renewal sent before the previous deadline and answered after it revived the lease"
+        );
+    };
+    let (ended, ()) = driver.both(session.withdraw(world.id), steps).await;
+    assert_eq!(
+        ended,
+        Ended::LeaseLost(
+            "the renewal's answer came after the lease's previous deadline".to_owned()
+        )
+    );
+    assert!(world.record("withdrawal_prepared").await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn does_not_ask_the_device_when_the_rail_is_paused_after_the_authorization() {
+    let world = World::new().await;
+    let clock = TestClock::default();
+    let lease = Lease::new(world.holder, clock.clone());
+    let driver = Driver::start(&clock, &lease);
+    let owner = Owner::new(
+        &world.chain,
+        &clock,
+        Release::After(Duration::ZERO),
+        How::Forbidden,
+    )
+    .await;
+    let session = world.session(world.client(), lease, owner).await;
+    let steps = async {
+        let authorized = journaled(&world, &driver, "attempt_authorized").await;
+        let (status, answer) = world
+            .pki
+            .post_as(
+                &world.pki.client,
+                world.server.custody_port,
+                "/internal/v1/rail_pause",
+                &json!({
+                    "holder": format!("{:032x}", world.holder.0),
+                    "token": 1,
+                    "rail": RAIL,
+                    "cause": "node",
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "the exchange pauses the rail: {answer}");
+        world
+            .verify_through(authorized["seq"].as_u64().expect("a seq"))
+            .await;
+    };
+    let (ended, ()) = driver.both(session.withdraw(world.id), steps).await;
+    assert!(
+        matches!(&ended, Ended::Refused(why) if why.contains("is paused")
+            && why.contains("is authorized and nothing is signed or prepared")
+            && !why.contains("nothing is authorized")),
+        "a rail paused between the authorization and the device is read again, and the refusal says the authorization stands: {ended:?}"
+    );
+    assert!(world.record("withdrawal_prepared").await.is_none());
+}
+
+#[test]
+fn the_authorization_lifetime_is_the_exchanges_unprepared_max() {
+    let exe = PathBuf::from(env("FBX_EXCHANGE_EXE"));
+    let root = exe
+        .ancestors()
+        .nth(3)
+        .expect("the pinned exchange's directory");
+    let path = root.join("src/crates/fbx-budget/src/lib.rs");
+    let source = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{} cannot be read: {e}", path.display()));
+    let value = source
+        .lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("pub const UNPREPARED_MAX: Duration = ")
+        })
+        .unwrap_or_else(|| panic!("{} names no UNPREPARED_MAX", path.display()));
+    let number = |prefix: &str| -> Option<u64> {
+        value
+            .strip_prefix(prefix)?
+            .strip_suffix(");")?
+            .replace('_', "")
+            .parse()
+            .ok()
+    };
+    let exchanges = number("Duration::from_hours(")
+        .map(Duration::from_hours)
+        .or_else(|| number("Duration::from_mins(").map(Duration::from_mins))
+        .or_else(|| number("Duration::from_secs(").map(Duration::from_secs))
+        .unwrap_or_else(|| panic!("UNPREPARED_MAX is not written as one Duration: {value}"));
+    assert_eq!(
+        fbx_custody_manual::AUTHORIZATION_LIFETIME,
+        exchanges,
+        "the adapter's lifetime is the pinned exchange's UNPREPARED_MAX"
+    );
 }
 
 fn every_file(dir: &Path, found: &mut Vec<PathBuf>) {
@@ -963,6 +2042,33 @@ fn every_file(dir: &Path, found: &mut Vec<PathBuf>) {
         } else {
             found.push(path);
         }
+    }
+}
+
+/// No file of `files` holds `tx`, as hex (either case) or as its raw bytes, and no text of
+/// `texts` holds its hex.
+fn holds_no_signature(tx: &str, files: &[PathBuf], texts: &[(&str, &str)]) {
+    let raw: Vec<u8> = (0..tx.len() / 2)
+        .map(|i| u8::from_str_radix(&tx[2 * i..2 * i + 2], 16).expect("hex"))
+        .collect();
+    let upper = tx.to_uppercase();
+    for file in files {
+        let bytes = std::fs::read(file)
+            .unwrap_or_else(|e| panic!("{} cannot be read: {e}", file.display()));
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            !text.contains(tx)
+                && !text.contains(&upper)
+                && !bytes.windows(raw.len()).any(|w| w == raw.as_slice()),
+            "{} holds the signed transaction",
+            file.display()
+        );
+    }
+    for (what, text) in texts {
+        assert!(
+            !text.contains(tx) && !text.contains(&upper),
+            "{what} holds the signed transaction"
+        );
     }
 }
 
@@ -1008,7 +2114,7 @@ async fn the_adapter_host_reaches_the_custody_listener() {
     let world = World::new().await;
     let settings_dir = tempfile::tempdir().expect("a directory");
     let out = tokio::time::timeout(
-        Duration::from_mins(2),
+        Duration::from_secs(30),
         tokio::process::Command::new(env!("CARGO_BIN_EXE_fbx-custody-manual"))
             .arg("reach")
             .env_clear()
@@ -1016,42 +2122,142 @@ async fn the_adapter_host_reaches_the_custody_listener() {
             .output(),
     )
     .await
-    .expect("the adapter reaches the listener within 2 minutes")
+    .expect("the adapter reaches the listener within 30 s")
     .expect("the adapter runs");
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(out.status.success(), "{}: {stdout}{stderr}", out.status);
-    let lines: Vec<&str> = stdout.lines().collect();
-    assert!(
-        lines
-            .iter()
-            .any(|l| l.starts_with("lease held token 2 holder ")),
-        "a new holder is granted the lease, its token raised by one: {stdout}"
-    );
-    assert!(
-        lines.contains(&format!("rail_state {RAIL} paused none closing false").as_str()),
-        "{stdout}"
-    );
-    assert!(
-        lines.contains(&format!("verified_run {}:{}", world.generation, world.verified).as_str()),
-        "the verified run is the verifier's checkpoint: {stdout}"
+    assert_eq!(
+        stdout,
+        format!(
+            "reached localhost journal {} rail_state {RAIL} paused none closing false verified_run {}:{}\n",
+            world.journal, world.generation, world.verified
+        ),
+        "one line: the journal, the rail's state and the verifier's checkpoint, read over mutual TLS"
     );
     let theirs = world.client().lease(world.holder, TICK).await;
     assert!(
-        matches!(&theirs, Err(fbx_custody_service::CallError::Answer { status: 409, code: Some(code), .. }) if code == "held"),
-        "the adapter holds the lease: the fixture's holder is answered {theirs:?}"
+        matches!(&theirs, Ok(answer) if answer.token == 1),
+        "reach took no lease: the fixture's holder still renews its own, token 1: {theirs:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refuses_a_node_url_that_is_not_loopback() {
+    let pki = Pki::new();
+    let settings_dir = tempfile::tempdir().expect("a directory");
+    let dir = settings_dir.path();
+    let path = |p: PathBuf| p.display().to_string();
+    let out = tokio::time::timeout(
+        Duration::from_secs(30),
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_fbx-custody-manual"))
+            .args(["withdraw", "1"])
+            .env_clear()
+            .env("FBX_CUSTODY_JOURNAL", "ab".repeat(32))
+            .env("FBX_CUSTODY_INTERNAL_URL", "https://localhost:1")
+            .env(
+                "FBX_CUSTODY_CA",
+                path(owner_file(dir, "ca.pem", &pki.server_ca.pem)),
+            )
+            .env(
+                "FBX_CUSTODY_CERT",
+                path(owner_file(dir, "c.pem", &pki.client.pem)),
+            )
+            .env(
+                "FBX_CUSTODY_KEY",
+                path(owner_file(dir, "k.pem", &pki.client.key_pem)),
+            )
+            .env("FBX_CUSTODY_RAIL", RAIL)
+            .env("FBX_BITCOIN_RPC_URL", "http://127.0.0.1:1@other.host:8332/")
+            .env(
+                "FBX_BITCOIN_RPC_COOKIE",
+                path(owner_file(dir, "cookie", "u:p")),
+            )
+            .env("FBX_BITCOIN_WALLET", "fbx")
+            .env("FBX_BITCOIN_FEE_CAP", FEE_CAP.to_string())
+            .env("FBX_MANUAL_DEVICE", "emulator")
+            .output(),
+    )
+    .await
+    .expect("the adapter ends within 30 s")
+    .expect("the adapter runs");
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("FBX_BITCOIN_RPC_URL: must be http on 127.0.0.1, [::1] or localhost"),
+        "a URL whose host is other.host, behind a user part that reads like a loopback address, is refused: {stderr}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_adapter_process_is_not_dumpable() {
+    let world = World::new().await;
+    let settings_dir = tempfile::tempdir().expect("a directory");
+    let data = tempfile::tempdir().expect("the adapter's data directory");
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_fbx-custody-manual"))
+        .args(["withdraw", &world.id.to_string()])
+        .env_clear()
+        .envs(adapter_settings(&world, settings_dir.path()))
+        .env("HOME", data.path())
+        .env("TMPDIR", data.path())
+        .current_dir(data.path())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("the adapter starts");
+    let pid = child.id().expect("the adapter runs");
+    common::poll("attempt_authorized", Duration::from_mins(2), || {
+        world.record("attempt_authorized")
+    })
+    .await;
+    let environ = std::fs::read(format!("/proc/{pid}/environ"));
+    let alive = child.try_wait().expect("the adapter's state").is_none();
+    child.kill().await.expect("the adapter stops");
+    assert!(
+        alive,
+        "the adapter waits for the authorization's checkpoint"
+    );
+    assert!(
+        environ
+            .as_ref()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied),
+        "the adapter is not dumpable: its environment cannot be read, {:?}",
+        environ.map(|e| e.len())
     );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn never_writes_signed_bytes_to_disk() {
+    let outside = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let real = std::fs::canonicalize(outside).expect("Cargo's test directory");
+    for covered in ["/tmp", "/dev/shm"] {
+        let covered = std::fs::canonicalize(covered).expect("a mount point");
+        assert!(
+            !real.starts_with(&covered),
+            "the adapter's own /tmp and /dev/shm are bound over {}, so this test's directories must lie outside it, but CARGO_TARGET_TMPDIR is {}: set CARGO_TARGET_DIR outside /tmp and /dev/shm",
+            covered.display(),
+            real.display()
+        );
+    }
     let world = World::new().await;
-    let settings_dir = tempfile::tempdir().expect("a directory");
-    let data = tempfile::tempdir().expect("the adapter's data directory");
-    let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_fbx-custody-manual"))
-        .args(["withdraw", &world.id.to_string()])
+    let settings_dir = tempfile::tempdir_in(outside).expect("a directory");
+    let data = tempfile::tempdir_in(outside).expect("the adapter's data directory");
+    let tmp = tempfile::tempdir_in(outside).expect("the adapter's own /tmp");
+    let shm = tempfile::tempdir_in(outside).expect("the adapter's own /dev/shm");
+    let cookie = std::fs::read_to_string(&world.chain.node.params.cookie_file).expect("the cookie");
+    let cookie = owner_file(settings_dir.path(), "cookie", &cookie);
+    let child = tokio::process::Command::new("unshare")
+        .args(["--user", "--map-root-user", "--mount", "--", "sh", "-c"])
+        .arg(r#"mount --bind "$1" /tmp && mount --bind "$2" /dev/shm && exec "$3" withdraw "$4""#)
+        .arg("sh")
+        .arg(tmp.path())
+        .arg(shm.path())
+        .arg(env!("CARGO_BIN_EXE_fbx-custody-manual"))
+        .arg(world.id.to_string())
         .env_clear()
         .envs(adapter_settings(&world, settings_dir.path()))
+        .env("FBX_BITCOIN_RPC_COOKIE", &cookie)
         .env("HOME", data.path())
         .env("TMPDIR", data.path())
         .current_dir(data.path())
@@ -1103,39 +2309,26 @@ async fn never_writes_signed_bytes_to_disk() {
     );
     assert!(world.seen(&txid), "the run reached the node");
 
-    let raw: Vec<u8> = (0..tx.len() / 2)
-        .map(|i| u8::from_str_radix(&tx[2 * i..2 * i + 2], 16).expect("hex"))
-        .collect();
-    let upper = tx.to_uppercase();
     let mut files = Vec::new();
     every_file(data.path(), &mut files);
-    for file in &files {
-        let bytes = std::fs::read(file).expect("a file the adapter left");
-        let text = String::from_utf8_lossy(&bytes);
-        assert!(
-            !text.contains(&tx)
-                && !text.contains(&upper)
-                && !bytes.windows(raw.len()).any(|w| w == raw.as_slice()),
-            "{} holds the signed transaction",
-            file.display()
-        );
-    }
-    for (what, text) in [
-        ("standard output", stdout.as_str()),
-        ("standard error", stderr.as_str()),
-        ("the command line", &String::from_utf8_lossy(&cmdline)),
-    ] {
-        assert!(
-            !text.contains(&tx) && !text.contains(&upper),
-            "{what} holds the signed transaction"
-        );
-    }
+    every_file(settings_dir.path(), &mut files);
+    every_file(tmp.path(), &mut files);
+    every_file(shm.path(), &mut files);
+    holds_no_signature(
+        &tx,
+        &files,
+        &[
+            ("standard output", stdout.as_str()),
+            ("standard error", stderr.as_str()),
+            ("the command line", &String::from_utf8_lossy(&cmdline)),
+        ],
+    );
     assert!(
         children.trim().is_empty(),
         "the adapter started no other process while it held the signature: {children}"
     );
     println!(
-        "the adapter's data directory held {} files after the run, none with the signature",
+        "{} files in the data and settings directories and the adapter's own /tmp and /dev/shm, none with the signature",
         files.len()
     );
 }

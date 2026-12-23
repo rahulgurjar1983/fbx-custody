@@ -43,7 +43,7 @@ fn main() {
         """//! Probe: the manual adapter's software device emulator, named from outside the crate.
 
 fn main() {
-    let _emulator = fbx_custody_manual::NodeEmulator::<fbx_custody_node::BitcoinNode>::new;
+    let _emulator = fbx_custody_manual::NodeEmulator::new;
 }
 """,
         "could not find `NodeEmulator` in `fbx_custody_manual`",
