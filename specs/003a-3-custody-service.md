@@ -8,6 +8,11 @@ needs that no spec has yet is marked **new**. Section 10 lists what this spec de
 owner signs off before launch (the body marks each "(owner: point N)"), and what other specs must
 add. Draft 3, 2026-11-17: the node backend runs on a pruned node with block filters and no
 transaction index (section 3; row 46; spec 3a-2, "The node: pruned, with block filters").
+**Amended 2026-12-23 by spec 6.** The custody interface this service uses is replaced by spec
+6's target API (decision 8, hidden work H1), which adopts spec 3b's interface amendment as
+corrected there. On a mainnet journal the pilot runs Variant M: the manual adapter serves it, and
+this service refuses to start (spec 6, decision 1). Section 6g's mainnet watches and funding stop
+run in the adapter's monitor (spec 6, decision 7).
 
 ## 1. Why, and what is in and out
 
