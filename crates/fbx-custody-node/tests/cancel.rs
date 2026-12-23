@@ -290,3 +290,97 @@ async fn the_cancel_reserve_is_the_cancel_fee_formula() {
         "the cancel of an unsent send is a plain spend the node takes"
     );
 }
+
+/// Every unspent coin of the custody wallet worth exactly `sats`.
+fn coins_of(chain: &Chain, sats: u64) -> Vec<Outpoint> {
+    let unspent: Value = chain
+        .fbx()
+        .call("listunspent", &[])
+        .expect("the custody wallet's coins");
+    unspent
+        .as_array()
+        .expect("coins")
+        .iter()
+        .filter(|c| {
+            bitcoin::Amount::from_btc(c["amount"].as_f64().expect("an amount"))
+                .expect("an amount")
+                .to_sat()
+                == sats
+        })
+        .map(common::outpoint)
+        .collect()
+}
+
+/// A5 (review round 2, H2): the spike's case 3. A send of 2,000 sat (14 sat/vB) is in the
+/// mempool, and its cancel spends its coin and 30 more. The absolute rule alone asks 8,450 sat,
+/// which Core refuses for a fee rate below the send's. The backend's cancel fee meets both rules:
+/// above the 5,000 sat cap, so such a send is refused for the reserve, and the cancel signed with
+/// no cap is one `testmempoolaccept` takes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_over_many_coins_pays_a_fee_rate_above_the_send_it_replaces() {
+    let (chain, custody) = funded(&[100_000]).await;
+    let to = custody.address(account(1)).await.expect("an address");
+    for batch in 0..3 {
+        for _ in 0..10 {
+            chain.pay(to.as_str(), 600);
+        }
+        chain.mine(if batch == 2 { 6 } else { 1 });
+    }
+    let coin = coin_of(&chain, 100_000);
+    let pads = coins_of(&chain, 600);
+    assert_eq!(pads.len(), 30);
+    let house = custody.house().await.expect("the house");
+    let raw: String = chain
+        .node
+        .client
+        .call(
+            "createrawtransaction",
+            &[
+                json!([{"txid": coin.txid, "vout": coin.vout, "sequence": 0xffff_fffd_u32}]),
+                json!([
+                    {payee(&chain).as_str(): bitcoin::Amount::from_sat(PAID / 6).to_btc()},
+                    {house.as_str(): bitcoin::Amount::from_sat(100_000 - PAID / 6 - 2_000).to_btc()},
+                ]),
+            ],
+        )
+        .expect("the send");
+    let signed: Value = chain
+        .fbx()
+        .call("signrawtransactionwithwallet", &[json!(raw)])
+        .expect("signed");
+    let hex = signed["hex"].as_str().expect("hex").to_owned();
+    chain.send_raw(&hex);
+    let send = custody
+        .restore("w1", 1, AttemptKind::Send, &hex, 2_000, Some(1))
+        .expect("the send as a signed attempt");
+    let mut all = vec![coin.clone()];
+    all.extend(pads);
+    let cancel_terms = custody
+        .plan_cancel(
+            &[Terms {
+                reserved: Reserved::outpoints(all),
+                ..send_over(&chain, coin)
+            }],
+            2,
+        )
+        .await
+        .expect("the cancel's terms");
+    assert_eq!(coins(&cancel_terms).len(), 31);
+    let reserve = custody
+        .cancel_reserve(31, std::slice::from_ref(&send))
+        .expect("the reserve");
+    assert!(
+        reserve > CAP,
+        "a cancel over 31 coins of a 14 sat/vB send needs more than the cap: {reserve}"
+    );
+    let cancel = custody
+        .sign(&cancel_terms, std::slice::from_ref(&send), u64::MAX)
+        .await
+        .expect("the cancel with no cap");
+    assert_eq!(cancel.fee, reserve, "the cancel pays the reserve's fee");
+    assert_eq!(
+        custody.test_accept(&cancel).await,
+        Ok(Acceptance::Accepted),
+        "the cancel's fee rate is above the send's"
+    );
+}

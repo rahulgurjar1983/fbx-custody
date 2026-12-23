@@ -287,6 +287,10 @@ pub enum Contradiction {
     /// Only the send was authorized, never prepared, and custody reported it failed naming a
     /// transaction that spends none of our coins (spec 3a-4, review round 1, P2-1).
     UnpreparedSend,
+    /// As [`Self::UnsentNamedElsewhere`], but the journal's house record names an address other
+    /// than the custody wallet's house: the writer refuses the cancel's authorization (spec 3a-4,
+    /// review round 2, H5).
+    ForeignHouse,
 }
 
 /// The fee a stranger's spend of our coin pays in [`Contradiction::StrangerInMempool`].
@@ -296,6 +300,8 @@ pub const HOUSE_COIN: u64 = 10_000;
 
 /// The fixture's withdrawal and the chain facts it was built on.
 pub struct Ambiguous {
+    /// The house coin an unprepared bump also spends, in [`Contradiction::UnpreparedBump`].
+    pub house_coin: Option<(String, u32)>,
     pub fixture: Fixture,
     pub id: u64,
     pub owner: String,
@@ -415,12 +421,16 @@ async fn chained(chain: &Chain, backend: &BitcoinNode, how: Contradiction) -> Ch
         .expect("the seat's address")
         .as_str()
         .to_owned();
-    let house = backend
-        .house()
-        .await
-        .expect("the house address")
-        .as_str()
-        .to_owned();
+    let house = if how == Contradiction::ForeignHouse {
+        chain.miner_address().to_string()
+    } else {
+        backend
+            .house()
+            .await
+            .expect("the house address")
+            .as_str()
+            .to_owned()
+    };
     let owner = chain.miner_address().to_string();
     let house_coin = (how == Contradiction::UnpreparedBump).then(|| chain.pay(&house, HOUSE_COIN));
     let funding = chain.pay(&owner, 100_000);
@@ -483,7 +493,8 @@ async fn chained(chain: &Chain, backend: &BitcoinNode, how: Contradiction) -> Ch
         }
         Contradiction::UnsentNamedElsewhere
         | Contradiction::UnpreparedBump
-        | Contradiction::UnpreparedSend => {
+        | Contradiction::UnpreparedSend
+        | Contradiction::ForeignHouse => {
             let (block, height) = block_holding(chain, &funding);
             (funding.clone(), block, height)
         }
@@ -680,6 +691,7 @@ pub async fn ambiguous(chain: &Chain, backend: &BitcoinNode, how: Contradiction)
     let mut fixture = funded(&c);
     let id = withdrawal(&mut fixture, &c, how);
     Ambiguous {
+        house_coin: c.house_coin.clone(),
         fixture,
         id,
         owner: c.owner,
@@ -862,6 +874,64 @@ impl PilotWorld {
             }],
             144,
         )
+    }
+
+    /// A stranger with our key spends the house coin of [`Contradiction::UnpreparedBump`] to the
+    /// miner, and it is mined into one block. Gives its txid.
+    pub fn stranger_spends_house_coin(&self) -> String {
+        let (txid, vout) = self
+            .ambiguous
+            .house_coin
+            .clone()
+            .expect("the fixture's house coin");
+        let to = self.chain.miner_address().to_string();
+        let theirs = signed_spend(
+            &self.chain.fbx(),
+            (&txid, vout),
+            &[(&to, HOUSE_COIN - 1_000)],
+        );
+        let spent = self.chain.send_raw(&theirs);
+        self.chain.mine(1);
+        spent
+    }
+
+    /// The coins `hex` spends, decoded by the node.
+    pub fn inputs_of(&self, hex: &str) -> Vec<(String, u32)> {
+        let decoded: Value = self
+            .chain
+            .node
+            .client
+            .call("decoderawtransaction", &[json!(hex)])
+            .expect("a transaction");
+        decoded["vin"]
+            .as_array()
+            .expect("inputs")
+            .iter()
+            .map(|i| {
+                (
+                    i["txid"].as_str().expect("a txid").to_owned(),
+                    u32::try_from(i["vout"].as_u64().expect("a vout")).expect("in range"),
+                )
+            })
+            .collect()
+    }
+
+    /// A custody service as [`Self::service_capped`] makes one, its backend reaching the node
+    /// through the RPC proxy at `proxy_url`.
+    pub async fn service_through(&self, proxy_url: &str, cap: u64) -> Custodian {
+        let backend = BitcoinNode::connect(self.chain.rpc_at(proxy_url, &self.chain.wallet_name))
+            .await
+            .expect("the backend connects through the proxy");
+        Service::new(
+            self.client(),
+            Lease::new(self.holder, SystemClock::new()),
+            vec![Rail {
+                id: RAIL.to_owned(),
+                backend,
+            }],
+            144,
+        )
+        .fee_cap(cap)
     }
 
     /// The journaled attempts of the fixture's withdrawal of kind `kind`, as `watch` shows them.
