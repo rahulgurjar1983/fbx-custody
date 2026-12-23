@@ -39,9 +39,21 @@ pub const SIGN_BOUND: Duration = Duration::from_secs(5);
 /// `broadcast`: the node RPC bound (spec 3a-1; spec 3a-3 section 4).
 pub const RPC_BOUND: Duration = fbx_custody_node::RPC_BOUND;
 
-/// A live failure of `watch` a reorg may reverse: its withdrawal, the failure and its non-cancel
-/// attempts.
-type Revivable<'w> = (u64, &'w crate::Failure, Vec<Signed>);
+/// A live failure of `watch` a reorg may reverse: its withdrawal, the failure, its non-cancel
+/// attempts and the coins of each send or bump authorized and never prepared.
+type Revivable<'w> = (u64, &'w crate::Failure, Vec<Signed>, Vec<Vec<Outpoint>>);
+
+/// A send or bump the journal authorized and never prepared, as evidence of an `ambiguous`
+/// withdrawal and an entry of its failure's proof (spec 3a-4 section 4).
+#[derive(Debug, Clone)]
+struct Leg {
+    /// The authorization as an attempt with no bytes.
+    attempt: Attempt,
+    /// Its authorized coins.
+    coins: Vec<Outpoint>,
+    /// `Dead` with the node's final spenders of its coins, otherwise `NotSent`.
+    status: Status,
+}
 
 /// Blocks an attempt may stay unconfirmed before it is bumped (spec 3a-3 section 6d,
 /// "Patience").
@@ -117,6 +129,8 @@ pub enum Point {
     Planned,
     /// 4: the terms are signed.
     Signed,
+    /// A cancel of an `ambiguous` withdrawal is authorized and not yet prepared (spec 3a-4).
+    Authorized,
     /// 5: `prepared` is journaled.
     Prepared,
     /// 6: the `prepared` record is inside the verified run.
@@ -1219,14 +1233,19 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         watch: &Watch,
         pinned: &Tip,
     ) -> Result<(), End> {
-        let (relates, paid) = self.ambiguous_proof(withdrawal, mine, watch).await?;
+        let legs = self.legs(withdrawal.id, mine, watch, true).await?;
+        let (relates, paid) = self.ambiguous_proof(withdrawal, mine, &legs, watch).await?;
         let evidence: Vec<Evidence> = mine
             .iter()
-            .copied()
-            .map(|(_, attempt, _, status)| Evidence {
-                attempt: (**attempt).clone(),
-                status: status.clone(),
+            .map(|(_, attempt, _, status)| ((*attempt).clone(), status.clone()))
+            .chain(
+                legs.iter()
+                    .map(|leg| (leg.attempt.clone(), leg.status.clone())),
+            )
+            .map(|(attempt, status)| Evidence {
                 paid: paid.contains(&attempt.attempt),
+                attempt,
+                status,
             })
             .collect();
         let decision = dispatch(&withdrawal.state, &evidence, relates);
@@ -1302,7 +1321,9 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             .copied()
             .find(|(_, a, _, s)| a.kind == AttemptKind::Cancel && open(s))
         {
-            if matches!(status, Status::NotSent) {
+            let unrecorded = matches!(status, Status::InFlight { .. })
+                && attempt.newest() != Some(Recorded::Broadcast);
+            if matches!(status, Status::NotSent) || unrecorded {
                 self.broadcast(id, attempt, signed).await?;
             }
             return Ok(());
@@ -1328,7 +1349,6 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             return Ok(());
         };
         self.stop(Point::Planned)?;
-        self.one_view(id, &planned).await?;
         let replaces: Vec<Signed> = live.iter().map(|(_, _, s, _)| s.clone()).collect();
         let Some(signed) = self.cancel_signed(id, &planned, &replaces, cap).await? else {
             return Ok(());
@@ -1341,6 +1361,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         {
             return Err(self.exchange_failed(Step::Withdrawals, &e));
         }
+        self.stop(Point::Authorized)?;
         let tag = self.gate.noted();
         let fenced = self.fenced()?;
         let written = match self
@@ -1368,6 +1389,16 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                 ),
             ));
         };
+        let journaled = self.restore(id, &attempt)?;
+        if journaled.tx != signed.tx {
+            return Err(self.refuse(
+                "exchange",
+                format!(
+                    "withdrawal {id}: the journal's cancel {} is not the one signed; nothing is broadcast",
+                    signed.attempt
+                ),
+            ));
+        }
         self.page(
             "cancel",
             format!(
@@ -1375,7 +1406,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                 signed.attempt, signed.txid, signed.fee
             ),
         );
-        self.broadcast(id, &attempt, &signed).await?;
+        self.broadcast(id, &attempt, &journaled).await?;
         Ok(())
     }
 
@@ -1525,18 +1556,19 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         }
     }
 
-    /// The cancel reserve (plan 1zzc section 5, step 4; spec 3a-4): a send or bump is journaled
-    /// only when the cancel that would replace it and every attempt in `replaces`, over all their
-    /// coins, stays under the fee cap `cap`.
+    /// The cancel reserve (plan 1zzc section 5, step 4; spec 3a-4): whether a send or bump may
+    /// be journaled, which it may only when the cancel that would replace it and every attempt in
+    /// `replaces`, over all their coins, stays under the fee cap `cap`. A refusal pages
+    /// `cancel_reserve` for this withdrawal only: the pass goes on (review round 1, P2-2).
     fn reserved(
         &mut self,
         id: u64,
         signed: &Signed,
         replaces: &[Signed],
         cap: u64,
-    ) -> Result<(), End> {
+    ) -> Result<bool, End> {
         if signed.kind == AttemptKind::Cancel {
-            return Ok(());
+            return Ok(true);
         }
         let mut after = replaces.to_vec();
         after.push(signed.clone());
@@ -1546,15 +1578,79 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
         };
         if reserve > cap {
-            return Err(self.refuse(
+            self.page(
                 "cancel_reserve",
                 format!(
                     "withdrawal {id}: attempt {} pays a fee of {}, which leaves a cancel of {reserve} above the cap {cap}; nothing is journaled",
                     signed.attempt, signed.fee
                 ),
-            ));
+            );
+            return Ok(false);
         }
-        Ok(())
+        Ok(true)
+    }
+
+    /// The legs of withdrawal `id` (spec 3a-4 section 4): each send or bump `watch`'s
+    /// authorizations name that no journaled attempt in `mine` prepares, live ones only when
+    /// `live_only`, with its authorized coins and a status from the node's final `spenders` of
+    /// them: `Dead` naming those spenders, otherwise `NotSent`. The writer's failure names every
+    /// live authorized send and bump, so these join the evidence and the proof.
+    async fn legs(
+        &mut self,
+        id: u64,
+        mine: &[&(u64, &Attempt, Signed, Status)],
+        watch: &Watch,
+        live_only: bool,
+    ) -> Result<Vec<Leg>, End> {
+        let prepared: HashSet<u32> = mine.iter().map(|(_, a, _, _)| a.attempt).collect();
+        let authorized: Vec<crate::Authorized> = watch
+            .withdrawals
+            .iter()
+            .find(|w| w.id == id)
+            .map(|w| {
+                w.authorized
+                    .iter()
+                    .filter(|a| {
+                        (a.live || !live_only)
+                            && a.kind != AttemptKind::Cancel
+                            && !prepared.contains(&a.attempt)
+                            && !a.coins.is_empty()
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut legs = Vec::new();
+        for a in authorized {
+            let spenders = match self
+                .rail
+                .backend
+                .spenders(&Reserved::outpoints(a.coins.clone()))
+                .await
+            {
+                Ok(spenders) => spenders,
+                Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
+            };
+            legs.push(Leg {
+                attempt: Attempt {
+                    attempt: a.attempt,
+                    kind: a.kind,
+                    network_fee: 0,
+                    tx: String::new(),
+                    txid: String::new(),
+                    change: None,
+                    sent: false,
+                    broadcasts: Vec::new(),
+                },
+                status: if spenders.is_empty() {
+                    Status::NotSent
+                } else {
+                    Status::Dead { spenders }
+                },
+                coins: a.coins,
+            });
+        }
+        Ok(legs)
     }
 
     /// Whether every spender of every `Dead` attempt relates (plan 1zo, "The rule"), and which
@@ -1565,6 +1661,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         &mut self,
         withdrawal: &Withdrawal,
         mine: &[&(u64, &Attempt, Signed, Status)],
+        legs: &[Leg],
         watch: &Watch,
     ) -> Result<(bool, HashSet<u32>), End> {
         let mut journaled: HashMap<String, (u64, AttemptKind, Vec<Outpoint>)> = HashMap::new();
@@ -1599,7 +1696,15 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         }
         let mut relates = true;
         let mut paid = HashSet::new();
-        for (_, attempt, signed, status) in mine {
+        let entries: Vec<(&Attempt, &[Outpoint], &Status)> = mine
+            .iter()
+            .map(|(_, attempt, signed, status)| (*attempt, signed.inputs.as_slice(), status))
+            .chain(
+                legs.iter()
+                    .map(|leg| (&leg.attempt, leg.coins.as_slice(), &leg.status)),
+            )
+            .collect();
+        for (attempt, coins, status) in entries {
             let Status::Dead { spenders } = status else {
                 continue;
             };
@@ -1609,7 +1714,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                         let same = *id == withdrawal.id;
                         let excluded =
                             same && matches!(*kind, AttemptKind::Send | AttemptKind::Bump);
-                        !(excluded || inputs.iter().all(|coin| !signed.inputs.contains(coin)))
+                        !(excluded || inputs.iter().all(|coin| !coins.contains(coin)))
                     }
                     None => false,
                 };
@@ -1668,15 +1773,19 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             .copied()
             .filter(|(_, a, _, _)| a.kind != AttemptKind::Cancel)
             .collect();
+        let legs = self.legs(withdrawal.id, mine, watch, true).await?;
         if mine
             .iter()
             .any(|(_, a, _, s)| a.kind == AttemptKind::Cancel && matches!(s, Status::Final { .. }))
-            && !paying.is_empty()
+            && !(paying.is_empty() && legs.is_empty())
             && paying
                 .iter()
                 .all(|(_, _, _, s)| matches!(s, Status::Dead { .. }))
+            && legs
+                .iter()
+                .all(|leg| matches!(leg.status, Status::Dead { .. }))
         {
-            return self.fail(withdrawal.id, mine).await;
+            return self.fail(withdrawal.id, mine, &legs).await;
         }
         let open: Vec<&(u64, &Attempt, Signed, Status)> = mine
             .iter()
@@ -1709,7 +1818,8 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             return Ok(());
         }
         let (_, attempt, signed, status) = newest;
-        self.settle(withdrawal.id, attempt, signed, status.clone())
+        let sending = withdrawal.state == WithdrawalState::Sending;
+        self.settle(withdrawal.id, attempt, signed, status.clone(), sending)
             .await?;
         if attempt.kind != AttemptKind::Cancel
             && self
@@ -1797,9 +1907,14 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         &mut self,
         id: u64,
         mine: &[&(u64, &Attempt, Signed, Status)],
+        legs: &[Leg],
     ) -> Result<(), End> {
         let mut proof = Vec::new();
-        for (_, attempt, _, status) in mine {
+        let entries = mine
+            .iter()
+            .map(|(_, attempt, _, status)| (*attempt, status))
+            .chain(legs.iter().map(|leg| (&leg.attempt, &leg.status)));
+        for (attempt, status) in entries {
             if attempt.kind == AttemptKind::Cancel {
                 continue;
             }
@@ -1862,24 +1977,26 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             return Ok(false);
         };
         for proven in proof {
-            let Some(attempt) = watched
+            let prepared = watched
                 .attempts
                 .iter()
-                .find(|a| a.attempt == proven.attempt)
-            else {
+                .find(|a| a.attempt == proven.attempt && !a.tx.is_empty());
+            let coins = if let Some(attempt) = prepared {
+                self.restore(id, attempt)?.inputs
+            } else if let Some(leg) = watched.authorized.iter().find(|a| {
+                a.attempt == proven.attempt && a.kind != AttemptKind::Cancel && !a.coins.is_empty()
+            }) {
+                leg.coins.clone()
+            } else {
                 return Ok(false);
             };
-            if attempt.tx.is_empty() {
-                return Ok(false);
-            }
-            let entry = self.restore(id, attempt)?;
             for spender in &proven.spenders {
                 let Some((other, kind, inputs)) = journaled.get(&spender.txid) else {
                     return Ok(false);
                 };
                 let same = *other == id;
                 let excluded = same && matches!(*kind, AttemptKind::Send | AttemptKind::Bump);
-                if excluded || inputs.iter().all(|coin| !entry.inputs.contains(coin)) {
+                if excluded || inputs.iter().all(|coin| !coins.contains(coin)) {
                     return Ok(false);
                 }
             }
@@ -1952,7 +2069,18 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             {
                 attempts.push(self.restore(id, attempt)?);
             }
-            failing.push((id, failure, attempts));
+            let prepared: HashSet<u32> = watched.attempts.iter().map(|a| a.attempt).collect();
+            let legs: Vec<Vec<Outpoint>> = watched
+                .authorized
+                .iter()
+                .filter(|a| {
+                    a.kind != AttemptKind::Cancel
+                        && !prepared.contains(&a.attempt)
+                        && !a.coins.is_empty()
+                })
+                .map(|a| a.coins.clone())
+                .collect();
+            failing.push((id, failure, attempts, legs));
         }
         Ok(failing)
     }
@@ -1981,7 +2109,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             let before = backend.tip().await?;
             let mut gone = HashSet::new();
             let mut blocks: Vec<BlockRef> = outcomes.iter().map(|(_, o)| o.block.clone()).collect();
-            for (_, failure, _) in &failing {
+            for (_, failure, _, _) in &failing {
                 for proven in &failure.proof {
                     blocks.extend(proven.spenders.iter().map(|s| s.block.clone()));
                 }
@@ -1994,7 +2122,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                 }
             }
             let mut revived = Vec::new();
-            for (id, failure, attempts) in &failing {
+            for (id, failure, attempts, legs) in &failing {
                 let hit = failure
                     .proof
                     .iter()
@@ -2005,6 +2133,12 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                 let mut all_dead = true;
                 for signed in attempts {
                     all_dead &= matches!(backend.status(signed).await?, Status::Dead { .. });
+                }
+                for coins in legs {
+                    all_dead &= !backend
+                        .spenders(&Reserved::outpoints(coins.clone()))
+                        .await?
+                        .is_empty();
                 }
                 if !all_dead {
                     revived.push((*id, failure.occurrence));
@@ -2374,7 +2508,9 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                 ),
             ));
         }
-        self.reserved(withdrawal.id, &signed, &[], cap)?;
+        if !self.reserved(withdrawal.id, &signed, &[], cap)? {
+            return Ok(());
+        }
         self.stop(Point::Signed)?;
         self.journal(withdrawal.id, &signed, live).await
     }
@@ -2486,7 +2622,9 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                 ),
             ));
         }
-        self.reserved(id, &signed, replaces, cap)?;
+        if !self.reserved(id, &signed, replaces, cap)? {
+            return Ok(());
+        }
         self.stop(Point::Signed)?;
         self.journal(id, &signed, live).await
     }
@@ -2532,7 +2670,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             Ok(status) => status,
             Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
         };
-        self.settle(id, &attempt, &journaled, status).await
+        self.settle(id, &attempt, &journaled, status, true).await
     }
 
     /// The after-prepared table of 6d for the withdrawal's newest attempt, by its newest result
@@ -2543,7 +2681,9 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         attempt: &Attempt,
         signed: &Signed,
         status: Status,
+        sending: bool,
     ) -> Result<(), End> {
+        let sent = attempt.kind != AttemptKind::Cancel || sending;
         match status {
             Status::Final { .. } if attempt.kind == AttemptKind::Cancel => Ok(()),
             Status::Final { .. } => self.complete(id, attempt, signed, &status).await,
@@ -2563,14 +2703,17 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                 if attempt.newest() != Some(Recorded::Broadcast) {
                     self.broadcast(id, attempt, signed).await?;
                 }
-                self.sent(id, attempt, signed).await
+                if sent {
+                    self.sent(id, attempt, signed).await?;
+                }
+                Ok(())
             }
             Status::NotSent => {
                 if self.retry(id, attempt, signed).await? != Some(Broadcast::Broadcast) {
                     return Ok(());
                 }
                 match self.rail.backend.status(signed).await {
-                    Ok(Status::InFlight { .. }) => self.sent(id, attempt, signed).await,
+                    Ok(Status::InFlight { .. }) if sent => self.sent(id, attempt, signed).await,
                     Ok(_) => Ok(()),
                     Err(e) => Err(self.node_failed(Step::Withdrawals, &e)),
                 }

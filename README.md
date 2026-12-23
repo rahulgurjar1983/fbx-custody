@@ -115,7 +115,8 @@ cancel over both; and terms over another withdrawal's live coin, by `watch`, are
 live attempts that share no coin, while the writer takes no cancel yet, page and are held. A send
 unconfirmed for 6 blocks is bumped over the same coins, signed without the wallet's funding
 (rows 16 and 25), and a send or bump is journaled only when the cancel that would replace it
-stays under the fee cap, or it pages `cancel_reserve` (spec 3a-4); a second final paying attempt is journaled `paid_twice` once, with the amount
+stays under the fee cap, or it pages `cancel_reserve` and the pass goes on to the next withdrawal
+(spec 3a-4); a second final paying attempt is journaled `paid_twice` once, with the amount
 its own bytes pay, and pages (row 17); a final give-up cancel with every send and bump dead ends
 the withdrawal `failed`, its spenders the proof (row 18); a completion, a paid-twice record or a
 failure whose block left the chain is reopened or reversed, with a page, and settles again (rows
@@ -136,7 +137,8 @@ keeps its hold until the chain proves something: a final send or bump completes 
 whose every spender is our own journaled attempt returns the hold once. Both operators' `not_paid`
 is refused by the exchange. While its sends and bumps can still be mined and none is in a block,
 the service cancels them all: one cancel over every coin of every live send and bump, prepared or
-only authorized, signed under the fee cap and taken by the node's `testmempoolaccept` before it is
+only authorized (an authorized one never prepared is followed by the node's final spenders of its
+coins and named in the failure's proof, as the writer requires), signed under the fee cap and taken by the node's `testmempoolaccept` before it is
 authorized, prepared and broadcast inside the verified run (never `sent`). After 6 blocks the
 failure names the cancel. A cancel the backend will not sign, or the node will not take (a
 competitor that outbids it, dust, a spent coin), pages `cancel_blocked` with the numbers and
