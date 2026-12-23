@@ -275,7 +275,24 @@ pub enum Contradiction {
     /// failed naming a final transaction that spends none of our coins: only a cancel that
     /// replaces it can end it (plan 1zzc section 10, runs 1 and 4).
     SentNamedElsewhere,
+    /// As [`Self::UnsentNamedElsewhere`], and a stranger's spend of the send's coin paying
+    /// [`STRANGER_FEE`] sits in the node's mempool, unconfirmed: a cancel at the backend's fee
+    /// cannot outbid it (spec 3a-4 test S7; the spike's case 6).
+    StrangerInMempool,
+    /// The send was journaled sent though its bytes are on no node, then a bump of it on the
+    /// send's coin and a coin of the house's was authorized and never prepared (a restart between
+    /// the two calls), and custody reported both failed naming a transaction that spends none of
+    /// our coins (spec 3a-4, review round 1, P2-1).
+    UnpreparedBump,
+    /// Only the send was authorized, never prepared, and custody reported it failed naming a
+    /// transaction that spends none of our coins (spec 3a-4, review round 1, P2-1).
+    UnpreparedSend,
 }
+
+/// The fee a stranger's spend of our coin pays in [`Contradiction::StrangerInMempool`].
+pub const STRANGER_FEE: u64 = 3_000;
+/// The house coin an unprepared bump also spends in [`Contradiction::UnpreparedBump`].
+pub const HOUSE_COIN: u64 = 10_000;
 
 /// The fixture's withdrawal and the chain facts it was built on.
 pub struct Ambiguous {
@@ -385,6 +402,7 @@ struct Chained {
     send_hex: String,
     send_txid: String,
     spender: (String, String, u64),
+    house_coin: Option<(String, u32)>,
 }
 
 /// The seat and house addresses of the custody wallet, a final deposit of [`DEPOSIT`] to the
@@ -404,8 +422,13 @@ async fn chained(chain: &Chain, backend: &BitcoinNode, how: Contradiction) -> Ch
         .as_str()
         .to_owned();
     let owner = chain.miner_address().to_string();
+    let house_coin = (how == Contradiction::UnpreparedBump).then(|| chain.pay(&house, HOUSE_COIN));
     let funding = chain.pay(&owner, 100_000);
     chain.mine(1);
+    let house_coin = house_coin.map(|txid| {
+        let vout = vout_paying(chain, &txid, &house);
+        (txid, vout)
+    });
     let funding_vout = vout_paying(chain, &funding, &owner);
     let deposit_hex = signed_spend(
         &chain.node.client,
@@ -442,12 +465,25 @@ async fn chained(chain: &Chain, backend: &BitcoinNode, how: Contradiction) -> Ch
             chain.mine(6);
             (txid, block.clone(), chain.height_of(&block))
         }
-        Contradiction::UnsentNamedElsewhere => {
+        Contradiction::SentNamedElsewhere => {
+            assert_eq!(chain.send_raw(&send_hex), send_txid);
             let (block, height) = block_holding(chain, &funding);
             (funding.clone(), block, height)
         }
-        Contradiction::SentNamedElsewhere => {
-            assert_eq!(chain.send_raw(&send_hex), send_txid);
+        Contradiction::StrangerInMempool => {
+            let stranger = chain.miner_address().to_string();
+            let theirs = signed_spend(
+                &custody,
+                (&deposit, deposit_vout),
+                &[(&stranger, DEPOSIT - STRANGER_FEE)],
+            );
+            chain.send_raw(&theirs);
+            let (block, height) = block_holding(chain, &funding);
+            (funding.clone(), block, height)
+        }
+        Contradiction::UnsentNamedElsewhere
+        | Contradiction::UnpreparedBump
+        | Contradiction::UnpreparedSend => {
             let (block, height) = block_holding(chain, &funding);
             (funding.clone(), block, height)
         }
@@ -464,6 +500,7 @@ async fn chained(chain: &Chain, backend: &BitcoinNode, how: Contradiction) -> Ch
         send_hex,
         send_txid,
         spender,
+        house_coin,
     }
 }
 
@@ -569,18 +606,22 @@ fn withdrawal(fixture: &mut Fixture, c: &Chained, how: Contradiction) -> u64 {
         }),
         &authorized,
     );
-    fixture.push(
-        Some(ACCOUNT),
-        "withdrawal_prepared",
-        &json!({
-            "attempt": 1, "change": 1, "expiry": null, "fence": FENCE, "id": id, "kind": "send",
-            "network_fee": FEE.to_string(), "tx": c.send_hex, "txid": c.send_txid,
-        }),
-        &authorized,
-    );
+    if how != Contradiction::UnpreparedSend {
+        fixture.push(
+            Some(ACCOUNT),
+            "withdrawal_prepared",
+            &json!({
+                "attempt": 1, "change": 1, "expiry": null, "fence": FENCE, "id": id, "kind": "send",
+                "network_fee": FEE.to_string(), "tx": c.send_hex, "txid": c.send_txid,
+            }),
+            &authorized,
+        );
+    }
     if matches!(
         how,
-        Contradiction::PaidSendNamed | Contradiction::SentNamedElsewhere
+        Contradiction::PaidSendNamed
+            | Contradiction::SentNamedElsewhere
+            | Contradiction::UnpreparedBump
     ) {
         fixture.push(
             Some(ACCOUNT),
@@ -595,6 +636,23 @@ fn withdrawal(fixture: &mut Fixture, c: &Chained, how: Contradiction) -> u64 {
             &sent,
         );
     }
+    let mut attempts = vec![1];
+    if let Some((txid, vout)) = &c.house_coin {
+        let mut coins = [(c.deposit.clone(), c.deposit_vout), (txid.clone(), *vout)];
+        coins.sort();
+        fixture.push(
+            Some(ACCOUNT),
+            "attempt_authorized",
+            &json!({
+                "amount": AMOUNT.to_string(), "attempt": 2, "destination": c.owner, "fence": FENCE,
+                "id": id,
+                "inputs_or_nonce": coins.iter().map(|(t, v)| json!({"txid": t, "vout": v})).collect::<Vec<_>>(),
+                "kind": "bump",
+            }),
+            &time_ago(Duration::from_mins(35)),
+        );
+        attempts.push(2);
+    }
     let ours = if how == Contradiction::PaidSendNamed {
         FEE
     } else {
@@ -607,7 +665,7 @@ fn withdrawal(fixture: &mut Fixture, c: &Chained, how: Contradiction) -> u64 {
             "id": id,
             "network_fee": ours.to_string(),
             "occurrence": 1,
-            "proof": [{"attempt": 1, "spenders": [{"block": {"hash": c.spender.1, "height": c.spender.2}, "txid": c.spender.0}]}],
+            "proof": attempts.iter().map(|n| json!({"attempt": n, "spenders": [{"block": {"hash": c.spender.1, "height": c.spender.2}, "txid": c.spender.0}]})).collect::<Vec<_>>(),
         }),
         &failed,
     );
@@ -790,6 +848,11 @@ impl PilotWorld {
 
     /// [`Self::service`] with the fee cap `cap` on every transaction it signs.
     pub async fn service_capped(&self, cap: u64) -> Custodian {
+        self.uncapped().await.fee_cap(cap)
+    }
+
+    /// [`Self::service`] with no fee cap: it signs nothing.
+    pub async fn uncapped(&self) -> Custodian {
         Service::new(
             self.client(),
             Lease::new(self.holder, SystemClock::new()),
@@ -799,7 +862,6 @@ impl PilotWorld {
             }],
             144,
         )
-        .fee_cap(cap)
     }
 
     /// The journaled attempts of the fixture's withdrawal of kind `kind`, as `watch` shows them.
