@@ -1,6 +1,6 @@
 # Spec 6: the Variant M custody chain (slices 19 to 24)
 
-Status: plan, draft 4, 2026-12-23, after review rounds 1 to 3 (Codex and Opus; section 10
+Status: plan, draft 5, 2026-12-23, after review rounds 1 to 4 (Codex and Opus; section 10
 answers every finding). Class A (custody, keys, money). Spec only: nothing here is built. It is
 the single source of truth for queue slices 19 to 24 and the hidden work H1 to H11 that
 fbx-custody issue #37 and the reviews found. Where it differs from custody specs 3a-3 and 3b, or
@@ -109,7 +109,8 @@ as an owner decision in section 7, with its numbers.
 journal: the live testnet4 pilot and the staging stack keep signing, bumping and re-broadcasting
 exactly as today, with `connect_pilot` or `connect`, keys from the hot wallet's own descriptor,
 `FEE_RATE` and today's bump cadence (`PATIENCE_BLOCKS`, `pass.rs:48`). A regression test proves it
-(`the_pilots_service_still_signs_bumps_and_rebroadcasts_as_before`, row H1b). D5's fee rules and
+(`the_pilots_service_still_signs_bumps_and_rebroadcasts_as_before`, row H1b), including a pass that
+takes longer than 10 s before `prepared`. D5's fee rules and
 D15's account rule do not apply there.
 
 **The wallet.** The node holds one watch-only descriptor wallet with exactly one descriptor:
@@ -178,10 +179,18 @@ test-rules journals. The binary enforces this:
 - `fbx-custody-service`'s `main` reads `GET journal` and refuses to start on a mainnet or
   pilot-rules journal. It decides pilot rules so: when the `pilot_rules` field (H10) is present,
   it decides; when it is absent, a non-null `deposit_day` for any asset in the journal's `limits`
-  means pilot rules, since only pilot-rules journals carry it (custody `lib.rs:508-524`), and null
-  limits or limits without it mean test rules; when the answer cannot be parsed, it refuses to
-  start. Absence is never read as "false". So the live test-rules pilot starts in every rollout
-  order, and a rehearsal journal is refused in every order.
+  means pilot rules (custody parses it at `lib.rs:508-524`), and null limits or limits without it
+  mean test rules; when the answer cannot be parsed, it refuses to start. Absence is never read as
+  "false". The rule holds because the writer refuses to **launch** any pilot-rules journal,
+  rehearsal included, whose limits lack `deposit_day` (`check_pilot_launch` calls
+  `check_pilot_caps(limits, true)`, exchange `ledgers.rs:1623-1676`; test
+  `a_four_key_pilot_rules_launch_is_refused`, `ledgers/tests/deposit_day.rs:641`), and test-rules
+  terms refuse the key; only the journal crate's `with_pilot_rules` (`custody.rs:605`) does not
+  require it. So the live test-rules pilot starts in every rollout order, and a rehearsal journal
+  is refused in every order. **The limit:** the answer comes from the exchange, which is not a
+  trust anchor. A lying host can make the automated service stop, or let the hot wallet sign
+  test-chain coins on a test chain; it cannot make it sign mainnet coins, because `connect_pilot`
+  refuses the main chain from the node's own answer.
 - `fbx-custody-manual` has only `connect_watch_only`, which refuses a test-rules journal.
 - `connect_pilot` refuses only a mainnet journal and the main chain. It keeps serving test-rules
   journals on any test chain: the deployed certification pilot and the staging stack run it on
@@ -521,10 +530,14 @@ every unjournaled signature, stops every task, pages `lease_lost`, and exits wit
 refuses anything the old process might still send.
 
 **Fences.** The lease handle carries a generation that rises on every loss; each `Checked` and
-`Verified` records the generation it was made under and is refused under any other (D8). A live
-lease check (the same token, and a renewal answered under 10 s ago) runs immediately before
-`prepared` and immediately before the node's `sendrawtransaction` or provider broadcast, with no
-other await between that check and the call. **The residual:** a process that loses its lease
+`Verified` records the generation it was made under and is refused under any other (D8). The
+**live lease check** is: the same token, and time left on the lease (from the last grant's
+deadline, on the monotonic clock) at least the call's bound, `RPC_BOUND` (10 s). That is today's
+`room()` (`pass.rs:786-794`), so the automated service on the live pilot behaves exactly as
+today. It runs immediately before `prepared` and immediately before the node's
+`sendrawtransaction` or provider broadcast, with no other await between the check and the call.
+When it fails, the caller waits for the next renewal and checks again; it never drops a signature
+or a prepared transaction for that reason. **The residual:** a process that loses its lease
 inside that window can still hand bytes to the node. Those bytes are journaled and inside the
 verified run, because the broadcast follows `prepared` and the gate, so they are the attempt the
 new holder would broadcast anyway; the new holder's pass reads their status, and the writer's
@@ -557,11 +570,17 @@ verified run, still lists the authorization as live. It resumes:
     providers' own timeouts).
   - A run is **completed** when it returns within its deadline, whatever its verdict. A provider or
     explorer error is a completed run that reports a fault: it pauses the rail and pages as 1m
-    section 5 says, and the lease holds.
+    section 5 says, and the lease holds. A run **cut off** by its deadline also counts for
+    liveness, so the lease holds and a pause can be written, but it is a fault too: it pages and
+    pauses every rail whose checks did not finish.
   - Long scans advance in bounded chunks (3b's 10-block log pages; the node's `SCAN_CHUNK`),
     posting the cursor after each, so no single run needs more than its deadline.
-  - The first run after a start may take up to 10 minutes, announced to systemd with
-    `EXTEND_TIMEOUT_USEC`; no device session starts until it completes.
+  - **Start-up is one bounded state.** From lease acquisition the first run has a fixed 10-minute
+    allowance, never extended a second time. Renewal continues during it. `EXTEND_TIMEOUT_USEC` is
+    sent once, for those 10 minutes; `READY=1` only after the first run completes. If it misses
+    the allowance, the daemon stops renewing and exits, and the exchange's outside page fires. No
+    device session starts before the first run completes. After it, the steady-state numbers
+    below apply, with the 180 s clock starting at that completion.
   - The watchdog (`WatchdogSec=180`) and the renewal task both stop being fed once the last
     completed run is more than 180 s old: two missed starts plus one deadline (60 + 60 + 50 s,
     rounded up). The lease (30 s, renewed every 10 s; 1zs 2.3 item 1) then lapses within 30 s,
@@ -682,6 +701,7 @@ types live:
 pub struct Planned { /* private */ }   // checked before authorize
 pub struct Checked { /* private */ }   // checked and bound
 pub struct Verified { /* private */ }  // the signed bytes, checked again on their own
+pub struct Gated { /* private */ }     // a Verified whose preparation is backed up
 pub struct SignRequest<'a> { /* private: borrows a Checked's unsigned bytes and key paths */ }
 
 /// Facts that cannot hurt when wrong: a parent is checked here by txid; the tip only affects liveness.
@@ -696,8 +716,10 @@ pub fn check_planned(terms: Terms, replaces: &[Signed], fee_cap: u128, keys: &Ke
 pub fn bind_pilot(planned: Planned, authorization: &Authorization, lease: &LeaseHandle,
                   verified: &VerifiedRun) -> Result<Checked, CheckError>;
 #[cfg(feature = "test-rules")]
-pub fn bind_test_rules(planned: Planned, request: &RequestTerms, hot: &HotKeys,
+pub fn bind_test_rules(planned: Planned, request: &RequestTerms, cap: &TestRulesCapability,
                        lease: &LeaseHandle) -> Result<Checked, CheckError>;
+/// Made only after the backed-up-and-verified gate: the prepared position inside a fresh verified run.
+pub fn gate(verified: Verified, prepared: &Position, run: &VerifiedRun) -> Result<Gated, CheckError>;
 /// The only way to sign: keeps the Checked, asks the signer, verifies, returns Verified.
 pub async fn sign(checked: Checked, signer: &impl Signer, keys: &Keys, facts: &dyn ChainFacts,
                   lease: &LeaseHandle) -> Result<Verified, CheckError>;
@@ -705,7 +727,7 @@ pub fn verify_journaled(binding: Binding<'_>, signed: &Signed, keys: &Keys,
                         facts: &dyn ChainFacts, lease: &LeaseHandle) -> Result<Verified, CheckError>;
 
 pub trait Signer { fn sign(&self, request: &SignRequest<'_>) -> impl Future<Output = Result<SignedBytes, CustodyError>> + Send; }
-pub trait Broadcaster { fn broadcast(&self, verified: &Verified, lease: &LeaseHandle) -> impl Future<Output = Result<Broadcast, CustodyError>> + Send; }
+pub trait Broadcaster { fn broadcast(&self, gated: &Gated, lease: &LeaseHandle) -> impl Future<Output = Result<Broadcast, CustodyError>> + Send; }
 ```
 
 - The types have only `pub(crate)` constructors and derive no `Clone`, `Copy`, `Default`,
@@ -719,19 +741,30 @@ pub trait Broadcaster { fn broadcast(&self, verified: &Verified, lease: &LeaseHa
   `bind_test_rules` builds the binding from the journal's request terms exactly as today's
   `terms_met` uses them, because a test-rules journal never holds an authorization (the writer
   refuses one, exchange `ledgers.rs:2842-2843`; `watch` lists none, `:1406-1409`, `:5281-5283`;
-  the service signs without `authorize`, custody `pass.rs:2163-2198`). The manual adapter cannot
-  call it: it sits behind the check crate's `test-rules` feature, which only `fbx-custody-service`
-  enables, and CI checks that `cargo tree -e features -p fbx-custody-manual` shows it off; it also
-  needs a `HotKeys`, which only `BitcoinNode<Hot>` can produce. `verify_journaled` takes the same
-  two forms (`Binding::Pilot(&Authorization)` or `Binding::TestRules(&RequestTerms)`).
+  the service signs without `authorize`, custody `pass.rs:2163-2198`). `verify_journaled` takes the
+  same two forms (`Binding::Pilot(&Authorization)` or `Binding::TestRules(&RequestTerms,
+  &TestRulesCapability)`). Both test-rules forms require a `TestRulesCapability`, which only
+  `BitcoinNode<Hot>` can create, and only after it has checked the journal's launch hash against
+  its configuration and that the journal is test rules (D1). The manual adapter cannot reach it:
+  the check crate's `test-rules` feature is forwarded by a `test-rules` feature of
+  `fbx-custody-service`, which the service binary's build turns on; `fbx-custody-manual` depends on
+  the service with `default-features = false`; the adapter's release is built with
+  `-p fbx-custody-manual` only; CI runs `cargo tree -e features` on that release build graph; and
+  the manual crate's `clippy.toml` lists `bind_test_rules`, `BitcoinNode::connect` and
+  `connect_pilot` under `disallowed-methods`. A workspace-wide test build unifies features across
+  members, which is why the check inspects the release build, not the workspace build.
 - `bind_pilot` refuses unless the authorization's operation, attempt, kind, destination, amount
   and outpoints or nonce equal the planned terms, and the verified run covers its position. It
   trusts the authorization and verified run it is given: the sealed types prove the rules ran on
-  these bytes against these stated facts, not that the gate passed. Slice 18's ordering tests stay
-  the guard for that, and for "broadcast only after the preparation is verified": a `Verified`
-  alone does not permit a broadcast.
-- `Exchange::prepared` and `Broadcaster::broadcast` take only a `&Verified`, each after D7's live
-  lease check. `restore` makes only a `Signed`, which is data. A resumed broadcast gets its
+  these bytes against these stated facts, not that the gate passed; slice 18's
+  `asks_the_device_only_after_the_authorization_is_verified` stays the guard for that.
+- **The broadcast gate is a type.** `Broadcaster::broadcast` takes only a `Gated`, which only
+  `gate` makes, from a `Verified`, the `prepared` answer's position and a fresh verified run that
+  covers it. A session kind that forgets the gate does not compile. Slice 18's two ordering tests
+  still run for every session kind (send, bump, cancel, sweep, top-up), on both rails and both
+  resume paths, in the slice that adds each kind.
+- `Exchange::prepared` takes only a `&Verified` and `Broadcaster::broadcast` only a `&Gated`, each
+  after D7's live lease check. `restore` makes only a `Signed`, which is data. A resumed broadcast gets its
   `Verified` from `verify_journaled`, which re-runs both checks on the journal's bytes.
 
 **Every fact the rules use, and where it comes from:**
@@ -1067,15 +1100,15 @@ hidden work and this spec add. Every test fails without its slice's code.
 | --- | --- | --- |
 | 18 (building) | `the_adapter_host_reaches_the_custody_listener`, `renews_every_ten_seconds_while_the_owner_signs_for_five_minutes`, `a_lost_lease_discards_the_signature_and_nothing_is_posted_or_broadcast`, `asks_the_device_only_after_the_authorization_is_verified`, `broadcasts_only_after_the_preparation_is_verified`, `never_writes_signed_bytes_to_disk` | `refuses_to_ask_the_device_for_an_attempt_older_than_fifty_minutes` (in spec 5, prose only in the brief) |
 | H1a | — | `an_ethereum_network_name_and_chain_id_match_its_rails`, `a_nonce_reservation_round_trips_through_terms_and_signed`, `a_final_status_carries_its_outcome_and_actual_fee`, `an_amount_above_the_journal_bound_is_refused_never_truncated` |
-| H1b | — | `a_psbt_asking_for_a_non_default_sighash_is_refused_before_signing`, `an_unsigned_transaction_with_another_lock_time_or_sequence_is_refused`, `an_input_amount_is_read_from_its_checked_parent_transaction`, `a_parent_output_that_is_not_p2wpkh_of_the_derived_key_is_refused`, `a_foreign_global_xpub_is_refused`, `a_reservation_that_disagrees_with_the_unsigned_transaction_is_refused`, `a_fee_over_the_cap_is_refused_before_authorization`, `a_cancel_after_a_bump_fits_under_the_cap`, `a_p2tr_destination_is_sized_and_its_bump_relays`, `a_replacement_floor_counts_a_prepared_attempt_with_no_broadcast_record`, `checked_and_verified_cannot_be_built_outside_the_check_crate` (compile-fail), `a_checked_value_cannot_be_used_twice` (compile-fail), `a_checked_value_for_another_withdrawal_is_refused`, `a_checked_value_from_an_earlier_lease_generation_is_refused`, `the_pilots_service_still_signs_bumps_and_rebroadcasts_as_before`, `a_resumed_broadcast_goes_through_the_verified_boundary`, `the_manual_adapter_builds_without_the_test_rules_feature`, `a_house_script_not_derived_from_the_ceremony_xpub_is_refused`, `an_ethereum_sender_other_than_its_journaled_binding_is_refused`, `signed_bytes_that_break_a_rule_are_refused_even_when_signatures_verify`, `a_resumed_broadcast_is_rechecked_before_it_leaves_the_host` |
+| H1b | — | `a_psbt_asking_for_a_non_default_sighash_is_refused_before_signing`, `an_unsigned_transaction_with_another_lock_time_or_sequence_is_refused`, `an_input_amount_is_read_from_its_checked_parent_transaction`, `a_parent_output_that_is_not_p2wpkh_of_the_derived_key_is_refused`, `a_foreign_global_xpub_is_refused`, `a_reservation_that_disagrees_with_the_unsigned_transaction_is_refused`, `a_fee_over_the_cap_is_refused_before_authorization`, `a_cancel_after_a_bump_fits_under_the_cap`, `a_p2tr_destination_is_sized_and_its_bump_relays`, `a_replacement_floor_counts_a_prepared_attempt_with_no_broadcast_record`, `checked_and_verified_cannot_be_built_outside_the_check_crate` (compile-fail), `a_checked_value_cannot_be_used_twice` (compile-fail), `a_checked_value_for_another_withdrawal_is_refused`, `a_checked_value_from_an_earlier_lease_generation_is_refused`, `the_pilots_service_still_signs_bumps_and_rebroadcasts_as_before`, `a_resumed_broadcast_goes_through_the_verified_boundary`, `the_manual_adapter_builds_without_the_test_rules_feature` (on the release build graph), `the_test_rules_forms_need_a_capability_only_the_hot_node_creates` (compile-fail and recovery), `a_broadcast_without_the_gate_does_not_compile` (compile-fail), `the_live_lease_check_matches_room_and_never_drops_on_a_due_renewal`, `a_house_script_not_derived_from_the_ceremony_xpub_is_refused`, `an_ethereum_sender_other_than_its_journaled_binding_is_refused`, `signed_bytes_that_break_a_rule_are_refused_even_when_signatures_verify`, `a_resumed_broadcast_is_rechecked_before_it_leaves_the_host` |
 | H1c | — | The service's existing suites, unchanged, through the split `Pass` |
 | H2 | — | `a_sweep_and_its_top_up_are_journaled_through_the_listener`, `a_failed_execution_is_journaled_with_its_gas`, `a_funding_stop_and_a_rail_pause_are_journaled_and_repeat_safely`, `the_reference_price_is_read_with_its_age`, `an_ethereum_completion_carries_its_gas`, `a_signed_seat_address_carries_its_index_nonce_and_both_signatures`, `watch_lists_house_operations_and_failed_executions` |
 | H3 | — | A spike record: the pinned tool, emulator image and hashes; for each of D4's eight requirements, pass or fail with the command and output; the emulator screen text per kind; the device's answer to a non-`ALL` sighash; account-1 paths |
 | H4 | `mint_stops_at_the_cap` (kept) | The branch's thirteen tests (D11) |
 | H5 | — | `an_eip1559_transaction_round_trips_through_the_codec`, `the_signing_hash_and_txid_match_anvil`, `the_recovered_sender_is_the_signing_address`, `the_exchange_writer_takes_every_transaction_the_codec_makes`, `a_raw_broadcast_goes_to_both_providers_and_a_mixed_answer_is_unknown`, `nonce_balance_code_and_fee_reads_need_both_providers` |
-| H8 | slice 18's tests, through the daemon | `one_process_holds_the_lease_and_runs_the_monitor`, `killing_a_device_session_leaves_the_monitor_running`, `a_lost_lease_ends_every_task_and_the_process_exits_to_restart`, `only_one_device_session_runs_at_a_time`, `a_client_with_another_uid_is_refused_by_the_socket`, `a_second_daemon_cannot_take_the_socket`, `every_start_pages_with_the_token_it_took`, `a_restart_resumes_the_same_terms_under_a_higher_token`, `an_inherited_authorization_older_than_45_minutes_is_not_signed`, `an_inherited_cancel_or_house_operation_resumes_at_any_age`, `a_restart_resumes_a_prepared_attempt_after_rechecking_its_signatures`, `an_inherited_send_with_no_time_is_not_resumed`, `a_bitcoin_authorization_resumes_over_exactly_its_outpoints`, `a_hung_monitor_during_a_device_session_trips_the_watchdog_and_stops_renewal`, `a_panicked_monitor_is_not_masked_by_a_renewing_session`, `a_device_session_ends_after_twenty_minutes`, `a_broadcast_delayed_past_a_lease_loss_is_not_sent`, `a_monitor_run_that_reports_a_fault_counts_as_completed`, `an_hour_long_outage_of_one_ethereum_provider_does_not_drop_the_lease`, `a_slow_healthy_run_during_a_device_session_keeps_the_lease` |
+| H8 | slice 18's tests, through the daemon | `one_process_holds_the_lease_and_runs_the_monitor`, `killing_a_device_session_leaves_the_monitor_running`, `a_lost_lease_ends_every_task_and_the_process_exits_to_restart`, `only_one_device_session_runs_at_a_time`, `a_client_with_another_uid_is_refused_by_the_socket`, `a_second_daemon_cannot_take_the_socket`, `every_start_pages_with_the_token_it_took`, `a_restart_resumes_the_same_terms_under_a_higher_token`, `an_inherited_authorization_older_than_45_minutes_is_not_signed`, `an_inherited_cancel_or_house_operation_resumes_at_any_age`, `a_restart_resumes_a_prepared_attempt_after_rechecking_its_signatures`, `an_inherited_send_with_no_time_is_not_resumed`, `a_bitcoin_authorization_resumes_over_exactly_its_outpoints`, `a_hung_monitor_during_a_device_session_trips_the_watchdog_and_stops_renewal`, `a_panicked_monitor_is_not_masked_by_a_renewing_session`, `a_device_session_ends_after_twenty_minutes`, `a_broadcast_delayed_past_a_lease_loss_is_not_sent`, `a_monitor_run_that_reports_a_fault_counts_as_completed`, `an_hour_long_outage_of_one_ethereum_provider_does_not_drop_the_lease`, `a_slow_healthy_run_during_a_device_session_keeps_the_lease`, `a_monitor_run_cut_by_its_deadline_pages_and_pauses_unfinished_rails`, `a_hung_first_run_stops_renewal_and_exits_at_ten_minutes`, `a_slow_successful_first_run_keeps_the_lease_and_then_sends_ready` |
 | H9 | — | `a_mainnet_fee_rate_comes_from_the_node_estimate_and_an_estimator_error_refuses`, `the_device_xpub_derives_the_address_the_device_shows` |
-| H10 | — | Exchange: `watch_authorizations_carry_their_time`, `an_authorization_with_no_time_answers_null_not_zero`, `the_journal_read_says_whether_pilot_rules_hold`, `the_bindings_read_lists_every_journaled_address_with_its_account` |
+| H10 | — | Exchange: `watch_authorizations_carry_their_time`, `an_authorization_with_no_time_answers_null_not_zero`, `a_four_key_rehearsal_launch_is_refused` (the rehearsal twin of `a_four_key_pilot_rules_launch_is_refused`), `the_journal_read_says_whether_pilot_rules_hold`, `the_bindings_read_lists_every_journaled_address_with_its_account` |
 | H11 | — | Exchange: `the_operator_tool_refuses_a_binding_whose_address_it_did_not_derive`, `the_operator_tool_derives_the_ethereum_address_at_the_bodys_index`, `bitcoin_house_and_seat_bindings_are_derived_within_the_bounded_range`, `a_substituted_keys_file_prints_a_hash_that_differs_from_the_card` |
 | #503 | — | Exchange: the five plants of section 3 refused by the writer, replay and the line checker, each after its valid control |
 | 19 | `refuses_an_unsigned_transaction_with_an_extra_output_or_wrong_calldata`, `a_signed_transaction_with_other_terms_or_a_fee_above_the_cap_is_refused_before_posting`, `the_recovery_signer_from_seed_words_signs_a_cancel` | `a_watch_only_wallet_with_private_keys_or_encryption_is_refused`, `a_watch_only_wallet_with_any_other_descriptor_is_refused`, `the_house_must_derive_from_the_device_descriptor`, `a_restored_wallet_hands_out_no_journaled_address`, `a_journaled_address_outside_the_descriptor_stops_the_start`, `the_automated_service_refuses_a_mainnet_or_pilot_rules_journal`, `an_old_test_rules_journal_answer_without_the_flag_still_starts`, `an_old_pilot_rules_journal_answer_without_the_flag_is_refused`, `a_malformed_journal_answer_is_refused`, `connect_pilot_refuses_a_mainnet_journal`, `connect_pilot_still_serves_a_test_rules_journal`, `a_signature_with_a_sighash_other_than_all_is_refused_before_posting`, `the_adapter_finalizes_and_the_node_sees_no_signature_before_the_backup_gate`, `change_pays_only_the_journaled_house`, `a_seat_address_is_bound_only_after_device_display_and_two_signatures`, `a_widened_range_is_imported_with_timestamp_now`, `a_rehearsal_transaction_uses_the_network_chain_id_and_rail_token` (`tb`, `bcrt`), `signs_a_bitcoin_bump_and_cancel_on_the_device`, `the_emulator_screen_shows_destination_amount_and_fee_for_each_kind`, `a_mined_bitcoin_withdrawal_is_completed_by_the_daemon_at_six_confirmations`, `a_removed_completion_is_reopened_by_the_daemon` |
@@ -1233,6 +1266,7 @@ None.
 | 24 | Depends: 19, 23 | 19, 23 and H8 |
 | 24 | Funding-stop route at `internal.rs:145` | `internal.rs:146` |
 | 24 | No named tests | Name them as in section 5 |
+| #503 | (no brief yet) | It applies to pilot-rules journals only, in `bitcoin_terms`. Its tests commit regenerates the mainnet and pilot-eth Bitcoin preparations with real low-S signatures ending in 0x01 (the mainnet vector's today carries a dummy 71-byte signature ending in 0xa6), and every snapshot fixture that embeds those bytes, the encoding-4 mainnet fixtures included. The vectors change to fit the rule, never the rule to fit the vectors |
 | 24 | Show that a second lease holder cannot silently displace monitoring | Also the outside page when the lease goes unrenewed (D7), from slice 28 |
 
 ### Where a builder would otherwise guess
@@ -1348,3 +1382,18 @@ Each finding was checked against the code first.
 | Opus P3-4: where H11's xpubs live | Fixed in D13 |
 | Opus P3-5: owner wallets are not derivable | Fixed in D13's table |
 | Opus P3-6: what the 20-minute limit covers | Fixed in D7: it bounds waiting for the device, not a `prepared` call in flight |
+
+### Round 4
+
+Codex (`codex-spec-r4.txt`) and Opus (`opus-spec-r4.md`, final round: no P1, round 3 closed).
+
+| Finding | Answer |
+| --- | --- |
+| Opus P2-1: "a renewal under 10 s ago" changes the live pilot | Fixed in D7: the check is time left at least the call's bound, today's `room()`; on failure wait for the next renewal; the D1 regression test gains a pass over 10 s before `prepared` |
+| Opus P2-2: a run cut by its deadline could look healthy | Fixed in D7: it counts for liveness but pages and pauses every rail whose checks did not finish; test in row H8 |
+| Codex 3 and Opus note 3: start-up deadline undefined | Fixed in D7: one bounded start-up state, 10 minutes from lease acquisition, one extension, `READY=1` after the first run, exit on a miss; tests in row H8 |
+| Codex 1: absent `deposit_day` may not mean test rules | Kept as decided; justification corrected in D1: the writer refuses a four-key pilot-rules launch (`ledgers.rs:1623-1676`, `a_four_key_pilot_rules_launch_is_refused`); only `with_pilot_rules` does not require it; the trust limit stated; a rehearsal twin test in row H10 |
+| Codex 2 and Opus note 1: the test-rules boundary not sealed | Fixed in D8: a `TestRulesCapability` on both test-rules forms, made only by the hot node after checking the journal; the Cargo, release-build and clippy rules; why the workspace build is not what is checked |
+| Opus note 4: the broadcast gate rested on one test | Fixed in D8: `Gated`; the ordering tests run for every session kind, rail and resume path |
+| Opus note 2: #503 and the vectors | Fixed in section 9's #503 row |
+| Opus note 5: the fee table | No change needed |
