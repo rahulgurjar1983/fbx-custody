@@ -49,7 +49,8 @@ amount once, change to the house, a fee at most the cap and above each attempt i
 signs nothing, and `restore`s a journaled attempt from its bytes. For an ambiguous withdrawal's
 cancel (spec 3a-4) it asks the node's own `testmempoolaccept` whether the network takes signed
 bytes (`test_accept`, the node's reason and numbers when not), and gives the fee of the cancel
-over a set of coins and replaced attempts (`cancel_reserve`), the same fee `sign` pays.
+over a set of coins and replaced attempts (`cancel_reserve`), the same fee `sign` pays: the larger
+of the absolute replacement fee and the fee that puts its fee rate above every attempt it replaces.
 
 - Verify: `eval "$(check/bitcoind.sh)"`, then `cargo test -p fbx-custody-node --locked > test.log
   2>&1 && python3 check/test_inventory.py test.log --require tests/read.rs tests/write.rs
@@ -143,7 +144,9 @@ authorized, prepared and broadcast inside the verified run (never `sent`). After
 failure names the cancel. A cancel the backend will not sign, or the node will not take (a
 competitor that outbids it, dust, a spent coin), pages `cancel_blocked` with the numbers and
 writes nothing; a stranger's final spend pages `stranger_spend` and the hold stays. No bytes but a
-cancel's are broadcast while ambiguous.
+cancel's are broadcast while ambiguous. A reused cancel authorization whose coins are no longer
+all unspent gives way to a fresh one; a writer refusal of the cancel pages `cancel_blocked` and the
+pass goes on; a journaled cancel unconfirmed after 6 blocks pages `cancel_stuck`.
 
 Once a minute of the injected clock, after a tick's passes, the service reconciles each asset it
 runs (slice 4, spec 3a-3 section 6f): `cut`, then per rail, between two reads of the tip, the

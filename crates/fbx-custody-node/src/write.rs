@@ -1028,7 +1028,7 @@ impl BitcoinNode {
                 .checked_add(self.coin_value(coin).await?)
                 .ok_or_else(|| overflow("the coins' total"))?;
         }
-        let (size, fee) = cancel_fee(coins.len(), replaces)?;
+        let (size, fee) = replacing_cancel_fee(coins.len(), replaces)?;
         let paid = total.checked_sub(fee).ok_or_else(|| {
             refused(format!(
                 "the coins' {total} do not cover the cancel's fee {fee}"
@@ -1200,6 +1200,40 @@ fn cancel_fee(coins: usize, replaces: &[Signed]) -> Result<(u64, u64), CustodyEr
         .checked_mul(FEE_RATE + 1)
         .and_then(|rate| sum.checked_add(rate))
         .ok_or_else(|| overflow("the cancel's fee"))?;
+    Ok((size, fee))
+}
+
+/// The fee of a cancel of `coins` coins replacing `replaces` under both of Core's replacement rules
+/// (spec 3a-4 section 4, review round 2, H2): the larger of [`cancel_fee`]'s absolute part and,
+/// for each replaced transaction, its fee times the cancel's size estimate plus a byte for each
+/// coin, divided by its own virtual size, plus one satoshi, so the cancel's fee rate is above
+/// each one's. Gives the size estimate and the fee.
+fn replacing_cancel_fee(coins: usize, replaces: &[Signed]) -> Result<(u64, u64), CustodyError> {
+    let (size, mut fee) = cancel_fee(coins, replaces)?;
+    let count = u64::try_from(coins).map_err(|_e| overflow("the coin count"))?;
+    let rated = size
+        .checked_add(count)
+        .ok_or_else(|| overflow("the cancel's rated size"))?;
+    for replaced in replaces {
+        let decoded: bitcoin::Transaction =
+            bitcoin::consensus::encode::deserialize_hex(&replaced.tx).map_err(|e| {
+                CustodyError::Decode {
+                    method: "cancel_fee",
+                    detail: format!("{} is not one transaction: {e}", replaced.txid),
+                }
+            })?;
+        let theirs = u64::try_from(decoded.vsize())
+            .ok()
+            .filter(|v| *v > 0)
+            .ok_or_else(|| overflow("a replaced transaction's size"))?;
+        let least = replaced
+            .fee
+            .checked_mul(rated)
+            .and_then(|product| product.checked_div(theirs))
+            .and_then(|rate| rate.checked_add(1))
+            .ok_or_else(|| overflow("the cancel's fee for its rate"))?;
+        fee = fee.max(least);
+    }
     Ok((size, fee))
 }
 
@@ -1723,7 +1757,7 @@ impl CustodyWrite for BitcoinNode {
     }
 
     fn cancel_reserve(&self, coins: usize, replaces: &[Signed]) -> Result<u64, CustodyError> {
-        cancel_fee(coins, replaces).map(|(_, fee)| fee)
+        replacing_cancel_fee(coins, replaces).map(|(_, fee)| fee)
     }
 
     async fn status(&self, signed: &Signed) -> Result<Status, CustodyError> {

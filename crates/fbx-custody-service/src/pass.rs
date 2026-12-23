@@ -1326,6 +1326,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             if matches!(status, Status::NotSent) || unrecorded {
                 self.broadcast(id, attempt, signed).await?;
             }
+            self.stuck_cancel(id, attempt, signed, status).await?;
             return Ok(());
         }
         let live: Vec<&(u64, &Attempt, Signed, Status)> = mine
@@ -1359,7 +1360,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             .authorize(fenced, id, &planned, self.lease.bound())
             .await
         {
-            return Err(self.exchange_failed(Step::Withdrawals, &e));
+            return self.cancel_refused(id, planned.attempt, "authorization", &e);
         }
         self.stop(Point::Authorized)?;
         let tag = self.gate.noted();
@@ -1370,7 +1371,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             .await
         {
             Ok(written) => written,
-            Err(e) => return Err(self.exchange_failed(Step::Withdrawals, &e)),
+            Err(e) => return self.cancel_refused(id, signed.attempt, "preparation", &e),
         };
         self.learned
             .insert((id, signed.attempt), Gate::learned(written.position, tag));
@@ -1461,15 +1462,36 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             .iter()
             .find(|a| a.live && a.kind == AttemptKind::Cancel && !prepared.contains(&a.attempt))
         {
-            let house = match backend.house().await {
-                Ok(house) => house,
-                Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
+            let kept = terms_of(pending.attempt, AttemptKind::Cancel, pending.coins.clone());
+            self.room("plan_cancel", RPC_BOUND)?;
+            let unspent = match tokio::time::timeout(
+                RPC_BOUND,
+                backend.plan_cancel(std::slice::from_ref(&kept), pending.attempt),
+            )
+            .await
+            {
+                Ok(Ok(planned)) => planned.reserved == kept.reserved,
+                Ok(Err(_)) => false,
+                Err(_elapsed) => return Err(self.abandoned("plan_cancel", RPC_BOUND)),
             };
-            return Ok(Some(Terms {
-                to: house,
-                amount: 0,
-                ..terms_of(pending.attempt, AttemptKind::Cancel, pending.coins.clone())
-            }));
+            if unspent {
+                let house = match backend.house().await {
+                    Ok(house) => house,
+                    Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
+                };
+                return Ok(Some(Terms {
+                    to: house,
+                    amount: 0,
+                    ..kept
+                }));
+            }
+            self.page(
+                "cancel",
+                format!(
+                    "withdrawal {id}: cancel attempt {}'s authorized coins are no longer all unspent; a fresh cancel is authorized",
+                    pending.attempt
+                ),
+            );
         }
         let newest = authorized
             .iter()
@@ -1541,6 +1563,69 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             return Ok(None);
         }
         Ok(Some(signed))
+    }
+
+    /// A writer's 409 `refused` of a cancel's `authorize` or `prepared` (spec 3a-4 section 4,
+    /// review round 2, H5): pages `cancel_blocked` and leaves this withdrawal for the next pass,
+    /// as a reserve refusal does. Any other error ends the pass.
+    fn cancel_refused(
+        &mut self,
+        id: u64,
+        attempt: u32,
+        call: &str,
+        error: &CallError,
+    ) -> Result<(), End> {
+        if !error.is(409, "refused") {
+            return Err(self.exchange_failed(Step::Withdrawals, error));
+        }
+        self.page(
+            "cancel_blocked",
+            format!(
+                "withdrawal {id}: the exchange refused cancel attempt {attempt}'s {call}: {error}"
+            ),
+        );
+        Ok(())
+    }
+
+    /// A journaled cancel unconfirmed [`PATIENCE_BLOCKS`] blocks after a pass first found it so
+    /// pages `cancel_stuck` with its fee (spec 3a-4 section 4, review round 2, H4). The height is
+    /// kept in memory only; nothing replaces the cancel.
+    async fn stuck_cancel(
+        &mut self,
+        id: u64,
+        attempt: &Attempt,
+        signed: &Signed,
+        status: &Status,
+    ) -> Result<(), End> {
+        let key = (id, attempt.attempt);
+        let unconfirmed = matches!(
+            status,
+            Status::NotSent
+                | Status::InFlight {
+                    confirmations: 0,
+                    ..
+                }
+        );
+        if !unconfirmed {
+            self.stuck.remove(&key);
+            return Ok(());
+        }
+        let tip = match self.rail.backend.tip().await {
+            Ok(tip) => tip.block.height,
+            Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
+        };
+        let since = *self.stuck.entry(key).or_insert(tip);
+        let waited = tip.saturating_sub(since);
+        if waited >= PATIENCE_BLOCKS {
+            self.page(
+                "cancel_stuck",
+                format!(
+                    "withdrawal {id}: cancel attempt {} {} paying a fee of {} is unconfirmed {waited} blocks after a pass first found it so; nothing replaces it (spec 3a-4, cancel_stuck)",
+                    attempt.attempt, signed.txid, signed.fee
+                ),
+            );
+        }
+        Ok(())
     }
 
     /// A call abandoned at its bound: pages and ends the step, as [`Self::bounded`] does.
@@ -1757,6 +1842,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             return Ok(());
         };
         let (by_ours, paid_by) = self.spenders_first(withdrawal, mine, watch).await?;
+        let legs = self.legs(withdrawal.id, mine, watch, true).await?;
         self.unmoved(pinned).await?;
         if let Some(txid) = paid_by {
             self.page(
@@ -1773,7 +1859,6 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             .copied()
             .filter(|(_, a, _, _)| a.kind != AttemptKind::Cancel)
             .collect();
-        let legs = self.legs(withdrawal.id, mine, watch, true).await?;
         if mine
             .iter()
             .any(|(_, a, _, s)| a.kind == AttemptKind::Cancel && matches!(s, Status::Final { .. }))
