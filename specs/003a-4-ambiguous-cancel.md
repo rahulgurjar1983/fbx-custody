@@ -148,16 +148,69 @@ is not shown to end. That is a follow-up. Authorized but unprepared coins are no
 reserve runs only for a send or bump this service journals, and it journals neither on a
 pilot-rules journal, the only one with authorizations. Its one `authorize` call is the cancel's.
 
+**The cancel's fee meets both replacement rules** (review round 2, H2). Core takes a replacement
+only when its absolute fee is at least the replaced fees plus `incrementalrelayfee` times its size,
+and its fee rate is above every transaction it replaces (section 3, cases 2b, 3 and 6). The
+backend's cancel fee (`cancel_fee`, used by `sign` for a cancel and by `cancel_reserve`) is now the
+larger of:
+- the absolute part as before, the replaced fees' sum plus the size estimate at 3 sat/vB; and
+- for each replaced transaction, its fee times the cancel's size estimate plus one byte for each
+  coin, divided by its own virtual size from its bytes, plus one satoshi.
+The extra byte for each coin covers a signature one byte longer than the estimate, so the fee
+rate stays above the replaced one even then. The spike's case 3 shows it: a send of 2,000 sat
+(141 vB) and a cancel over 31 coins (estimate 2,150 vB). The absolute part is 8,450, which Core
+refused for its fee rate. The rate part is 2,000 × 2,181 / 141 + 1 = 30,937. Under the 5,000 sat
+cap such a send is refused for the reserve, and a cancel signed with no cap is one
+`testmempoolaccept` takes (adapter test A5).
+
+**Where the reserve applies.** Only to a send or bump this service journals, which today means
+test journals: on a pilot-rules journal the service journals no send or bump (it has no `authorize`
+call for them). So on the pilot nothing in this PR keeps a cancel under the cap. **Requirement for
+custody slice 19 (the manual adapter):** before a send or bump is authorized or prepared on a
+pilot-rules journal, refuse it unless `cancel_reserve` over its coins and every live attempt it
+replaces is at most the cap. That is the same reserve and the same calculation. Not built here.
+
+**A reused cancel authorization is checked first** (review round 2, H3). A live cancel
+authorization never prepared is reused only while every one of its coins is still unspent in the
+chain (`plan_cancel` over its own coins keeps them all). If one has been spent elsewhere, the
+service authorizes a fresh cancel, one past the newest authorization, over the coins of the live
+attempts that are still unspent. The writer takes it because it shares a coin with every earlier
+authorization. The fee cap, `testmempoolaccept` and the verified-run gate apply as to any cancel.
+Under section 11 a coin spent outside the journal is a stranger's spend, so the leg it belonged to
+is dead with a stranger as spender. The fresh cancel then kills the attempts that could still pay,
+and the withdrawal pages `stranger_spend` and keeps its hold. It is not refunded (test S15).
+
+**A cancel that does not confirm pages `cancel_stuck`** (review round 2, H4). A journaled cancel
+still unconfirmed 6 blocks after a pass first found it so pages `cancel_stuck`. The page names its
+attempt, txid and fee. The count is in memory, so a restart starts it again. This PR has no
+replacement cancel (a custody issue, to settle before any transfer beyond the owner's own first
+ones). **What the operator does on `cancel_stuck`:**
+1. Check the node's mempool and the fee market.
+2. If the cancel is in the mempool and its fee is merely low, wait. The hold is safe, and a payment
+   that confirms instead completes the withdrawal once.
+3. If the cancel was evicted, the service broadcasts it again each pass (`NotSent`). If the node
+   keeps refusing it, or it will not confirm within the owner's patience, escalate to the owner.
+   Raising the cap does not re-plan a journaled cancel, and freeing the hold needs the replacement
+   cancel feature or a code change.
+
+**A writer refusal of the cancel ends one withdrawal, not the pass** (review round 2, H5). A 409
+`refused` answer to the cancel's `authorize` or `prepared` pages `cancel_blocked` with the
+exchange's (shaped) reason, and the pass goes on to the next withdrawal, as a reserve refusal does.
+Any other error still ends the pass.
+
+**One chain view for the normal path's failure** (review round 2, H1). On the normal path the
+legs' spenders are read before the pass's second read of the pinned tip, as on the ambiguous path.
+A tip that moved between the reads discards the whole decision, and the next pass starts over
+(test S14).
+
 Custody broadcasts no bytes but a cancel's while ambiguous (PR #33's rule, with the one exception
 1zzc names). `cancel_blocked` repeats each pass with the numbers until the owner raises the cap
 for that cancel (001zs item 7), the competitor confirms (then the `Dead` rows apply) or it leaves
 the mempools.
 
 **Known limits (follow-ups, not fixed here).**
-- A journaled cancel is never replaced or fee-bumped when the mempool moves under it.
-- A reused unprepared cancel authorization keeps the coins it was authorized with, even if they
-  have gone stale.
-- The reserve models Core's absolute-fee rule only, not the rule that the fee rate must rise.
+- A journaled cancel is never replaced or fee-bumped when the mempool moves under it: it pages
+  `cancel_stuck` after 6 blocks (H4), and the replacement cancel is a separate custody issue.
 - Paging noise: every pass pages `ambiguous` for each ambiguous withdrawal, and a `NotSent`
   cancel is broadcast again on every pass.
 - A send over too many coins for the reserve is not re-planned with fewer.
@@ -181,6 +234,7 @@ each ends in a cancel `testmempoolaccept` takes or a refusal with the numbers:
 | A2 | `a_strangers_higher_spend_refuses_the_cancel_with_the_numbers`: a send whose fee passed the reserve, then a stranger's spend of its coin at 3,000 sat; `test_accept` refuses, naming the fee rates; after the stranger's spend is mined it refuses with `missing-inputs` |
 | A3 | `coins_too_small_for_the_cancel_fee_and_a_non_dust_output_are_refused`: a coin of 600 sat pays the house 270 sat after the cancel's fee of 330 and the node refuses it as `dust` (the spike, case 5, pins 294 sat as the least it takes); a coin of 300 sat is below the fee, and the cancel is not signed, the refusal naming 300 and 330 |
 | A4 | `the_cancel_reserve_is_the_cancel_fee_formula`: `cancel_reserve` for one and two coins over replaced fees equals the signed cancel's fee |
+| A5 | `a_cancel_over_many_coins_pays_a_fee_rate_above_the_send_it_replaces` (review round 2, H2): the spike's case 3, a send of 2,000 sat in the mempool and a cancel over it and 30 more coins; `cancel_reserve` is above the 5,000 sat cap, and the cancel signed with no cap is taken by `testmempoolaccept` |
 
 Service tests, `crates/fbx-custody-service/tests/withdrawals.rs`, on a real pilot-rules journal
 replayed by the pinned exchange (`PilotWorld`):
@@ -201,6 +255,17 @@ replayed by the pinned exchange (`PilotWorld`):
 | S11 | `a_cancel_authorized_and_cut_before_preparation_is_prepared_under_its_own_number`: a cut at the new `Point::Authorized`; the next service prepares the cancel as attempt 2 and authorizes nothing more |
 | S12 | `a_pilot_journal_with_no_fee_cap_pages_and_writes_nothing` |
 | S13 | `a_withdrawal_over_too_many_coins_pages_and_the_next_is_served` (test journal, 5,000 sat cap): a send over 14 coins pages `cancel_reserve` and is skipped, the next withdrawal is sent in the same run, and no pass fails |
+| S8 also (H7) | the cancel's inputs are coin A and the house coin X |
+| S5 also (H8) | four passes of one service page no `refused` deposits step |
+| S14 (H1) | `a_tip_that_moves_between_the_leg_read_and_the_failure_writes_no_failure_that_pass`: S9's journey to the reversal, the cancel final again; a block is mined while the leg's `scanblocks` is held; that pass writes no failure, a later one does |
+| S15 (H3) | `a_stale_reused_cancel_authorization_gives_way_to_a_fresh_one`: UnpreparedBump, a cut at `Point::Authorized`, then a stranger spends coin X and it confirms; a new service authorizes cancel 4 over coin A only, broadcasts it, and it is final; the send is dead; the withdrawal pages `stranger_spend` and the hold stays |
+| S16 (H4) | `a_cancel_unconfirmed_for_6_blocks_pages_cancel_stuck`: the cancel in the mempool, 6 empty blocks; page `cancel_stuck` naming its fee |
+| S17 (H5) | `a_writer_refusal_of_the_cancel_pages_and_ends_no_pass`: the journal's house record is not the wallet's house address, so the writer refuses the cancel's authorization; page `cancel_blocked`; no pass fails; nothing written |
+
+S7, S12 and the S4 assertion pass on round 1's pre-rework code (`60662d4`: `test_accept`, the no
+cap page and the confirmation wait were there already). They are red on `origin/main` and against
+W2, W16 and W8, so the PR-level rule holds, but `080e9e9` is not their failing commit (review round
+2, Opus P3-6).
 
 | # | Wrong build | Red |
 |---|---|---|
@@ -220,9 +285,34 @@ replayed by the pinned exchange (`PilotWorld`):
 | W14 | an `InFlight` cancel with no recorded result is only waited for | S10 |
 | W15 | an unprepared cancel authorization is not used again | S11 |
 | W16 | no fee cap taken as no limit | S12 |
+| W17 | the cancel's coins from prepared attempts only (no authorized-coin extension) | S8 (its inputs), S9 |
+| W18 | the cancel's fee from the absolute rule only | A5 |
+| W19 | the normal path reads legs after the pinned-tip check | S14 |
+| W20 | a reused cancel authorization is used whatever its coins | S15 |
+| W21 | no `cancel_stuck` page | S16 |
+| W22 | a writer refusal of the cancel ends the pass | S17 |
 
 Broadcasting the signed bytes in place of the journaled ones has no row: the service now refuses
 unless they are the same bytes, so no test can tell the two apart.
+
+## 6b. Review round 2 (Codex: REWORK, one P1 and three P2; independent reviewer: MERGE, eleven P3)
+
+| Finding | Decision | Where |
+|---|---|---|
+| Codex P1 / Opus P3-4: the normal path mixes two chain views | Fixed (H1): legs read before the pinned-tip check | 4; S14, W19 |
+| Codex P2: the reserve ignores the fee-rate rule | Fixed (H2): the cancel fee meets both rules; slice 19 must keep the reserve on pilot journals | 4; A5, W18 |
+| Codex P2 / Opus P3-1: a stale reused cancel authorization wedges | Fixed (H3): reused only while its coins are unspent, otherwise a fresh cancel | 4; S15, W20 |
+| Codex P2 / Opus P3-2: a journaled cancel can stay stuck | Page fixed (H4: `cancel_stuck`, with the operator's steps); replacement deferred to a custody issue | 4; S16, W21 |
+| Opus P3-3: a writer 409 on the cancel ends the pass | Fixed (H5) | 4; S17, W22 |
+| Opus P3-5: S8 does not prove the cancel covers X | Fixed (H7) | 6 |
+| Opus P3-6: S7, S12 and the S4 assertion pass on pre-rework code | Recorded in section 6 | 6 |
+| Opus P3-7: a leg in a block with 1 to 5 confirmations pages `cancel_blocked` each pass | Deferred: safe (nothing is written), noise only | |
+| Opus P3-8: a reused authorization's destination comes from `house()`, not the journal | Deferred: the wallet's house label and the journaled house record are the same address wherever this service runs; if they ever differ, H5 now pages instead of ending the pass | |
+| Opus P3-9: after a reversal, a stranger's final spend of every prepared attempt sends a new unauthorized send on a pilot journal | Deferred: older than this PR (3a-3's normal path); the writer refuses it; it wedges the withdrawal, not money | |
+| Opus P3-10: a node error in `legs()` ends the pass | Deferred: availability only; an error is never read as dead | |
+| Opus P3-11: `cancel_blocked` names only the prepared attempts' fees | Deferred: wording | |
+| Codex P3: a cut at `Point::Recorded` can lose the refusal page | Rejected: nothing is lost. A refused cancel is `NotSent`, so the next pass broadcasts it again and pages the refusal again; a refused send pages again at the next block (`retry`) | |
+| Opus 9: the deposits page `409 refused: reason withheld` | The rig, not the service: the fixture put the deposits cursor at the tip, and the service's next cursor is `tip - 5`, so every pass from the second posted a lower cursor ("a cursor below the rail's last"). Fixed in the fixture (H8). The reason was withheld only because it contains an apostrophe (`shaped`), left alone here | 6 |
 
 ## 7. The exchange's routes (checked at `67c5591b`, `crates/fbx-api/src/internal.rs`, `fn custody`)
 
