@@ -293,6 +293,12 @@ pub enum Contradiction {
     ForeignHouse,
 }
 
+/// The confirmations that make a deposit final. The service's deposits cursor is the block
+/// `FINAL_BLOCKS - 1` below the tip (`listsinceblock` with that many confirmations), so the fixture
+/// journals its cursor there, not at the tip: a cursor at the tip made every pass from the second
+/// post a lower one, which the writer refuses (spec 3a-4, review round 2, H8).
+const FINAL_BLOCKS: u64 = 6;
+
 /// The fee a stranger's spend of our coin pays in [`Contradiction::StrangerInMempool`].
 pub const STRANGER_FEE: u64 = 3_000;
 /// The house coin an unprepared bump also spends in [`Contradiction::UnpreparedBump`].
@@ -449,7 +455,8 @@ async fn chained(chain: &Chain, backend: &BitcoinNode, how: Contradiction) -> Ch
     chain.mine(6);
     let deposit_vout = vout_paying(chain, &deposit, &seat);
     let deposit_block = block_holding(chain, &deposit);
-    let cursor = (chain.block_at(chain.tip()), chain.tip());
+    let at = chain.tip() - (FINAL_BLOCKS - 1);
+    let cursor = (chain.block_at(at), at);
     let custody = chain.fbx();
     let send_hex = signed_spend(
         &custody,
