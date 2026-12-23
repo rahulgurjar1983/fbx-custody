@@ -1,6 +1,6 @@
 # Spec 6: the Variant M custody chain (slices 19 to 24)
 
-Status: plan, draft 3, 2026-12-23, after review rounds 1 and 2 (Codex and Opus; section 10
+Status: plan, draft 4, 2026-12-23, after review rounds 1 to 3 (Codex and Opus; section 10
 answers every finding). Class A (custody, keys, money). Spec only: nothing here is built. It is
 the single source of truth for queue slices 19 to 24 and the hidden work H1 to H11 that
 fbx-custody issue #37 and the reviews found. Where it differs from custody specs 3a-3 and 3b, or
@@ -105,6 +105,13 @@ as an owner decision in section 7, with its numbers.
 
 ### D1. Bitcoin is a watch-only wallet, and every pilot-rules journal uses it
 
+**The invariant.** Nothing in this chain changes what the automated service does on a test-rules
+journal: the live testnet4 pilot and the staging stack keep signing, bumping and re-broadcasting
+exactly as today, with `connect_pilot` or `connect`, keys from the hot wallet's own descriptor,
+`FEE_RATE` and today's bump cadence (`PATIENCE_BLOCKS`, `pass.rs:48`). A regression test proves it
+(`the_pilots_service_still_signs_bumps_and_rebroadcasts_as_before`, row H1b). D5's fee rules and
+D15's account rule do not apply there.
+
 **The wallet.** The node holds one watch-only descriptor wallet with exactly one descriptor:
 
 `wpkh([F/84h/C/Ah]XPUB/0/*)`
@@ -168,8 +175,13 @@ input's full previous transaction in the PSBT, whose txid the adapter checks aga
 uses `fbx-custody-manual`, this wallet and the device. The encrypted hot wallet is only for
 test-rules journals. The binary enforces this:
 
-- `fbx-custody-service`'s `main` reads `GET journal` and refuses to start when `mainnet` or
-  `pilot_rules` is true. H10 adds `pilot_rules` to that answer.
+- `fbx-custody-service`'s `main` reads `GET journal` and refuses to start on a mainnet or
+  pilot-rules journal. It decides pilot rules so: when the `pilot_rules` field (H10) is present,
+  it decides; when it is absent, a non-null `deposit_day` for any asset in the journal's `limits`
+  means pilot rules, since only pilot-rules journals carry it (custody `lib.rs:508-524`), and null
+  limits or limits without it mean test rules; when the answer cannot be parsed, it refuses to
+  start. Absence is never read as "false". So the live test-rules pilot starts in every rollout
+  order, and a rehearsal journal is refused in every order.
 - `fbx-custody-manual` has only `connect_watch_only`, which refuses a test-rules journal.
 - `connect_pilot` refuses only a mainnet journal and the main chain. It keeps serving test-rules
   journals on any test chain: the deployed certification pilot and the staging stack run it on
@@ -321,15 +333,16 @@ candidate), 1m:320-321. 3b:129 stands.
 `plan_bump` and `plan_cancel` refuse a plan over it, so no authorization is journaled for an
 attempt that could never be signed.
 
-**Bitcoin, mainnet: sizes.** Sizes come from the transaction's real outputs and a conservative
+**Bitcoin, pilot-rules journals: sizes.** These rules apply to pilot-rules journals only;
+test-rules journals keep today's rules (D1's invariant). Sizes come from the transaction's real outputs and a conservative
 signed weight: each P2WPKH input counts 272 weight units (a worst-case 72-byte signature, 68
 vB), the overhead 42, a P2WPKH output 124 (31 vB) and a P2TR output 172 (43 vB). Size =
 `ceil(weight / 4)`. The pilot allows P2WPKH and P2TR destinations (1m section 2), so a one-input
 send is 141 vB to a P2WPKH destination and 153 vB to a P2TR one; a one-input cancel is 110 vB.
 The incremental relay fee is taken as 1 sat/vB. That is a deliberate, conservative choice: Bitcoin
 Core 30's default may be lower (general knowledge, not measured). The rate is the node's
-`estimatesmartfee` for 6 blocks, conservative, chosen by the journal's network; an estimator error
-refuses the plan, with no fallback. Regtest keeps `FEE_RATE`.
+`estimatesmartfee` for 6 blocks, conservative; an estimator error refuses the plan, with no
+fallback. Regtest keeps `FEE_RATE` as its rate.
 
 The rules, all checked at plan time:
 
@@ -358,7 +371,10 @@ With a P2TR destination the same send is 25 × 153 = 3,825 sat and its bump at l
 = 3,978 sat. Today's code would charge 3,948 for the P2WPKH bump and 7,803 for the cancel
 (`cancel_fee`, the sum of every replaced fee plus 3 sat/vB), over the cap. D8 replaces it.
 
-**The highest rates the cap allows** (send, bump, lone cancel, in sat/vB):
+**The highest rates the cap allows** (send, bump, lone cancel, in sat/vB). The table illustrates;
+the implementation enforces both replacement rules (an absolute fee at least the replaced fee plus
+the incremental fee times its own size, and a higher fee rate) on the actual signed sizes and
+fees:
 
 | Inputs, destination | Send / cancel size | 5,000 sat cap | 10,000 sat cap |
 | --- | --- | --- | --- |
@@ -504,8 +520,21 @@ every unjournaled signature, stops every task, pages `lease_lost`, and exits wit
 "start again" code. systemd restarts it as a new holder; the token rises and the writer's fence
 refuses anything the old process might still send.
 
+**Fences.** The lease handle carries a generation that rises on every loss; each `Checked` and
+`Verified` records the generation it was made under and is refused under any other (D8). A live
+lease check (the same token, and a renewal answered under 10 s ago) runs immediately before
+`prepared` and immediately before the node's `sendrawtransaction` or provider broadcast, with no
+other await between that check and the call. **The residual:** a process that loses its lease
+inside that window can still hand bytes to the node. Those bytes are journaled and inside the
+verified run, because the broadcast follows `prepared` and the gate, so they are the attempt the
+new holder would broadcast anyway; the new holder's pass reads their status, and the writer's
+fence refuses any record the old process sends. An unjournaled signature never reaches a node.
+
 **Resume, not cancel.** After a restart the daemon resumes an inherited attempt under its own,
-higher token, as 1zs 2.4 says:
+higher token, as 1zs 2.4 says. The inherited authorization's own `fence` is the older token: it is
+recorded in the `Checked`, not required to equal the current one. What `bind_pilot` requires
+instead is that the current `watch`, read under the current token and covered by the current
+verified run, still lists the authorization as live. It resumes:
 
 - a prepared attempt from the journal's bytes, after D4's after-check;
 - an authorized `send` or `bump` by asking the device again for the same terms, when its age is
@@ -522,19 +551,32 @@ higher token, as 1zs 2.4 says:
 **Nothing stops silently.**
 - The daemon pages on every start (with the token it took) and every loss.
 - **Monitor progress is its own signal.** Only a completed monitor run feeds systemd's watchdog;
-  a device session and the lease renewal never do. If the monitor hangs or panics while a session
-  is open, the watchdog restarts the daemon after two missed runs, which ends the session and
-  drops its signatures. The renewal task also stops renewing once the monitor's last completed run
-  is more than two minutes old, so the lease lapses and the outside page below fires even if the
-  watchdog fails.
-- A device session lasts at most 20 minutes; then it ends and its signatures are dropped.
+  a device session and the lease renewal never do.
+  - A run starts every 60 s (1m section 3 reads holdings every minute) and has a 50 s deadline.
+    Each outside call inside it is bounded (the node's `RPC_BOUND` of 10 s, node `lib.rs:29`; the
+    providers' own timeouts).
+  - A run is **completed** when it returns within its deadline, whatever its verdict. A provider or
+    explorer error is a completed run that reports a fault: it pauses the rail and pages as 1m
+    section 5 says, and the lease holds.
+  - Long scans advance in bounded chunks (3b's 10-block log pages; the node's `SCAN_CHUNK`),
+    posting the cursor after each, so no single run needs more than its deadline.
+  - The first run after a start may take up to 10 minutes, announced to systemd with
+    `EXTEND_TIMEOUT_USEC`; no device session starts until it completes.
+  - The watchdog (`WatchdogSec=180`) and the renewal task both stop being fed once the last
+    completed run is more than 180 s old: two missed starts plus one deadline (60 + 60 + 50 s,
+    rounded up). The lease (30 s, renewed every 10 s; 1zs 2.3 item 1) then lapses within 30 s,
+    and the outside page below fires. A hung or panicked monitor is never masked by a session.
+- A device session waits for the device at most 20 minutes; then it ends and drops its
+  unjournaled signatures. It does not cancel a `prepared` call already in flight; if that lands,
+  the next pass resumes from the journal's bytes.
 - **Outside the host:** the exchange pages when the custody lease has gone unrenewed for 5
   minutes. It already holds the lease state. This is the minimum this chain needs from the paging
   work (queue slice 28), and it is a condition for mainnet funding. Its test belongs to slice 28:
   `an_unrenewed_custody_lease_pages_from_outside_the_adapter_host`.
 
 **How slice 18 becomes the daemon (H8).** The renewal task moves from the session to the process.
-`Session::withdraw(self, id)` becomes a sub-task that borrows the daemon's lease handle. `reach`
+`Session::withdraw(self, id)` becomes a sub-task that borrows the daemon's lease handle, and
+slice 18's `Device` becomes the device driver's `Signer`. `reach`
 stays a one-shot command. `withdraw <id>` becomes a client of the socket. Slice 18's tests keep
 their names and run through the daemon.
 
@@ -632,64 +674,82 @@ pub trait CustodyWrite: Custody {
 ```
 
 **The sealed check boundary** (a new crate, `fbx-custody-check`). Rust's privacy rules allow a
-private constructor only inside the module that owns the type. So the check logic lives where the
+private constructor only inside the module that owns the type, so the check logic lives where the
 types live:
 
 ```rust
 // fbx-custody-check: owns the Bitcoin rules (rust-bitcoin), the Ethereum codec and rules.
 pub struct Planned { /* private */ }   // checked before authorize
-pub struct Checked { /* private */ }   // checked and bound to the journaled authorization
+pub struct Checked { /* private */ }   // checked and bound
 pub struct Verified { /* private */ }  // the signed bytes, checked again on their own
+pub struct SignRequest<'a> { /* private: borrows a Checked's unsigned bytes and key paths */ }
 
-/// Facts a backend supplies: no verdicts.
+/// Facts that cannot hurt when wrong: a parent is checked here by txid; the tip only affects liveness.
 pub trait ChainFacts {
-    fn parent(&self, txid: &str) -> Result<Vec<u8>, CustodyError>; // checked here by txid
+    fn parent(&self, txid: &str) -> Result<Vec<u8>, CustodyError>;
     fn tip_height(&self) -> Result<u64, CustodyError>;
-    fn house_script(&self) -> Result<Vec<u8>, CustodyError>;
 }
-pub struct Keys { /* the configured xpub and fingerprint per rail; derives keys and scripts */ }
+pub struct Keys { /* ceremony xpubs (pilot rules) or the hot wallet's own descriptor (test rules) */ }
 
-pub fn check_planned(terms: Terms, replaces: &[Signed], fee_cap: u128,
-                     keys: &Keys, facts: &dyn ChainFacts) -> Result<Planned, CheckError>;
-pub fn bind(planned: Planned, authorization: &Authorization, lease_token: i64,
-            verified: &VerifiedRun) -> Result<Checked, CheckError>;
-pub fn verify_signed(checked: Checked, signed: SignedBytes,
-                     keys: &Keys, facts: &dyn ChainFacts) -> Result<Verified, CheckError>;
-pub fn verify_journaled(authorization: &Authorization, signed: &Signed, lease_token: i64,
-                        verified: &VerifiedRun, keys: &Keys, facts: &dyn ChainFacts)
-                        -> Result<Verified, CheckError>;
-impl Checked { pub fn origins(&self) -> &[KeyOrigin]; pub fn unsigned(&self) -> &Unsigned; }
-impl Verified { pub fn signed(&self) -> &Signed; }
+pub fn check_planned(terms: Terms, replaces: &[Signed], fee_cap: u128, keys: &Keys,
+                     journal: &JournalFacts, facts: &dyn ChainFacts) -> Result<Planned, CheckError>;
+pub fn bind_pilot(planned: Planned, authorization: &Authorization, lease: &LeaseHandle,
+                  verified: &VerifiedRun) -> Result<Checked, CheckError>;
+#[cfg(feature = "test-rules")]
+pub fn bind_test_rules(planned: Planned, request: &RequestTerms, hot: &HotKeys,
+                       lease: &LeaseHandle) -> Result<Checked, CheckError>;
+/// The only way to sign: keeps the Checked, asks the signer, verifies, returns Verified.
+pub async fn sign(checked: Checked, signer: &impl Signer, keys: &Keys, facts: &dyn ChainFacts,
+                  lease: &LeaseHandle) -> Result<Verified, CheckError>;
+pub fn verify_journaled(binding: Binding<'_>, signed: &Signed, keys: &Keys,
+                        facts: &dyn ChainFacts, lease: &LeaseHandle) -> Result<Verified, CheckError>;
+
+pub trait Signer { fn sign(&self, request: &SignRequest<'_>) -> impl Future<Output = Result<SignedBytes, CustodyError>> + Send; }
+pub trait Broadcaster { fn broadcast(&self, verified: &Verified, lease: &LeaseHandle) -> impl Future<Output = Result<Broadcast, CustodyError>> + Send; }
 ```
 
-- The three types have only `pub(crate)` constructors and derive no `Clone`, `Copy`, `Default`,
-  `Serialize` or `Deserialize`. They cannot cross a restart.
-- `bind` refuses unless the journaled authorization's operation, attempt, kind, destination,
-  amount and outpoints or nonce equal the planned terms; its `fence` equals `lease_token`; and
-  the verified run covers its position. The `Checked` records all of these.
-- `Device::sign(self, checked: Checked)` and `Signer::sign(checked: Checked)` take it **by
-  value**. A value is used once: it cannot sign a second attempt, another withdrawal, or after a
-  lease change. Before asking the device, the session also compares `Checked`'s lease token with
-  its current one.
-- `verify_signed` consumes the `Checked`, decodes the signed bytes afresh, re-runs the rules on
-  them (D4) and checks the signatures. `Exchange::prepared` and `Broadcaster::broadcast` take
-  only a `&Verified`, whose fence is the lease token it was bound under. `Broadcaster` is defined
-  in the check crate, which depends on `fbx-custody-api`, and each backend implements it.
-- `restore` makes only a `Signed`, which is data. A resumed broadcast gets its `Verified` from
-  `verify_journaled`, which re-runs both checks on the journal's bytes against the authorization
-  from `watch`, under the current lease token and verified run.
-- The key paths the device signs with come from `Checked::origins`, derived by the check from the
-  PSBT's input paths or the reservation's sender. `Device::sign` takes no separate path.
+- The types have only `pub(crate)` constructors and derive no `Clone`, `Copy`, `Default`,
+  `Serialize` or `Deserialize`. They cannot cross a restart. Each records the lease generation it
+  was made under and is refused under another (D7).
+- `sign` is the only signing path. It keeps the `Checked`, hands the signer a borrowed
+  `SignRequest` (the unsigned bytes and the key paths the check derived), verifies what comes
+  back (D4) and returns a `Verified` only then. No caller holds both halves. The device driver
+  and the hot wallet both implement `Signer`.
+- **Two bindings.** `bind_pilot` needs the journaled `Authorization` (D7 for an inherited one).
+  `bind_test_rules` builds the binding from the journal's request terms exactly as today's
+  `terms_met` uses them, because a test-rules journal never holds an authorization (the writer
+  refuses one, exchange `ledgers.rs:2842-2843`; `watch` lists none, `:1406-1409`, `:5281-5283`;
+  the service signs without `authorize`, custody `pass.rs:2163-2198`). The manual adapter cannot
+  call it: it sits behind the check crate's `test-rules` feature, which only `fbx-custody-service`
+  enables, and CI checks that `cargo tree -e features -p fbx-custody-manual` shows it off; it also
+  needs a `HotKeys`, which only `BitcoinNode<Hot>` can produce. `verify_journaled` takes the same
+  two forms (`Binding::Pilot(&Authorization)` or `Binding::TestRules(&RequestTerms)`).
+- `bind_pilot` refuses unless the authorization's operation, attempt, kind, destination, amount
+  and outpoints or nonce equal the planned terms, and the verified run covers its position. It
+  trusts the authorization and verified run it is given: the sealed types prove the rules ran on
+  these bytes against these stated facts, not that the gate passed. Slice 18's ordering tests stay
+  the guard for that, and for "broadcast only after the preparation is verified": a `Verified`
+  alone does not permit a broadcast.
+- `Exchange::prepared` and `Broadcaster::broadcast` take only a `&Verified`, each after D7's live
+  lease check. `restore` makes only a `Signed`, which is data. A resumed broadcast gets its
+  `Verified` from `verify_journaled`, which re-runs both checks on the journal's bytes.
 
-```rust
-pub trait Signer { fn sign(&self, checked: Checked) -> impl Future<Output = Result<SignedBytes, CustodyError>> + Send; }
-pub trait Broadcaster { fn broadcast(&self, verified: &Verified) -> impl Future<Output = Result<Broadcast, CustodyError>> + Send; }
-pub trait Device { fn sign(&self, checked: Checked) -> impl Future<Output = Result<SignedBytes, DeviceError>> + Send; }
-```
+**Every fact the rules use, and where it comes from:**
+
+| Fact | Trusted source |
+| --- | --- |
+| Destination, amount, outpoints or nonce | The journaled authorization (pilot rules) or request terms (test rules) |
+| House script | Derived in the check crate from the ceremony xpub (`/0/0`) and compared with the journaled two-key `house_address`; on test rules, the hot wallet's labelled house, as today |
+| Ethereum sender and its path | The journaled binding: the house at index 0, or the sweep source's `deposit_address` index; the derived address must equal it |
+| Chain id and token | The journal's network and rail pins (1zr section 3; 1m section 1) |
+| Input keys and paths | Derived from `Keys` |
+| Input amounts | The parent transaction, from `ChainFacts`, checked by txid |
+| Tip height | `ChainFacts`; a wrong tip affects only whether a lock time is final |
 
 **Where today's `terms_met` lives after H1.** In `fbx-custody-check`'s Bitcoin rules, rewritten on
-rust-bitcoin, with D4's added checks and `sign_cancel`'s copy merged in. No backend can skip it,
-because a signer accepts only a `Checked` and only the check crate can make one.
+rust-bitcoin, with `sign_cancel`'s copy merged in. On test-rules journals it runs today's terms
+only; D4's added checks run on pilot-rules journals. No path can skip it, because signing goes only
+through `sign`.
 
 **Two node types.** `BitcoinNode<Hot>` (from `connect` and `connect_pilot`) implements `Signer`.
 `BitcoinNode<WatchOnly>` (from `connect_watch_only`) does not.
@@ -704,16 +764,17 @@ finalized block its own chain does not hold. It pauses the rail. The Ethereum cr
 `PairError` so: timeouts and unavailable answers to `Transport`, malformed answers to `Decode`,
 the rest to `Evidence`. Rules carried from 3b: Bitcoin widens `u64` losslessly; Ethereum converts
 256-bit values with checked arithmetic; a value above the journal's 2^126 bound is refused, never
-truncated. `address` takes the derivation index the adapter chose on both chains (D1), `i ≥ 1`
-for a seat; on Bitcoin the journal's `index` field stays null (1zr).
+truncated. `address(account, index: Option<u32>)`: the watch-only and Ethereum backends require
+`Some(i)`, the index the adapter chose (D1), `i ≥ 1` for a seat; `BitcoinNode<Hot>` takes `None`
+and keeps today's label allocation. On Bitcoin the journal's `index` field stays null (1zr).
 
 **H1 lands in three parts, each alone.** No other custody change merges while a part is open, and
 every open custody branch rebases onto it before its next push.
 
 | Part | Holds | Behaviour |
 | --- | --- | --- |
-| H1a | Type widening (`u128`, `Network`, `BlockRef` shapes, `Reservation`, `Holdings`, `address(account, index)`); the Ethereum crate's `fbx-custody-api` dependency, error mapping and `fixtures` feature | New shapes for `Holdings` and `balance`, nothing else |
-| H1b | `fbx-custody-check` with `Planned`, `Checked`, `Verified`; transaction building moved into `plan*` with `plan_resume`; D5's fee rules replace `replacing_rate` and `cancel_fee`; `Hot` and `WatchOnly`; `Signer` and `Device` take `Checked` | D4's checks and D5's fees are new behaviour |
+| H1a | Type widening (`u128`, `Network`, `BlockRef` shapes, `Reservation`, `Holdings`, `address(account, index)` with today's allocation for `None`); the Ethereum crate's `fbx-custody-api` dependency, error mapping and `fixtures` feature | New shapes for `Holdings` and `balance`, nothing else |
+| H1b | `fbx-custody-check` with both bindings and `sign`; transaction building moved into `plan*` with `plan_resume`; `Hot` and `WatchOnly`. **Before it merges, every existing `Pass` preparation, broadcast and restore path goes through `sign` or `verify_journaled`**, proved end to end by `a_resumed_broadcast_goes_through_the_verified_boundary` and D1's regression test | Pilot-rules journals gain D4's checks and D5's fees; test-rules journals are unchanged |
 | H1c | The `Pass` split | None |
 
 **Tests H1 may change.** In the node crate, `tests/write.rs`, `tests/plan.rs` and `tests/pilot.rs`
@@ -817,6 +878,16 @@ of every `deposit_address` and `house_address` body itself (Ethereum at the body
 Bitcoin by searching the descriptor's range) and refuses to sign a body whose address it did not
 derive (H11). A hostile adapter host can then not slip in a look-alike address.
 
+**H11's trust anchor.** Each operator machine receives the xpubs, fingerprints and Bitcoin
+descriptor parameters straight from the device at the ceremony and keeps them in an
+operator-controlled file outside any repository (`~/.config/fbx-operator/ceremony-keys.json`,
+readable only by the operator's user). The SHA-256 of that file's canonical form is written on the
+printed ceremony card, and `fbx-operator` prints it at every signing; the owner compares it with
+the card and signs nothing on a mismatch. Replacing the file needs both operators to repeat the
+device comparison and write a new card. The Bitcoin search is bounded to the journaled count plus
+20. One operator machine's refusal already blocks a forged body, since the writer needs both
+signatures.
+
 **Then the owner's eye.** The owner compares the address the device shows for its path with the
 address in the body `fbx-operator` prints (`describe`) before it signs (exchange
 `crates/fbx-operator/src/main.rs:112-113`). He compares **every character group**, as the device
@@ -841,6 +912,7 @@ checked the same way.
 | Top-up | The card: the destination is that seat's address |
 | Cancel | The card: Bitcoin pays only the house (a device may show it as change and show only the fee); Ethereum is a zero-value send from the sender to itself |
 | Bump | The same as the attempt it replaces, with a higher fee |
+| Owner wallet (`owner_wallet_added`) | Not derivable from the dedicated seed: the owner makes the body himself on the operator machine and compares every group with his own wallet app's screen |
 
 **Reason.** A hostile adapter host can show the true address on its own screen and hand the
 operators a body with another one. The device and the operator tool are the two places the host
@@ -995,18 +1067,18 @@ hidden work and this spec add. Every test fails without its slice's code.
 | --- | --- | --- |
 | 18 (building) | `the_adapter_host_reaches_the_custody_listener`, `renews_every_ten_seconds_while_the_owner_signs_for_five_minutes`, `a_lost_lease_discards_the_signature_and_nothing_is_posted_or_broadcast`, `asks_the_device_only_after_the_authorization_is_verified`, `broadcasts_only_after_the_preparation_is_verified`, `never_writes_signed_bytes_to_disk` | `refuses_to_ask_the_device_for_an_attempt_older_than_fifty_minutes` (in spec 5, prose only in the brief) |
 | H1a | — | `an_ethereum_network_name_and_chain_id_match_its_rails`, `a_nonce_reservation_round_trips_through_terms_and_signed`, `a_final_status_carries_its_outcome_and_actual_fee`, `an_amount_above_the_journal_bound_is_refused_never_truncated` |
-| H1b | — | `a_psbt_asking_for_a_non_default_sighash_is_refused_before_signing`, `an_unsigned_transaction_with_another_lock_time_or_sequence_is_refused`, `an_input_amount_is_read_from_its_checked_parent_transaction`, `a_parent_output_that_is_not_p2wpkh_of_the_derived_key_is_refused`, `a_foreign_global_xpub_is_refused`, `a_reservation_that_disagrees_with_the_unsigned_transaction_is_refused`, `a_fee_over_the_cap_is_refused_before_authorization`, `a_cancel_after_a_bump_fits_under_the_cap`, `a_p2tr_destination_is_sized_and_its_bump_relays`, `a_replacement_floor_counts_a_prepared_attempt_with_no_broadcast_record`, `checked_and_verified_cannot_be_built_outside_the_check_crate` (compile-fail), `a_checked_value_cannot_be_used_twice` (compile-fail), `a_checked_value_for_another_withdrawal_is_refused`, `a_checked_value_bound_under_an_older_fence_is_refused`, `signed_bytes_that_break_a_rule_are_refused_even_when_signatures_verify`, `a_resumed_broadcast_is_rechecked_before_it_leaves_the_host` |
+| H1b | — | `a_psbt_asking_for_a_non_default_sighash_is_refused_before_signing`, `an_unsigned_transaction_with_another_lock_time_or_sequence_is_refused`, `an_input_amount_is_read_from_its_checked_parent_transaction`, `a_parent_output_that_is_not_p2wpkh_of_the_derived_key_is_refused`, `a_foreign_global_xpub_is_refused`, `a_reservation_that_disagrees_with_the_unsigned_transaction_is_refused`, `a_fee_over_the_cap_is_refused_before_authorization`, `a_cancel_after_a_bump_fits_under_the_cap`, `a_p2tr_destination_is_sized_and_its_bump_relays`, `a_replacement_floor_counts_a_prepared_attempt_with_no_broadcast_record`, `checked_and_verified_cannot_be_built_outside_the_check_crate` (compile-fail), `a_checked_value_cannot_be_used_twice` (compile-fail), `a_checked_value_for_another_withdrawal_is_refused`, `a_checked_value_from_an_earlier_lease_generation_is_refused`, `the_pilots_service_still_signs_bumps_and_rebroadcasts_as_before`, `a_resumed_broadcast_goes_through_the_verified_boundary`, `the_manual_adapter_builds_without_the_test_rules_feature`, `a_house_script_not_derived_from_the_ceremony_xpub_is_refused`, `an_ethereum_sender_other_than_its_journaled_binding_is_refused`, `signed_bytes_that_break_a_rule_are_refused_even_when_signatures_verify`, `a_resumed_broadcast_is_rechecked_before_it_leaves_the_host` |
 | H1c | — | The service's existing suites, unchanged, through the split `Pass` |
 | H2 | — | `a_sweep_and_its_top_up_are_journaled_through_the_listener`, `a_failed_execution_is_journaled_with_its_gas`, `a_funding_stop_and_a_rail_pause_are_journaled_and_repeat_safely`, `the_reference_price_is_read_with_its_age`, `an_ethereum_completion_carries_its_gas`, `a_signed_seat_address_carries_its_index_nonce_and_both_signatures`, `watch_lists_house_operations_and_failed_executions` |
 | H3 | — | A spike record: the pinned tool, emulator image and hashes; for each of D4's eight requirements, pass or fail with the command and output; the emulator screen text per kind; the device's answer to a non-`ALL` sighash; account-1 paths |
 | H4 | `mint_stops_at_the_cap` (kept) | The branch's thirteen tests (D11) |
 | H5 | — | `an_eip1559_transaction_round_trips_through_the_codec`, `the_signing_hash_and_txid_match_anvil`, `the_recovered_sender_is_the_signing_address`, `the_exchange_writer_takes_every_transaction_the_codec_makes`, `a_raw_broadcast_goes_to_both_providers_and_a_mixed_answer_is_unknown`, `nonce_balance_code_and_fee_reads_need_both_providers` |
-| H8 | slice 18's tests, through the daemon | `one_process_holds_the_lease_and_runs_the_monitor`, `killing_a_device_session_leaves_the_monitor_running`, `a_lost_lease_ends_every_task_and_the_process_exits_to_restart`, `only_one_device_session_runs_at_a_time`, `a_client_with_another_uid_is_refused_by_the_socket`, `a_second_daemon_cannot_take_the_socket`, `every_start_pages_with_the_token_it_took`, `a_restart_resumes_the_same_terms_under_a_higher_token`, `an_inherited_authorization_older_than_45_minutes_is_not_signed`, `an_inherited_cancel_or_house_operation_resumes_at_any_age`, `a_restart_resumes_a_prepared_attempt_after_rechecking_its_signatures`, `an_inherited_send_with_no_time_is_not_resumed`, `a_bitcoin_authorization_resumes_over_exactly_its_outpoints`, `a_hung_monitor_during_a_device_session_trips_the_watchdog_and_stops_renewal`, `a_panicked_monitor_is_not_masked_by_a_renewing_session`, `a_device_session_ends_after_twenty_minutes` |
+| H8 | slice 18's tests, through the daemon | `one_process_holds_the_lease_and_runs_the_monitor`, `killing_a_device_session_leaves_the_monitor_running`, `a_lost_lease_ends_every_task_and_the_process_exits_to_restart`, `only_one_device_session_runs_at_a_time`, `a_client_with_another_uid_is_refused_by_the_socket`, `a_second_daemon_cannot_take_the_socket`, `every_start_pages_with_the_token_it_took`, `a_restart_resumes_the_same_terms_under_a_higher_token`, `an_inherited_authorization_older_than_45_minutes_is_not_signed`, `an_inherited_cancel_or_house_operation_resumes_at_any_age`, `a_restart_resumes_a_prepared_attempt_after_rechecking_its_signatures`, `an_inherited_send_with_no_time_is_not_resumed`, `a_bitcoin_authorization_resumes_over_exactly_its_outpoints`, `a_hung_monitor_during_a_device_session_trips_the_watchdog_and_stops_renewal`, `a_panicked_monitor_is_not_masked_by_a_renewing_session`, `a_device_session_ends_after_twenty_minutes`, `a_broadcast_delayed_past_a_lease_loss_is_not_sent`, `a_monitor_run_that_reports_a_fault_counts_as_completed`, `an_hour_long_outage_of_one_ethereum_provider_does_not_drop_the_lease`, `a_slow_healthy_run_during_a_device_session_keeps_the_lease` |
 | H9 | — | `a_mainnet_fee_rate_comes_from_the_node_estimate_and_an_estimator_error_refuses`, `the_device_xpub_derives_the_address_the_device_shows` |
 | H10 | — | Exchange: `watch_authorizations_carry_their_time`, `an_authorization_with_no_time_answers_null_not_zero`, `the_journal_read_says_whether_pilot_rules_hold`, `the_bindings_read_lists_every_journaled_address_with_its_account` |
-| H11 | — | Exchange: `the_operator_tool_refuses_a_binding_whose_address_it_did_not_derive`, `the_operator_tool_derives_the_ethereum_address_at_the_bodys_index` |
+| H11 | — | Exchange: `the_operator_tool_refuses_a_binding_whose_address_it_did_not_derive`, `the_operator_tool_derives_the_ethereum_address_at_the_bodys_index`, `bitcoin_house_and_seat_bindings_are_derived_within_the_bounded_range`, `a_substituted_keys_file_prints_a_hash_that_differs_from_the_card` |
 | #503 | — | Exchange: the five plants of section 3 refused by the writer, replay and the line checker, each after its valid control |
-| 19 | `refuses_an_unsigned_transaction_with_an_extra_output_or_wrong_calldata`, `a_signed_transaction_with_other_terms_or_a_fee_above_the_cap_is_refused_before_posting`, `the_recovery_signer_from_seed_words_signs_a_cancel` | `a_watch_only_wallet_with_private_keys_or_encryption_is_refused`, `a_watch_only_wallet_with_any_other_descriptor_is_refused`, `the_house_must_derive_from_the_device_descriptor`, `a_restored_wallet_hands_out_no_journaled_address`, `a_journaled_address_outside_the_descriptor_stops_the_start`, `the_automated_service_refuses_a_mainnet_or_pilot_rules_journal`, `connect_pilot_refuses_a_mainnet_journal`, `connect_pilot_still_serves_a_test_rules_journal`, `a_signature_with_a_sighash_other_than_all_is_refused_before_posting`, `the_adapter_finalizes_and_the_node_sees_no_signature_before_the_backup_gate`, `change_pays_only_the_journaled_house`, `a_seat_address_is_bound_only_after_device_display_and_two_signatures`, `a_widened_range_is_imported_with_timestamp_now`, `a_rehearsal_transaction_uses_the_network_chain_id_and_rail_token` (`tb`, `bcrt`), `signs_a_bitcoin_bump_and_cancel_on_the_device`, `the_emulator_screen_shows_destination_amount_and_fee_for_each_kind`, `a_mined_bitcoin_withdrawal_is_completed_by_the_daemon_at_six_confirmations`, `a_removed_completion_is_reopened_by_the_daemon` |
+| 19 | `refuses_an_unsigned_transaction_with_an_extra_output_or_wrong_calldata`, `a_signed_transaction_with_other_terms_or_a_fee_above_the_cap_is_refused_before_posting`, `the_recovery_signer_from_seed_words_signs_a_cancel` | `a_watch_only_wallet_with_private_keys_or_encryption_is_refused`, `a_watch_only_wallet_with_any_other_descriptor_is_refused`, `the_house_must_derive_from_the_device_descriptor`, `a_restored_wallet_hands_out_no_journaled_address`, `a_journaled_address_outside_the_descriptor_stops_the_start`, `the_automated_service_refuses_a_mainnet_or_pilot_rules_journal`, `an_old_test_rules_journal_answer_without_the_flag_still_starts`, `an_old_pilot_rules_journal_answer_without_the_flag_is_refused`, `a_malformed_journal_answer_is_refused`, `connect_pilot_refuses_a_mainnet_journal`, `connect_pilot_still_serves_a_test_rules_journal`, `a_signature_with_a_sighash_other_than_all_is_refused_before_posting`, `the_adapter_finalizes_and_the_node_sees_no_signature_before_the_backup_gate`, `change_pays_only_the_journaled_house`, `a_seat_address_is_bound_only_after_device_display_and_two_signatures`, `a_widened_range_is_imported_with_timestamp_now`, `a_rehearsal_transaction_uses_the_network_chain_id_and_rail_token` (`tb`, `bcrt`), `signs_a_bitcoin_bump_and_cancel_on_the_device`, `the_emulator_screen_shows_destination_amount_and_fee_for_each_kind`, `a_mined_bitcoin_withdrawal_is_completed_by_the_daemon_at_six_confirmations`, `a_removed_completion_is_reopened_by_the_daemon` |
 | 19b | — | `a_mined_expired_bitcoin_attempt_is_recorded_with_its_completion_in_one_call` |
 | 20 | `addresses_survive_concurrency_and_restore`, `wrong_chain_or_contract_cannot_start`, `provider_pin_matches_spec_1m`, `unsafe_token_state_stops_sends` | `two_agreeing_providers_on_the_wrong_chain_cannot_start`, `each_genesis_pin_matches_its_rebuilt_header`, `the_chain_is_checked_before_the_device_and_before_broadcast`, `the_adapter_links_no_mnemonic_parser` (the `cargo tree` check), `the_eth_rail_takes_no_deposit_address`, `account_index_zero_and_gaps_are_refused` (3b, 7d) |
 | 21 | `deposit_waits_for_finality`, `identical_transfers_keep_their_identities`, `failed_or_incomplete_receipts_do_not_advance_the_cursor`, `reorg_removes_and_recredits_deposit`, `eth_funding_requires_owner_top_level_transfer`, `internal_transfers_are_not_funding` | From 3b: `ethereum_origin_and_holdings`, `missing_history_stops_the_scan`, `balances_include_all_controlled_addresses_at_the_cut`, `block_balance_matches_transfer_log_sum`, `receipts_logs_and_balances_need_both_providers`. New: `a_balance_change_with_no_log_is_uncertain` |
@@ -1103,15 +1175,6 @@ From the specs (S) or general knowledge (G); no network was used.
 5. The writer-and-replay witness and sighash check: yes, as exchange issue #503, before G5 and
    before the first kept rehearsal journal (D4, section 4).
 
-### The overseer's answers (round 2)
-
-6. `connect_pilot` refuses only mainnet; the service binary refuses pilot-rules journals (D1).
-7. `Checked` is sealed in the check crate, bound to the authorization, the lease token and the
-   verified position, consumed by value; `Verified` gates `prepared` and broadcast (D8).
-8. `fbx-operator` derives binding addresses itself (H11), and the owner compares every group
-   (D13).
-9. Fees are sized from the real outputs (D5). Monitor progress is its own liveness signal (D7).
-
 ### Still open, for the overseer
 
 None.
@@ -1176,20 +1239,23 @@ None.
 
 | Question | Answer |
 | --- | --- |
-| Does the check run before or after `authorize`? | Both: the full rule check (`check_planned`) before, so nothing is stranded; `bind` after, against the journaled authorization; `verify_signed` after the device (D4, D8) |
+| Does the check run before or after `authorize`? | Both: `check_planned` before, so nothing is stranded; `bind_pilot` after, against the journaled authorization; `sign` verifies after the device (D4, D8) |
 | How is an inherited Bitcoin authorization re-signed? | `plan_resume`, funded over exactly the authorized outpoints with `add_inputs` false; never `plan` (D7, D8) |
 | Where do bump and cancel PSBTs get parent transactions and key paths? | The adapter inserts them for every PSBT: parents from `gettransaction`, checked by txid; paths from its own derivation; an output path only for the house (D1) |
 | Who chooses a Bitcoin seat's index? | The adapter, from H10's bindings read; it passes the index to `address(account, index)`; the journal's Bitcoin `index` stays null (D1, D8) |
 | Which timestamp widens the descriptor's range? | `"now"`. The original birth timestamp is only for a restore that imports before the initial sync passes the birth block (D1) |
 | What do `plan_bump` and `plan_cancel` know about earlier fees? | They take the prepared attempts (`replaces: &[Signed]`); the floor is the highest prepared fee, broadcast record or not (D5) |
-| Which key path does the device sign with? | The one inside `Checked`, derived by the check; `Device::sign` takes no path argument (D4, D8) |
+| Which key path does the device sign with? | The one in the `SignRequest`, derived by the check; the device driver takes no path argument (D4, D8) |
 | Can a `Checked` or `Verified` be built, cloned or saved? | No: crate-private constructors, no `Clone` or serde, consumed by value; a restart re-runs both checks (D8) |
 | Does a device session keep the daemon "alive"? | No. Only a completed monitor run feeds the watchdog and allows renewal (D7) |
+| How does the automated service sign on a test-rules journal? | Through `bind_test_rules` and `sign`, exactly as today's terms; no authorization exists there (D1, D8) |
+| What if `GET journal` has no `pilot_rules`? | Decide from `deposit_day` in the limits; refuse if that cannot decide; never read absence as false (D1) |
+| What is a completed monitor run? | One that returns within its 50 s deadline, whatever its verdict (D7) |
 
 ## 10. Review round 1: findings and answers
 
 Codex (`codex-spec-r1.txt`) and Opus (`opus-spec-r1.md`), both REWORK. Each finding was checked
-against the code before it was answered. Draft 3 later split `check_unsigned` into `check_planned` and `bind`
+against the code before it was answered. Later drafts split `check_unsigned` into `check_planned`, the bindings and `sign`
 (round 2, below).
 
 | Finding | Answer |
@@ -1258,3 +1324,27 @@ findings closed if built as written. Each new finding was checked against the co
 | Opus P3-16: the reason against Ledger was wrong; the relay fee default; the owner's child-spend rule | Fixed in owner decision 1, D5 (1 sat/vB kept as a deliberate choice, labelled general knowledge) and D5's owner rule |
 | Opus section 3 and Codex: the writer's witness and sighash check | Adopted as exchange issue #503, a prerequisite of the first kept rehearsal journal and of mainnet funding (D4, section 4) |
 | Opus section 1f: plan at the ceiling while it covers two base-fee rises | Not adopted: optional, and one rule is simpler for the pilot (D5) |
+
+### Round 3
+
+Codex (`codex-spec-r3.txt`) and Opus (`opus-spec-r3.md`), both REWORK, narrowly; Opus found no P1.
+Each finding was checked against the code first.
+
+| Finding | Answer |
+| --- | --- |
+| Codex 1: the backend supplied the house script | Fixed in D8: derived from the ceremony xpub and compared with the journaled house; the trusted-source table covers the Ethereum sender, chain id, token and nonce; `ChainFacts` keeps only parents and the tip |
+| Codex 2: signing consumed the value verification needs | Fixed in D8: one `sign` function keeps the `Checked` and returns `Verified` |
+| Codex 3: inherited authorizations could not bind; a kept `Verified` could broadcast after lease loss | Fixed in D7 and D8: the inherited fence is recorded, liveness comes from the current `watch` and verified run; live lease checks before `prepared` and before the node broadcast; lease generations invalidate old values; the residual window is stated |
+| Codex 4: an old `GET journal` could read as "not pilot rules" | Fixed in D1 as decided: the flag when present, else `deposit_day`, else refuse; three old-answer tests in row 19 |
+| Codex 5: H11 had no trust anchor | Fixed in D13: the operator-controlled file, received from the device, its hash on the card and printed at every signing, a two-operator replacement; tests in row H11 |
+| Codex 6: H1b could leave old `Pass` paths | Fixed in D8: H1b migrates every preparation, broadcast and restore path before it merges; H1a keeps today's allocation for `None` |
+| Codex note: the table is not the rule; a slow run could stop renewal | Fixed in D5 (both replacement rules on actual sizes and fees) and D7 (the 50 s deadline, 180 s margin, chunked scans, first-run allowance) |
+| Opus P2-1: H1b stops the live pilot's withdrawals | Fixed in D1 and D8: the invariant and its regression test; `bind_test_rules` behind a feature the manual crate cannot enable; test-rules journals keep `FEE_RATE` and today's bump cadence |
+| Opus P2-2: no rule when the exchange predates H10 | Fixed in D1, as Codex 4 |
+| Opus P2-3: "completed monitor run" undefined | Fixed in D7: completed means returned within the deadline, whatever the verdict; tests for a provider outage and a slow run |
+| Opus P3-1: house script from the node; Ethereum sender from the plan | Fixed in D8's trusted-source table |
+| Opus P3-2: `bind` trusts what it is told | Stated in D8; slice 18's ordering tests stay the guard |
+| Opus P3-3: a `Verified` alone does not permit a broadcast | Stated in D8, with slice 18's test as the guard; no new type |
+| Opus P3-4: where H11's xpubs live | Fixed in D13 |
+| Opus P3-5: owner wallets are not derivable | Fixed in D13's table |
+| Opus P3-6: what the 20-minute limit covers | Fixed in D7: it bounds waiting for the device, not a `prepared` call in flight |
