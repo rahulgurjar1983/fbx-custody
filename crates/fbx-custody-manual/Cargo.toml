@@ -13,13 +13,14 @@ workspace = true
 path = "src/session.rs"
 
 [features]
-test-util = []
+test-util = ["fbx-custody-node/test-util", "dep:url"]
 
 [dependencies]
 fbx-custody-api = { path = "../fbx-custody-api" }
 fbx-custody-node = { path = "../fbx-custody-node" }
 fbx-custody-service = { path = "../fbx-custody-service" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+url = { version = "2", optional = true }
 
 [dev-dependencies]
 fbx-custody-manual = { path = ".", features = ["test-util"] }

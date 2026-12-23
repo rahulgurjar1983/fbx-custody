@@ -1009,7 +1009,9 @@ impl Recorded {
 
 /// One journaled attempt of a withdrawal: its `withdrawal_prepared` fields, whether it was
 /// `sent`, and its broadcast results in journal order.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Its `Debug` leaves out the journal's bytes.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Attempt {
     /// Its number within the withdrawal.
     pub attempt: u32,
@@ -1027,6 +1029,20 @@ pub struct Attempt {
     pub sent: bool,
     /// Its broadcast results, oldest first.
     pub broadcasts: Vec<Recorded>,
+}
+
+impl fmt::Debug for Attempt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Attempt")
+            .field("attempt", &self.attempt)
+            .field("kind", &self.kind)
+            .field("txid", &self.txid)
+            .field("network_fee", &self.network_fee)
+            .field("change", &self.change)
+            .field("sent", &self.sent)
+            .field("broadcasts", &self.broadcasts)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Attempt {

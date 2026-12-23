@@ -189,15 +189,22 @@ listed, refuses the operator leaf and a client leaf of the server CA.
 
 `fbx-custody-manual` holds the custody lease while the owner signs on a device: a renewal every
 10 s of its clock from the grant, whatever the device or the terminal is doing, and any renewal
-refused, failed, late or with another token ends the session with every signature not yet
-journaled dropped. It asks the device only once its `attempt_authorized` is inside the verified
-run and at most 50 minutes after it, checks the signed bytes against the authorized terms, posts
-them with `prepared`, and broadcasts only the journal's bytes once the preparation is inside the
-verified run. It writes no file and prints no signature. `fbx-custody-manual reach` takes the
-lease over mutual TLS and prints `rail_state` and `verified_run`: run on the owner's host against
-the pilot's listener, it is the route's proof. The only signer in this slice is a device emulator
-over our node's wallet, in a debug build with the feature `test-util`; the hardware signer is
-slice 19.
+refused, failed, late, after the lease's deadline or with another token ends the session with
+every signature not yet journaled dropped. Our node plans the transaction (the authorized coins,
+the payment, the change to the house, the fee from the coins' values at most the cap). The device
+is asked to sign that plan only once its `attempt_authorized` is inside the verified run and at
+most 50 minutes after it, with the rail not paused; its answer is taken only if it is the planned
+transaction itself (the same id, so the same inputs, sequences, outputs and lock time), every
+input a house P2WPKH coin with a valid low-S `SIGHASH_ALL` signature, and what is posted is the
+transaction's own serialisation with the plan's fee. The wait for the checkpoint ends at 50
+minutes, the device at the authorization's 60, and the post has its own bound: a post with no
+answer in time, any answer but a 200 or a 4xx, or a 200 that does not decode is reported as
+unknown, never as not posted. Only the journal's bytes are broadcast, once the
+preparation is inside the verified run, and a node's refusal is journaled with a fixed reason. It writes no file and prints no
+signature. `fbx-custody-manual reach` reads the journal, the rail's state and the verified run
+over mutual TLS, takes no lease, prints one line and exits: run on the owner's host against the
+pilot's listener, it is the route's proof. The only signer in this slice is a device emulator over
+our node's wallet, in a debug build with the feature `test-util`; the hardware signer is slice 19.
 
 - Verify: `eval "$(check/exchange.sh)"` and `eval "$(check/bitcoind.sh)"`, then `cargo test -p
   fbx-custody-manual --locked > test.log 2>&1 && python3 check/test_inventory.py test.log

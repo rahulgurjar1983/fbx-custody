@@ -1,7 +1,10 @@
-//! The FBX manual-signing adapter (spec 5; fbx-exchange plan 1zs sections 2.2 to 2.4): one
-//! long-running process that holds the custody lease while the owner signs on a device, asks the
-//! device only once the authorization is inside the verified run, and broadcasts only the
-//! journal's bytes once their preparation is inside it.
+//! The FBX manual-signing adapter (spec 5; fbx-exchange plan 1zs sections 2.2 to 2.4).
+//!
+//! One process holds the custody lease while the owner signs on a device. Our node plans and
+//! checks the transaction; the device is asked to sign that plan only once its authorization is
+//! inside the verified run; its answer is taken only if it is that very transaction signed with
+//! `SIGHASH_ALL`; and only the journal's bytes are broadcast, once their preparation is inside
+//! the verified run.
 //!
 //! It writes no file. A signature lives in its memory from the device's answer to the `prepared`
 //! call, and is dropped there; what it broadcasts it reads back from the journal.
@@ -9,10 +12,13 @@
 use std::fmt;
 use std::time::Duration;
 
-use fbx_custody_api::{Broadcast, CustodyWrite, Outpoint, Reserved, Signed, Status, Terms};
+use fbx_custody_api::{
+    Address, AttemptKind, Broadcast, CustodyError, CustodyWrite, Outpoint, Signed, Status, Terms,
+};
+use fbx_custody_node::{BitcoinNode, Planned};
 use fbx_custody_service::{
-    Attempt, CallError, Clock, Exchange, FIRST_CALL_BOUND, Fenced, Gate, Holder, Learned, Lease,
-    RailState, Renewal, Verdict, VerifiedRun, Watch, Withdrawal, WithdrawalState,
+    Attempt, CallError, Clock, Exchange, FIRST_CALL_BOUND, Fenced, Gate, Learned, Lease, RailState,
+    Renewal, Verdict, VerifiedRun, Watch, Withdrawal, WithdrawalState,
 };
 use tokio::sync::watch;
 
@@ -23,25 +29,119 @@ pub const RENEW_EVERY: Duration = Duration::from_secs(10);
 /// How often the verified run is read while an act waits for it.
 pub const GATE_EVERY: Duration = Duration::from_secs(5);
 
-/// The oldest authorization the device is asked to sign: the writer takes no preparation of a
-/// send more than 60 minutes after its authorization (plan 1zs section 2.4, R1), and the owner
-/// keeps 10 of them.
+/// The oldest authorization the device is asked to sign (the slice's brief): the owner keeps
+/// the last 10 minutes of [`AUTHORIZATION_LIFETIME`] to read the device.
 pub const DEVICE_AGE_MAX: Duration = Duration::from_mins(50);
 
-const LEASE: Duration = FIRST_CALL_BOUND;
+/// How long after its authorization the writer takes a send's preparation: fbx-exchange's
+/// `fbx_budget::UNPREPARED_MAX` (plan 1zs section 2.4, R1). The signing step ends at it.
+pub const AUTHORIZATION_LIFETIME: Duration = Duration::from_hours(1);
 
-/// A signing device: it signs exactly `terms`, with a network fee at most `fee_cap`, and gives the
-/// signed bytes to the adapter's memory. It never broadcasts.
+/// A signing device: it signs the PSBT our node planned and gives the signed transaction, hex,
+/// to the adapter's memory. It never broadcasts.
 pub trait Device: Send + Sync {
-    /// Signs `terms`.
+    /// Signs `planned`'s PSBT.
     ///
     /// # Errors
-    /// The device refused or could not sign, in its words.
-    fn sign(
+    /// The device refused or could not sign. Its words are never shown.
+    fn sign(&self, planned: &Planned) -> impl Future<Output = Result<String, String>> + Send;
+}
+
+/// Our node, as the adapter uses it.
+///
+/// It chooses and locks the coins, plans and checks the transaction the device signs, checks the
+/// device's answer against that plan, reads journaled bytes back, and broadcasts them.
+pub trait Node: Send + Sync {
+    /// Chooses and locks the coins of a send; signs nothing.
+    ///
+    /// # Errors
+    /// The node's error.
+    fn plan(
+        &self,
+        withdrawal: &str,
+        attempt: u32,
+        to: &Address,
+        amount: u64,
+        live: &[Outpoint],
+    ) -> impl Future<Output = Result<Terms, CustodyError>> + Send;
+
+    /// Funds and checks a send of exactly `terms`, unsigned.
+    ///
+    /// # Errors
+    /// A term not met, a fee above `fee_cap`, or the node's error.
+    fn planned(
         &self,
         terms: &Terms,
         fee_cap: u64,
-    ) -> impl Future<Output = Result<Signed, String>> + Send;
+    ) -> impl Future<Output = Result<Planned, CustodyError>> + Send;
+
+    /// The device's answer as the attempt `planned` names, only if it is that plan.
+    ///
+    /// # Errors
+    /// Any difference from the plan, or a signature that is not `SIGHASH_ALL`.
+    fn signed_as_planned(&self, planned: &Planned, hex: &str) -> Result<Signed, CustodyError>;
+
+    /// A journaled attempt as a [`Signed`].
+    ///
+    /// # Errors
+    /// The bytes are not one transaction of the network.
+    fn restore(&self, id: u64, attempt: &Attempt) -> Result<Signed, CustodyError>;
+
+    /// Hands journaled bytes to the network.
+    ///
+    /// # Errors
+    /// The node's error.
+    fn broadcast(
+        &self,
+        signed: &Signed,
+    ) -> impl Future<Output = Result<Broadcast, CustodyError>> + Send;
+
+    /// Where a signed attempt stands.
+    ///
+    /// # Errors
+    /// The node's error.
+    fn status(&self, signed: &Signed) -> impl Future<Output = Result<Status, CustodyError>> + Send;
+}
+
+impl Node for BitcoinNode {
+    async fn plan(
+        &self,
+        withdrawal: &str,
+        attempt: u32,
+        to: &Address,
+        amount: u64,
+        live: &[Outpoint],
+    ) -> Result<Terms, CustodyError> {
+        CustodyWrite::plan(self, withdrawal, attempt, to, amount, live).await
+    }
+
+    async fn planned(&self, terms: &Terms, fee_cap: u64) -> Result<Planned, CustodyError> {
+        Self::planned(self, terms, fee_cap).await
+    }
+
+    fn signed_as_planned(&self, planned: &Planned, hex: &str) -> Result<Signed, CustodyError> {
+        Self::signed_as_planned(self, planned, hex)
+    }
+
+    fn restore(&self, id: u64, attempt: &Attempt) -> Result<Signed, CustodyError> {
+        CustodyWrite::restore(
+            self,
+            &id.to_string(),
+            attempt.attempt,
+            attempt.kind,
+            &attempt.tx,
+            attempt.network_fee,
+            attempt.change,
+        )
+    }
+
+    async fn broadcast(&self, signed: &Signed) -> Result<Broadcast, CustodyError> {
+        CustodyWrite::broadcast(self, signed).await
+    }
+
+    async fn status(&self, signed: &Signed) -> Result<Status, CustodyError> {
+        CustodyWrite::status(self, signed).await
+    }
 }
 
 /// How a session ended.
@@ -74,23 +174,57 @@ impl fmt::Display for Ended {
     }
 }
 
-/// What the adapter's host reached over mutual TLS (plan 1zs slice 4, the acceptance step).
+/// What the adapter's host read from the custody listener over mutual TLS, holding no lease
+/// (plan 1zs slice 4, the acceptance step).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reached {
-    /// The holder the lease was granted to.
-    pub holder: Holder,
-    /// Its token.
-    pub token: i64,
+    /// The launch hash of the journal served.
+    pub launch: String,
     /// The rail's state.
     pub rail: RailState,
-    /// The verified run, of the generation noted.
+    /// The verified run.
     pub verified: VerifiedRun,
 }
 
-struct Started {
-    token: i64,
-    gate: Gate,
-    rail: RailState,
+/// The acceptance step: reads `journal`, `rail_state` and `verified_run` over mutual TLS. It
+/// takes no lease, so a holder renewing on the listener is not disturbed.
+///
+/// # Errors
+/// The journal is another, the rail is not one of its rails, or a read failed.
+pub async fn reach(exchange: &Exchange, rail: &str, journal: &str) -> Result<Reached, Ended> {
+    let launch = served(exchange, rail, journal).await?;
+    let state = exchange
+        .rail_state(rail, FIRST_CALL_BOUND)
+        .await
+        .map_err(|e| Ended::Refused(format!("rail_state: {e}")))?;
+    let verified = exchange
+        .verified_run(FIRST_CALL_BOUND)
+        .await
+        .map_err(|e| Ended::Refused(format!("verified_run: {e}")))?;
+    Ok(Reached {
+        launch,
+        rail: state,
+        verified,
+    })
+}
+
+async fn served(exchange: &Exchange, rail: &str, journal: &str) -> Result<String, Ended> {
+    let served = exchange
+        .journal(FIRST_CALL_BOUND)
+        .await
+        .map_err(|e| Ended::Refused(format!("journal: {e}")))?;
+    if served.launch != journal {
+        return Err(Ended::Refused(format!(
+            "FBX_CUSTODY_JOURNAL: the exchange serves the journal launched as {}, not {journal}",
+            served.launch
+        )));
+    }
+    if !served.rails.iter().any(|r| r.rail == rail) {
+        return Err(Ended::Refused(format!(
+            "FBX_CUSTODY_RAIL: {rail:?} is not one of the journal's rails"
+        )));
+    }
+    Ok(served.launch)
 }
 
 fn lost_text(renewal: &Renewal) -> String {
@@ -103,87 +237,6 @@ fn lost_text(renewal: &Renewal) -> String {
     }
 }
 
-/// Checks the journal, takes the lease (standing by while another holder has it), reads the
-/// rail's state and notes the verified run's generation.
-async fn start<C: Clock>(
-    exchange: &Exchange,
-    lease: &mut Lease<C>,
-    rail: &str,
-    journal: &str,
-) -> Result<Started, Ended> {
-    let served = exchange
-        .journal(lease.bound())
-        .await
-        .map_err(|e| Ended::Refused(format!("journal: {e}")))?;
-    if served.launch != journal {
-        return Err(Ended::Refused(format!(
-            "FBX_CUSTODY_JOURNAL: the exchange serves the journal launched as {}, not {journal}",
-            served.launch
-        )));
-    }
-    let token = loop {
-        match lease.renew(exchange).await {
-            Renewal::Taken { token, .. } => break token,
-            Renewal::Standby => {
-                let at = lease.now().saturating_add(RENEW_EVERY);
-                lease.until(at).await;
-            }
-            other => return Err(Ended::Refused(format!("lease: {}", lost_text(&other)))),
-        }
-    };
-    let state = exchange
-        .rail_state(rail, lease.bound())
-        .await
-        .map_err(|e| Ended::Refused(format!("rail_state: {e}")))?;
-    let mut gate = Gate::new();
-    match gate.check_all(exchange, &[], lease.bound()).await {
-        Ok(Verdict::NewGeneration) => {}
-        Ok(Verdict::NoVerifiedRun) => {
-            return Err(Ended::Refused(
-                "verified_run: there is no verified run (503 backup)".to_owned(),
-            ));
-        }
-        Ok(other) => {
-            return Err(Ended::Refused(format!(
-                "verified_run: {other:?} before a generation was noted"
-            )));
-        }
-        Err(e) => return Err(Ended::Refused(format!("verified_run: {e}"))),
-    }
-    Ok(Started {
-        token,
-        gate,
-        rail: state,
-    })
-}
-
-/// The acceptance step: takes the lease over mutual TLS as a new holder, and reads `rail_state`
-/// and `verified_run`.
-///
-/// # Errors
-/// The journal is another, the lease or a read failed, or there is no verified run.
-pub async fn reach<C: Clock>(
-    exchange: &Exchange,
-    lease: &mut Lease<C>,
-    rail: &str,
-    journal: &str,
-) -> Result<Reached, Ended> {
-    let started = start(exchange, lease, rail, journal).await?;
-    let verified = exchange
-        .verified_run(lease.bound())
-        .await
-        .map_err(|e| Ended::Refused(format!("verified_run: {e}")))?;
-    if started.gate.noted() != Some(verified.generation) {
-        return Err(Ended::NewGeneration);
-    }
-    Ok(Reached {
-        holder: lease.holder(),
-        token: started.token,
-        rail: started.rail,
-        verified,
-    })
-}
-
 /// Aborts the renewal task when the session ends, however it ends.
 struct Keeper(tokio::task::JoinHandle<()>);
 
@@ -193,30 +246,45 @@ impl Drop for Keeper {
     }
 }
 
-/// The renewal task: the lease's only renewer, every [`RENEW_EVERY`] from the last renewal,
-/// whatever the session is doing. Any answer but `token` drops the lease and says why.
+/// The renewal task: the lease's only renewer, whatever the session is doing.
+///
+/// It renews [`RENEW_EVERY`] after the clock read before the last renewal was sent (`sent_at`, the
+/// grant's first). A lease whose deadline passed before its renewal, or any answer but `token`,
+/// drops the lease and says why.
+///
+/// A renewal answering another token is published into the lease's shared state before this
+/// task drops it; no fenced call can carry that token, because `Run::fenced` sends only the
+/// token pinned at the grant and only while the shared state holds exactly that token.
 fn keep<C: Clock + Clone + 'static>(
     mut lease: Lease<C>,
     exchange: Exchange,
     token: i64,
+    sent_at: Duration,
 ) -> (watch::Receiver<Option<String>>, Keeper) {
     let (lost, seen) = watch::channel(None);
     let task = tokio::spawn(async move {
+        let mut sent_at = sent_at;
         loop {
+            lease.until(sent_at.saturating_add(RENEW_EVERY)).await;
             let Some(held) = lease.holding() else {
-                lost.send_replace(Some("the lease's deadline passed".to_owned()));
+                lease.drop_lease();
+                lost.send_replace(Some(
+                    "the lease's deadline passed before its renewal".to_owned(),
+                ));
                 return;
             };
-            lease
-                .until(
-                    held.deadline
-                        .saturating_sub(LEASE.saturating_sub(RENEW_EVERY)),
-                )
-                .await;
+            sent_at = lease.now();
             let renewal = lease.renew(&exchange).await;
             if renewal != (Renewal::Taken { token, new: false }) {
                 lease.drop_lease();
                 lost.send_replace(Some(lost_text(&renewal)));
+                return;
+            }
+            if lease.now() >= held.deadline {
+                lease.drop_lease();
+                lost.send_replace(Some(
+                    "the renewal's answer came after the lease's previous deadline".to_owned(),
+                ));
                 return;
             }
         }
@@ -231,18 +299,30 @@ async fn lost(seen: &mut watch::Receiver<Option<String>>) -> String {
     }
 }
 
+/// `work`, unless the lease is lost first.
+async fn unless_lost<T>(
+    seen: &mut watch::Receiver<Option<String>>,
+    work: impl Future<Output = T>,
+) -> Result<T, Ended> {
+    tokio::select! {
+        biased;
+        why = lost(seen) => Err(Ended::LeaseLost(why)),
+        out = work => Ok(out),
+    }
+}
+
 /// One owner's session over one withdrawal (spec 5, "The gates, in order").
-pub struct Session<C, B, D> {
+pub struct Session<C, N, D> {
     exchange: Exchange,
     lease: Lease<C>,
     rail: String,
     journal: String,
-    backend: B,
+    node: N,
     device: D,
     fee_cap: u64,
 }
 
-impl<C, B, D> fmt::Debug for Session<C, B, D> {
+impl<C, N, D> fmt::Debug for Session<C, N, D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Session")
             .field("rail", &self.rail)
@@ -252,21 +332,21 @@ impl<C, B, D> fmt::Debug for Session<C, B, D> {
     }
 }
 
-impl<C, B, D> Session<C, B, D>
+impl<C, N, D> Session<C, N, D>
 where
     C: Clock + Clone + 'static,
-    B: CustodyWrite + Sync,
+    N: Node,
     D: Device,
 {
     /// A session as `lease`'s holder, on `rail` of the journal launched as `journal`, with our
-    /// node `backend` and the signing `device`, paying the network at most `fee_cap`.
+    /// `node` and the signing `device`, paying the network at most `fee_cap`.
     #[must_use]
     pub fn new(
         exchange: Exchange,
         lease: Lease<C>,
         rail: &str,
         journal: &str,
-        backend: B,
+        node: N,
         device: D,
         fee_cap: u64,
     ) -> Self {
@@ -275,7 +355,7 @@ where
             lease,
             rail: rail.to_owned(),
             journal: journal.to_owned(),
-            backend,
+            node,
             device,
             fee_cap,
         }
@@ -284,34 +364,35 @@ where
     /// Takes withdrawal `id` from its request, or from a preparation an earlier holder journaled,
     /// to the broadcast of the journal's bytes, through the gates of spec 5.
     pub async fn withdraw(mut self, id: u64) -> Ended {
-        let started = match start(&self.exchange, &mut self.lease, &self.rail, &self.journal).await
-        {
-            Ok(started) => started,
-            Err(ended) => return ended,
-        };
-        if !started.rail.paused.is_empty() || started.rail.closing {
-            return Ended::Refused(format!(
-                "{} is paused ({}) or closing ({}): nothing is authorized",
-                self.rail,
-                started.rail.paused.join(", "),
-                started.rail.closing
-            ));
+        if let Err(ended) = served(&self.exchange, &self.rail, &self.journal).await {
+            return ended;
         }
-        let (seen, _keeper) = keep(self.lease.clone(), self.exchange.clone(), started.token);
+        let (token, sent_at) = loop {
+            let sent_at = self.lease.now();
+            match self.lease.renew(&self.exchange).await {
+                Renewal::Taken { token, .. } => break (token, sent_at),
+                Renewal::Standby => {
+                    let at = self.lease.now().saturating_add(RENEW_EVERY);
+                    self.lease.until(at).await;
+                }
+                other => return Ended::Refused(format!("lease: {}", lost_text(&other))),
+            }
+        };
+        let (seen, _keeper) = keep(self.lease.clone(), self.exchange.clone(), token, sent_at);
         let mut run = Run {
             session: &self,
-            token: started.token,
-            gate: started.gate,
+            token,
+            gate: Gate::new(),
             seen,
         };
-        match run.withdrawal(id).await {
+        match run.start_then(id).await {
             Ok(ended) | Err(ended) => ended,
         }
     }
 }
 
-struct Run<'s, C, B, D> {
-    session: &'s Session<C, B, D>,
+struct Run<'s, C, N, D> {
+    session: &'s Session<C, N, D>,
     token: i64,
     gate: Gate,
     seen: watch::Receiver<Option<String>>,
@@ -328,18 +409,25 @@ fn refused(what: &str, error: &CallError) -> Ended {
     }
 }
 
-impl<C, B, D> Run<'_, C, B, D>
+fn detail(error: &CustodyError) -> String {
+    match error {
+        CustodyError::Decode { detail, .. } => detail.clone(),
+        _ => "the node could not check it".to_owned(),
+    }
+}
+
+impl<C, N, D> Run<'_, C, N, D>
 where
     C: Clock + Clone + 'static,
-    B: CustodyWrite + Sync,
+    N: Node,
     D: Device,
 {
     fn bound(&self) -> Duration {
         self.session.lease.bound()
     }
 
-    /// The fence of a call sent now: the token pinned at the start, while the lease holds it and
-    /// no renewal has said otherwise.
+    /// The fence of a call sent now: the token pinned at the grant, while the lease holds exactly
+    /// that token and no renewal has said otherwise.
     fn fenced(&self) -> Result<Fenced, Ended> {
         if let Some(why) = self.seen.borrow().clone() {
             return Err(Ended::LeaseLost(why));
@@ -354,22 +442,63 @@ where
     }
 
     fn journaled(&self, attempt: &Attempt, id: u64) -> Result<Signed, Ended> {
-        self.session
-            .backend
-            .restore(
-                &id.to_string(),
-                attempt.attempt,
-                attempt.kind,
-                &attempt.tx,
-                attempt.network_fee,
-                attempt.change,
-            )
-            .map_err(|_e| {
-                Ended::Refused(format!(
-                    "withdrawal {id}: the journal's attempt {} does not decode as a transaction of the rail",
-                    attempt.attempt
-                ))
-            })
+        self.session.node.restore(id, attempt).map_err(|_e| {
+            Ended::Refused(format!(
+                "withdrawal {id}: the journal's attempt {} does not decode as a transaction of the rail",
+                attempt.attempt
+            ))
+        })
+    }
+
+    /// The rail's state, read now while the lease holds: a paused or closing rail is refused,
+    /// saying what stands at this stage (`standing`).
+    async fn rail_open(&mut self, standing: &str) -> Result<(), Ended> {
+        let session = self.session;
+        let state = unless_lost(
+            &mut self.seen,
+            session
+                .exchange
+                .rail_state(&session.rail, session.lease.bound()),
+        )
+        .await?
+        .map_err(|e| Ended::Refused(format!("rail_state: {e}")))?;
+        if !state.paused.is_empty() || state.closing {
+            return Err(Ended::Refused(format!(
+                "{} is paused ({}) or closing ({}): {standing}",
+                session.rail,
+                state.paused.join(", "),
+                state.closing
+            )));
+        }
+        Ok(())
+    }
+
+    /// Gate 1's reads under the lease, each raced against its loss, then the withdrawal.
+    async fn start_then(&mut self, id: u64) -> Result<Ended, Ended> {
+        self.rail_open("nothing is authorized, signed or posted")
+            .await?;
+        let session = self.session;
+        let noted = unless_lost(
+            &mut self.seen,
+            self.gate
+                .check_all(&session.exchange, &[], session.lease.bound()),
+        )
+        .await?;
+        match noted {
+            Ok(Verdict::NewGeneration) => {}
+            Ok(Verdict::NoVerifiedRun) => {
+                return Err(Ended::Refused(
+                    "verified_run: there is no verified run (503 backup)".to_owned(),
+                ));
+            }
+            Ok(other) => {
+                return Err(Ended::Refused(format!(
+                    "verified_run: {other:?} before a generation was noted"
+                )));
+            }
+            Err(e) => return Err(Ended::Refused(format!("verified_run: {e}"))),
+        }
+        self.withdrawal(id).await
     }
 
     async fn withdrawal(&mut self, id: u64) -> Result<Ended, Ended> {
@@ -388,6 +517,12 @@ where
             .watch(rail, self.bound())
             .await
             .map_err(|e| refused("watch", &e))?;
+        if !watch.pilot_rules {
+            return Err(Ended::Refused(
+                "the journal does not run the pilot rules: the adapter cannot see its authorizations"
+                    .to_owned(),
+            ));
+        }
         let authorized_before = watch
             .withdrawals
             .iter()
@@ -405,6 +540,21 @@ where
             (state, _) => Err(Ended::Refused(format!(
                 "withdrawal {id} is {state:?}: the adapter takes a request or an unbroadcast preparation only"
             ))),
+        }
+    }
+
+    /// Waits until `learned` is inside the verified run, but not past `deadline`.
+    async fn inside_by(
+        &mut self,
+        learned: &Learned,
+        deadline: Duration,
+        past: Ended,
+    ) -> Result<(), Ended> {
+        let session = self.session;
+        tokio::select! {
+            biased;
+            () = session.lease.until(deadline) => Err(past),
+            inside = self.inside(learned) => inside,
         }
     }
 
@@ -426,13 +576,21 @@ where
             }
         }
         let terms = session
-            .backend
+            .node
             .plan(&id.to_string(), 1, &withdrawal.to, withdrawal.amount, &live)
             .await
             .map_err(|e| Ended::Refused(format!("withdrawal {id}: plan: {e}")))?;
+        let planned = session
+            .node
+            .planned(&terms, session.fee_cap)
+            .await
+            .map_err(|e| {
+                Ended::Refused(format!("withdrawal {id}: our node's plan is refused: {e}"))
+            })?;
         let fenced = self.fenced()?;
         let tag = self.gate.noted();
         let authorized_at = session.lease.now();
+        let deadline = authorized_at.saturating_add(AUTHORIZATION_LIFETIME);
         let authorized = session
             .exchange
             .authorize(fenced, id, &terms, self.bound())
@@ -444,36 +602,90 @@ where
                 authorized.fence, self.token
             )));
         }
-        self.inside(&Gate::learned(authorized.written.position, tag))
+        let ask_by = authorized_at.saturating_add(DEVICE_AGE_MAX);
+        self.inside_by(
+            &Gate::learned(authorized.written.position, tag),
+            ask_by,
+            too_old(id),
+        )
+        .await?;
+        let (learned, txid) = self
+            .signed_and_posted(id, &planned, ask_by, deadline)
             .await?;
-        if session.lease.now().saturating_sub(authorized_at) > DEVICE_AGE_MAX {
-            return Err(Ended::Refused(format!(
-                "withdrawal {id}: the authorization is over 50 minutes old: the device is not asked, and the way on is a cancel"
-            )));
+        self.broadcast(id, terms.attempt, learned, &txid).await
+    }
+
+    /// Gates 7 to 9: the rail again, the age just before the device is asked (not past
+    /// `ask_by`), the device raced against the lease's loss and `deadline`, the check and the post.
+    async fn signed_and_posted(
+        &mut self,
+        id: u64,
+        planned: &Planned,
+        ask_by: Duration,
+        deadline: Duration,
+    ) -> Result<(Learned, String), Ended> {
+        let session = self.session;
+        self.rail_open(&format!(
+            "withdrawal {id} is authorized and nothing is signed or prepared"
+        ))
+        .await?;
+        if session.lease.now() > ask_by {
+            return Err(too_old(id));
         }
         self.fenced()?;
-        let signed = tokio::select! {
+        let answer = tokio::select! {
             biased;
             why = lost(&mut self.seen) => return Err(Ended::LeaseLost(why)),
-            signed = session.device.sign(&terms, session.fee_cap) => signed,
+            () = session.lease.until(deadline) => return Err(past_lifetime(&session.rail)),
+            answer = session.device.sign(planned) => answer,
         };
-        let signed = signed.map_err(|e| Ended::Refused(format!("the device: {e}")))?;
+        let hex = answer.map_err(|_e| {
+            Ended::Refused(format!(
+                "withdrawal {id}: the device refused or could not sign; nothing is posted"
+            ))
+        })?;
         let fenced = self.fenced()?;
-        self.same_terms(&terms, &signed)?;
+        let signed = session.node.signed_as_planned(planned, &hex).map_err(|e| {
+            Ended::Refused(format!(
+                "withdrawal {id}: the device's answer is refused before posting: {}",
+                detail(&e)
+            ))
+        })?;
+        drop(hex);
+        if session.lease.now() >= deadline {
+            return Err(past_lifetime(&session.rail));
+        }
         let tag = self.gate.noted();
+        let bound = self
+            .bound()
+            .min(deadline.saturating_sub(session.lease.now()));
         let written = session
             .exchange
-            .prepared(fenced, id, &signed, self.bound())
+            .prepared(fenced, id, &signed, bound)
             .await
-            .map_err(|e| refused("prepared", &e))?;
+            .map_err(|e| match e {
+                refusal @ CallError::Answer {
+                    status: 400..=499,
+                    ..
+                } => refused("prepared", &refusal),
+                _ => Ended::Refused(format!(
+                    "withdrawal {id}: prepared was sent and its outcome is not known: read the journal (watch) before any next step"
+                )),
+            })?;
+        let txid = signed.txid.clone();
         drop(signed);
-        self.broadcast(id, terms.attempt, Gate::learned(written.position, tag))
-            .await
+        Ok((Gate::learned(written.position, tag), txid))
     }
 
     /// Gates 8 and 9 for an attempt an earlier holder prepared: its position is learned by
     /// posting the journal's bytes again, which the writer answers with the existing record.
     async fn resume(&mut self, id: u64, attempt: &Attempt) -> Result<Ended, Ended> {
+        if attempt.kind != AttemptKind::Send || attempt.network_fee > self.session.fee_cap {
+            return Err(Ended::Refused(format!(
+                "withdrawal {id}: the journaled attempt {} is not a send within the fee cap",
+                attempt.attempt
+            )));
+        }
         let signed = self.journaled(attempt, id)?;
         let fenced = self.fenced()?;
         let tag = self.gate.noted();
@@ -483,50 +695,13 @@ where
             .prepared(fenced, id, &signed, self.bound())
             .await
             .map_err(|e| refused("prepared", &e))?;
-        self.broadcast(id, attempt.attempt, Gate::learned(written.position, tag))
-            .await
-    }
-
-    /// The signed bytes carry exactly the pinned terms: the authorized coins and no other, one
-    /// payment of the amount to the destination, and a fee at most the cap.
-    fn same_terms(&self, terms: &Terms, signed: &Signed) -> Result<(), Ended> {
-        let id = &terms.withdrawal;
-        let other = |what: &str| {
-            Ended::Refused(format!(
-                "withdrawal {id}: the device's signature has other {what} than the authorized terms; nothing is posted"
-            ))
-        };
-        if signed.withdrawal != terms.withdrawal
-            || signed.attempt != terms.attempt
-            || signed.kind != terms.kind
-        {
-            return Err(other("attempt"));
-        }
-        let backend = &self.session.backend;
-        let read = backend
-            .restore(
-                &signed.withdrawal,
-                signed.attempt,
-                signed.kind,
-                &signed.tx,
-                signed.fee,
-                signed.change,
-            )
-            .map_err(|_e| other("bytes"))?;
-        let mut inputs = read.inputs.clone();
-        inputs.sort();
-        let Reserved::Outpoints(coins) = &terms.reserved;
-        if inputs != *coins || read.txid != signed.txid {
-            return Err(other("coins"));
-        }
-        let (to, amount) = backend.payment(&read).map_err(|_e| other("outputs"))?;
-        if to != terms.to || amount != terms.amount {
-            return Err(other("payment"));
-        }
-        if signed.fee > self.session.fee_cap {
-            return Err(other("fee"));
-        }
-        Ok(())
+        self.broadcast(
+            id,
+            attempt.attempt,
+            Gate::learned(written.position, tag),
+            &signed.txid,
+        )
+        .await
     }
 
     /// Waits until `learned` is inside the verified run of the generation noted, reading it every
@@ -555,7 +730,16 @@ where
 
     /// The backed-up-preparation gate, then the journal's bytes to the node, the result to the
     /// journal and, once the node has them, `sent`.
-    async fn broadcast(&mut self, id: u64, number: u32, learned: Learned) -> Result<Ended, Ended> {
+    ///
+    /// The bytes must be the attempt `posted` names. The node call goes under a fence checked just
+    /// before it and is raced against the lease's loss.
+    async fn broadcast(
+        &mut self,
+        id: u64,
+        number: u32,
+        learned: Learned,
+        posted: &str,
+    ) -> Result<Ended, Ended> {
         self.inside(&learned).await?;
         let session = self.session;
         let watch = session
@@ -569,12 +753,26 @@ where
             )));
         };
         let journaled = self.journaled(&attempt, id)?;
+        if journaled.txid != posted || attempt.txid != posted {
+            return Err(Ended::Refused(format!(
+                "withdrawal {id}: the journal's attempt {number} is not the one posted"
+            )));
+        }
         let fenced = self.fenced()?;
-        let answer = session
-            .backend
-            .broadcast(&journaled)
-            .await
-            .map_err(|e| Ended::Refused(format!("withdrawal {id}: broadcast: {e}")))?;
+        let answer = unless_lost(&mut self.seen, session.node.broadcast(&journaled))
+            .await?
+            .map_err(|_e| {
+                Ended::Refused(format!(
+                    "withdrawal {id}: the node's broadcast of attempt {number} failed"
+                ))
+            })?;
+        let answer = match answer {
+            Broadcast::Refused { code, .. } => Broadcast::Refused {
+                code,
+                reason: "the node refused the journal's bytes".to_owned(),
+            },
+            other => other,
+        };
         session
             .exchange
             .broadcast(fenced, id, number, &answer, self.bound())
@@ -593,11 +791,11 @@ where
                 )));
             }
         }
-        let status = session
-            .backend
-            .status(&journaled)
-            .await
-            .map_err(|e| Ended::Refused(format!("withdrawal {id}: status: {e}")))?;
+        let status = session.node.status(&journaled).await.map_err(|_e| {
+            Ended::Refused(format!(
+                "withdrawal {id}: the node's status of attempt {number} failed"
+            ))
+        })?;
         if matches!(status, Status::InFlight { .. }) && !attempt.sent {
             let fenced = self.fenced()?;
             session
@@ -613,30 +811,42 @@ where
     }
 }
 
-/// The slice's device emulator: our node's wallet signing exactly the terms, never broadcasting.
+fn too_old(id: u64) -> Ended {
+    Ended::Refused(format!(
+        "withdrawal {id}: the authorization is over 50 minutes old: the device is not asked, nothing is posted, and the way on is a cancel"
+    ))
+}
+
+fn past_lifetime(rail: &str) -> Ended {
+    Ended::Refused(format!(
+        "{rail}: the authorization's 60 minutes passed before its preparation; nothing is posted, and the way on is a cancel"
+    ))
+}
+
+/// The slice's device emulator: our node's wallet signing the planned PSBT, never broadcasting.
 ///
-/// It signs through [`CustodyWrite::sign`] (`walletprocesspsbt`). Only a debug build with the
+/// It signs `SIGHASH_ALL` through [`BitcoinNode::sign_planned`]. Only a debug build with the
 /// feature `test-util` has it; the hardware signer is slice 19.
 #[cfg(all(feature = "test-util", debug_assertions))]
 #[derive(Debug)]
-pub struct NodeEmulator<B> {
-    backend: B,
+pub struct NodeEmulator {
+    node: BitcoinNode,
 }
 
 #[cfg(all(feature = "test-util", debug_assertions))]
-impl<B> NodeEmulator<B> {
-    /// The emulator over `backend`'s wallet.
+impl NodeEmulator {
+    /// The emulator over `node`'s wallet.
     #[must_use]
-    pub const fn new(backend: B) -> Self {
-        Self { backend }
+    pub const fn new(node: BitcoinNode) -> Self {
+        Self { node }
     }
 }
 
 #[cfg(all(feature = "test-util", debug_assertions))]
-impl<B: CustodyWrite + Send + Sync> Device for NodeEmulator<B> {
-    async fn sign(&self, terms: &Terms, fee_cap: u64) -> Result<Signed, String> {
-        self.backend
-            .sign(terms, &[], fee_cap)
+impl Device for NodeEmulator {
+    async fn sign(&self, planned: &Planned) -> Result<String, String> {
+        self.node
+            .sign_planned(planned)
             .await
             .map_err(|e| e.to_string())
     }
