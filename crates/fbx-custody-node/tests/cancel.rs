@@ -10,6 +10,7 @@ use fbx_custody_node::BitcoinNode;
 use serde_json::{Value, json};
 
 mod common;
+use common::proxy::{Proxy, Step};
 use common::{Chain, account};
 
 const COIN: u64 = 1_000_000;
@@ -26,6 +27,23 @@ async fn funded(coins: &[u64]) -> (Chain, BitcoinNode) {
     chain.fund(to.as_str(), coins);
     (chain, custody)
 }
+
+/// [`funded`], the backend reaching the node through the RPC proxy, so a test can count the
+/// wallet's signing calls.
+async fn funded_through_proxy(coins: &[u64]) -> (Chain, Proxy, BitcoinNode) {
+    let chain = Chain::start();
+    let proxy = Proxy::start(&chain.node.rpc_url()).await;
+    let custody = BitcoinNode::connect(chain.rpc_at(&proxy.url, &chain.wallet_name))
+        .await
+        .expect("a backend through the node RPC proxy");
+    let to = custody.address(account(1)).await.expect("an address");
+    chain.fund(to.as_str(), coins);
+    (chain, proxy, custody)
+}
+
+/// The reserve of the old estimate (review round 3, K2) for a one-coin send: a fee of 2 sat/vB
+/// over 141 vB and its cancel's 110 vB at 3 sat/vB.
+const ONE_COIN_ESTIMATE: u64 = 2 * 141 + 110 * 3;
 
 fn payee(chain: &Chain) -> Address {
     Address::new(chain.miner_address().to_string())
@@ -382,5 +400,63 @@ async fn a_cancel_over_many_coins_pays_a_fee_rate_above_the_send_it_replaces() {
         custody.test_accept(&cancel).await,
         Ok(Acceptance::Accepted),
         "the cancel's fee rate is above the send's"
+    );
+}
+
+/// A6 (review round 4): a send to a P2TR address has a larger output than the old estimate
+/// assumed, so its cancel reserve is above it. Under a cap between the two, `sign_reserving`
+/// refuses from the funded transaction's real fee and size, before the wallet signs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_to_a_taproot_address_over_the_reserve_is_refused_before_the_wallet_signs() {
+    let (chain, proxy, custody) = funded_through_proxy(&[COIN]).await;
+    let taproot: String = chain
+        .node
+        .client
+        .call("getnewaddress", &[json!(""), json!("bech32m")])
+        .expect("a P2TR address");
+    let terms = custody
+        .plan("w1", 1, &Address::new(taproot), PAID, &[])
+        .await
+        .expect("the send's terms");
+    let cap = ONE_COIN_ESTIMATE + 8;
+    let refused = custody.sign_reserving(&terms, &[], cap).await;
+    let Err(error) = refused else {
+        panic!("a send whose cancel passes the cap {cap} is signed: {refused:?}");
+    };
+    assert!(
+        error.to_string().contains("cancel"),
+        "the refusal names the cancel reserve: {error}"
+    );
+    assert_eq!(
+        proxy.count("walletprocesspsbt", Step::Arrived),
+        0,
+        "the wallet signs nothing"
+    );
+}
+
+/// A7 (review round 4): a send whose change would be dust has its change dropped into the fee,
+/// so it pays far more than the old estimate's 2 sat/vB. Under a cap between the old estimate and
+/// its real cancel reserve, `sign_reserving` refuses before the wallet signs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_with_its_change_in_the_fee_over_the_reserve_is_refused_before_the_wallet_signs() {
+    let (chain, proxy, custody) = funded_through_proxy(&[100_000]).await;
+    let terms = custody
+        .plan("w1", 1, &payee(&chain), 99_550, &[])
+        .await
+        .expect("the send's terms");
+    let cap = 700;
+    assert!(cap > ONE_COIN_ESTIMATE);
+    let refused = custody.sign_reserving(&terms, &[], cap).await;
+    let Err(error) = refused else {
+        panic!("a send whose cancel passes the cap {cap} is signed: {refused:?}");
+    };
+    assert!(
+        error.to_string().contains("cancel"),
+        "the refusal names the cancel reserve: {error}"
+    );
+    assert_eq!(
+        proxy.count("walletprocesspsbt", Step::Arrived),
+        0,
+        "the wallet signs nothing"
     );
 }
