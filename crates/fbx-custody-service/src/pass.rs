@@ -1424,7 +1424,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         watch: &Watch,
     ) -> Result<Option<Terms>, End> {
         let id = withdrawal.id;
-        let authorized: &[crate::Authorized] = watch
+        let authorized: &[crate::Authorization] = watch
             .withdrawals
             .iter()
             .find(|w| w.id == id)
@@ -1738,7 +1738,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         live_only: bool,
     ) -> Result<Vec<Leg>, End> {
         let prepared: HashSet<u32> = mine.iter().map(|(_, a, _, _)| a.attempt).collect();
-        let authorized: Vec<crate::Authorized> = watch
+        let authorized: Vec<crate::Authorization> = watch
             .withdrawals
             .iter()
             .find(|w| w.id == id)

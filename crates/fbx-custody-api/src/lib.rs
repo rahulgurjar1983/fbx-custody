@@ -332,7 +332,9 @@ pub struct Terms {
 }
 
 /// A signed attempt, made before any broadcast and kept in the journal.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Its `Debug` leaves out the signed bytes.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Signed {
     /// The withdrawal's id.
     pub withdrawal: String,
@@ -351,6 +353,20 @@ pub struct Signed {
     /// The output that carries change back to the house, if any; a bump takes its higher fee
     /// from this output only.
     pub change: Option<u32>,
+}
+
+impl fmt::Debug for Signed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Signed")
+            .field("withdrawal", &self.withdrawal)
+            .field("attempt", &self.attempt)
+            .field("kind", &self.kind)
+            .field("txid", &self.txid)
+            .field("inputs", &self.inputs)
+            .field("fee", &self.fee)
+            .field("change", &self.change)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What a broadcast did.
