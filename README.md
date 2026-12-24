@@ -146,7 +146,9 @@ competitor that outbids it, dust, a spent coin), pages `cancel_blocked` with the
 writes nothing; a stranger's final spend pages `stranger_spend` and the hold stays. No bytes but a
 cancel's are broadcast while ambiguous. A reused cancel authorization whose coins are no longer
 all unspent gives way to a fresh one; a writer refusal of the cancel pages `cancel_blocked` and the
-pass goes on; a journaled cancel unconfirmed after 6 blocks pages `cancel_stuck`.
+pass goes on; a journaled cancel 6 blocks in the node's mempool (by its mempool entry's height), or broadcast and
+gone from it, pages `cancel_stuck`. A send or bump whose cancel reserve is over the cap is refused
+before the wallet signs it.
 
 Once a minute of the injected clock, after a tick's passes, the service reconciles each asset it
 runs (slice 4, spec 3a-3 section 6f): `cut`, then per rail, between two reads of the tip, the

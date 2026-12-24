@@ -537,6 +537,26 @@ pub trait CustodyWrite: Custody {
     /// [`CustodyError::Decode`] when the fee does not fit.
     fn cancel_reserve(&self, coins: usize, replaces: &[Signed]) -> Result<u64, CustodyError>;
 
+    /// [`Self::cancel_reserve`] before `terms` are signed (spec 3a-4, review round 3, K2): the fee
+    /// of the cancel that would replace `replaces` and the attempt `terms` plan, over all their
+    /// coins, with that attempt's fee and size estimated from its terms. Zero for a cancel.
+    ///
+    /// # Errors
+    ///
+    /// [`CustodyError::Decode`] when a fee does not fit or a replaced attempt is no transaction.
+    fn planned_cancel_reserve(
+        &self,
+        terms: &Terms,
+        replaces: &[Signed],
+    ) -> Result<u64, CustodyError>;
+
+    /// The block height at which the transaction `txid` entered the node's mempool, or `None`
+    /// when it is not there (spec 3a-4, review round 3, K3).
+    fn mempool_height(
+        &self,
+        txid: &str,
+    ) -> impl Future<Output = Result<Option<u64>, CustodyError>> + Send;
+
     /// Hands a signed attempt to the network.
     fn broadcast(
         &self,

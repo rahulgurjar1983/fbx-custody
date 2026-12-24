@@ -1460,7 +1460,8 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         let backend = &rail.backend;
         if let Some(pending) = authorized
             .iter()
-            .find(|a| a.live && a.kind == AttemptKind::Cancel && !prepared.contains(&a.attempt))
+            .max_by_key(|a| a.attempt)
+            .filter(|a| a.live && a.kind == AttemptKind::Cancel && !prepared.contains(&a.attempt))
         {
             let kept = terms_of(pending.attempt, AttemptKind::Cancel, pending.coins.clone());
             self.room("plan_cancel", RPC_BOUND)?;
@@ -1471,7 +1472,11 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             .await
             {
                 Ok(Ok(planned)) => planned.reserved == kept.reserved,
-                Ok(Err(_)) => false,
+                Ok(Err(CustodyError::Decode {
+                    method: "plan_cancel",
+                    ..
+                })) => false,
+                Ok(Err(e)) => return Err(self.node_failed(Step::Withdrawals, &e)),
                 Err(_elapsed) => return Err(self.abandoned("plan_cancel", RPC_BOUND)),
             };
             if unspent {
@@ -1587,9 +1592,10 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         Ok(())
     }
 
-    /// A journaled cancel unconfirmed [`PATIENCE_BLOCKS`] blocks after a pass first found it so
-    /// pages `cancel_stuck` with its fee (spec 3a-4 section 4, review round 2, H4). The height is
-    /// kept in memory only; nothing replaces the cancel.
+    /// `cancel_stuck` for a journaled cancel (spec 3a-4 section 4, review round 3, K3): one in the
+    /// node's mempool [`PATIENCE_BLOCKS`] blocks or more after the height at which it entered it,
+    /// the node's own record, which a restart does not reset; or one whose broadcast was recorded
+    /// that is in neither the mempool nor a block. A cancel never yet broadcast does not page.
     async fn stuck_cancel(
         &mut self,
         id: u64,
@@ -1597,33 +1603,43 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         signed: &Signed,
         status: &Status,
     ) -> Result<(), End> {
-        let key = (id, attempt.attempt);
-        let unconfirmed = matches!(
-            status,
-            Status::NotSent
-                | Status::InFlight {
-                    confirmations: 0,
-                    ..
+        match status {
+            Status::InFlight {
+                confirmations: 0, ..
+            } => {
+                let rail = self.rail;
+                let entered = match rail.backend.mempool_height(&signed.txid).await {
+                    Ok(entered) => entered,
+                    Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
+                };
+                let Some(entered) = entered else {
+                    return Ok(());
+                };
+                let tip = match rail.backend.tip().await {
+                    Ok(tip) => tip.block.height,
+                    Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
+                };
+                let waited = tip.saturating_sub(entered);
+                if waited >= PATIENCE_BLOCKS {
+                    self.page(
+                        "cancel_stuck",
+                        format!(
+                            "withdrawal {id}: cancel attempt {} {} paying a fee of {} has been in the mempool for {waited} blocks; nothing replaces it (spec 3a-4, cancel_stuck)",
+                            attempt.attempt, signed.txid, signed.fee
+                        ),
+                    );
                 }
-        );
-        if !unconfirmed {
-            self.stuck.remove(&key);
-            return Ok(());
-        }
-        let tip = match self.rail.backend.tip().await {
-            Ok(tip) => tip.block.height,
-            Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
-        };
-        let since = *self.stuck.entry(key).or_insert(tip);
-        let waited = tip.saturating_sub(since);
-        if waited >= PATIENCE_BLOCKS {
-            self.page(
-                "cancel_stuck",
-                format!(
-                    "withdrawal {id}: cancel attempt {} {} paying a fee of {} is unconfirmed {waited} blocks after a pass first found it so; nothing replaces it (spec 3a-4, cancel_stuck)",
-                    attempt.attempt, signed.txid, signed.fee
-                ),
-            );
+            }
+            Status::NotSent if attempt.newest() == Some(Recorded::Broadcast) => {
+                self.page(
+                    "cancel_stuck",
+                    format!(
+                        "withdrawal {id}: cancel attempt {} {} paying a fee of {} was broadcast and is not in the node's mempool or a block; it is broadcast again (spec 3a-4, cancel_stuck)",
+                        attempt.attempt, signed.txid, signed.fee
+                    ),
+                );
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -1668,6 +1684,34 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                 format!(
                     "withdrawal {id}: attempt {} pays a fee of {}, which leaves a cancel of {reserve} above the cap {cap}; nothing is journaled",
                     signed.attempt, signed.fee
+                ),
+            );
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// The cancel reserve before `terms` are signed (spec 3a-4 section 4, review round 3, K2):
+    /// whether the wallet may sign them at all, which it may only when the cancel that would
+    /// replace them and `replaces` stays under the cap `cap`, their fee estimated from the terms.
+    /// A refusal pages `cancel_reserve` for this withdrawal and the pass goes on.
+    fn reserved_before(
+        &mut self,
+        id: u64,
+        terms: &Terms,
+        replaces: &[Signed],
+        cap: u64,
+    ) -> Result<bool, End> {
+        let reserve = match self.rail.backend.planned_cancel_reserve(terms, replaces) {
+            Ok(reserve) => reserve,
+            Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
+        };
+        if reserve > cap {
+            self.page(
+                "cancel_reserve",
+                format!(
+                    "withdrawal {id}: attempt {} would leave a cancel of {reserve} above the cap {cap}; nothing is signed",
+                    terms.attempt
                 ),
             );
             return Ok(false);
@@ -2579,6 +2623,9 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             .await?;
         self.stop(Point::Planned)?;
         self.one_view(withdrawal.id, &terms).await?;
+        if !self.reserved_before(withdrawal.id, &terms, &[], cap)? {
+            return Ok(());
+        }
         self.room("sign", SIGN_LEFT)?;
         let signed = self
             .bounded("sign", SIGN_BOUND, backend.sign(&terms, &[], cap))
@@ -2688,6 +2735,9 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         };
         self.stop(Point::Planned)?;
         self.one_view(id, planned).await?;
+        if !self.reserved_before(id, planned, replaces, cap)? {
+            return Ok(());
+        }
         self.room("sign", SIGN_LEFT)?;
         let rail = self.rail;
         let signed = self
