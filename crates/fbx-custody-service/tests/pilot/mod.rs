@@ -44,13 +44,15 @@ pub const AMOUNT: u64 = 20_000;
 pub const FEE: u64 = 1_000;
 /// The custody lease's fencing token the fixture's attempt was written under.
 pub const FENCE: u64 = 1;
-/// The seal interval of a pilot-rules world, as fbx-exchange's own mainnet page check runs a
-/// journal launched more than a day back (`check/page_e2e.py`, `MAINNET_SEAL_INTERVAL_MS`): the
-/// launch is over 24 hours old (an owner wallet is active only 24 hours after its addition), and
-/// at 1 s seals the writer journals a `seal_skipped` for every second of that, which a restart
-/// replays from the launch past the 30 s it is given (measured: 49,000 of them, the first
-/// answer 34.1 s after the restart). At 5 s it journals a fifth of them.
-const PILOT_SEAL_INTERVAL_MS: &str = "5000";
+/// The seal interval of a pilot-rules world. The launch is over 24 hours old (an owner wallet is
+/// active only 24 hours after its addition), and the writer journals a `seal_skipped` for every
+/// seal interval of that, which a restart replays from the launch within the 30 s it is given. At
+/// 1 s that was 49,000 records and the first answer came 34.1 s after the restart. At 5 s (the
+/// exchange's own mainnet page check, `check/page_e2e.py`) it is about 18,000, and with the whole
+/// withdrawals binary's pilot worlds sharing the server one restart still passed 30 s (spec 3a-4,
+/// review round 3). At 15 s it is about 6,000. 15 s divides an hour, as the writer requires, and
+/// leaves the bucket well inside the minute `verify_through` waits.
+const PILOT_SEAL_INTERVAL_MS: &str = "15000";
 /// The writer's refusal of both operators' `not_paid` of an `ambiguous` withdrawal (fbx-exchange
 /// plan 1zzc, `NOT_PAID_AMBIGUOUS`).
 pub const NOT_PAID_AMBIGUOUS: &str =
