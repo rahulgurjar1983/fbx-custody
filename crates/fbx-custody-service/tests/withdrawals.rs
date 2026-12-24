@@ -4400,6 +4400,167 @@ async fn a_writer_refusal_of_the_cancel_pages_and_ends_no_pass() {
     assert_eq!(world.state().await, "ambiguous");
 }
 
+/// The `attempt_authorized` records written after the fixture.
+async fn authorizations(world: &pilot::PilotWorld) -> usize {
+    pilot::kinds(&world.written().await)
+        .iter()
+        .filter(|k| *k == "attempt_authorized")
+        .count()
+}
+
+/// Review round 3, K1: a cut after cancel 2's authorization; in a new service the reuse check's
+/// `gettxout` is dropped at the node RPC proxy. It is the service's first `gettxout`: the send is
+/// in the mempool, so its status needs none. A node error is no evidence that a coin is
+/// spent: that pass authorizes nothing, and a later one prepares cancel 2 itself.
+#[tokio::test]
+async fn a_node_error_at_the_reuse_check_authorizes_nothing() {
+    let world = pilot::PilotWorld::new(pilot::Contradiction::SentNamedElsewhere).await;
+    world.verify_fixture().await;
+    let mut service = world.service_capped(5_000).await;
+    service.stop_after(Point::Authorized);
+    until_stopped(&mut service, Point::Authorized).await;
+    drop(service);
+    assert_eq!(authorizations(&world).await, 1);
+    assert!(
+        world.attempts_of("cancel").await.is_empty(),
+        "nothing is prepared"
+    );
+    let proxy = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut held = world.service_through(&proxy.url, 5_000).await;
+    let before = proxy.count("gettxout", NodeStep::Arrived);
+    proxy.hold("gettxout");
+    let (reports, ()) = tokio::join!(held.tick(), async {
+        proxy
+            .reached("gettxout", NodeStep::Arrived, before + 1)
+            .await;
+        proxy.drop_unanswered("gettxout");
+        proxy.let_through("gettxout");
+        proxy.reached("gettxout", NodeStep::Dropped, 1).await;
+        proxy.forward("gettxout");
+        proxy.release("gettxout");
+    });
+    assert_eq!(
+        authorizations(&world).await,
+        1,
+        "a node error at the reuse check authorizes nothing: {reports:?}"
+    );
+    let (cancel, _) = until_cancel_prepared(&world, &mut held).await;
+    assert_eq!(
+        cancel["attempt"], 2,
+        "the cancel keeps its authorized number: {cancel}"
+    );
+    assert_eq!(authorizations(&world).await, 1);
+}
+
+/// Review round 3, K1: cancel 3 is authorized and cut, a stranger spends coin X, and the fresh
+/// cancel 4 over coin A is authorized and cut too. The writer prepares only the newest
+/// authorization, so the next service prepares cancel 4 and authorizes nothing more.
+#[tokio::test]
+async fn two_cancel_authorizations_prepare_the_newest() {
+    let world = pilot::PilotWorld::new(pilot::Contradiction::UnpreparedBump).await;
+    world.verify_fixture().await;
+    let mut service = world.service_capped(5_000).await;
+    service.stop_after(Point::Authorized);
+    until_stopped(&mut service, Point::Authorized).await;
+    drop(service);
+    world.stranger_spends_house_coin();
+    let mut fresh = world.service_capped(5_000).await;
+    fresh.stop_after(Point::Authorized);
+    until_stopped(&mut fresh, Point::Authorized).await;
+    drop(fresh);
+    assert_eq!(
+        authorizations(&world).await,
+        2,
+        "cancels 3 and 4 are authorized"
+    );
+    assert!(
+        world.attempts_of("cancel").await.is_empty(),
+        "neither is prepared"
+    );
+    let mut next = world.service_capped(5_000).await;
+    let (cancel, reports) = until_cancel_prepared(&world, &mut next).await;
+    none_failed(&reports);
+    assert_eq!(
+        cancel["attempt"], 4,
+        "the newest authorization is prepared: {cancel}"
+    );
+    assert_eq!(
+        authorizations(&world).await,
+        2,
+        "nothing more is authorized"
+    );
+}
+
+/// Review round 3, K2: a send whose cancel reserve is over the 500 sat cap is refused before the
+/// wallet signs: no `walletprocesspsbt` reaches the node, and the service pages `cancel_reserve`.
+#[tokio::test]
+async fn a_send_over_the_reserve_is_refused_before_the_wallet_signs() {
+    let world = World::new().await;
+    let proxy = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let backend = BitcoinNode::connect(world.chain.rpc_at(&proxy.url, &world.chain.wallet_name))
+        .await
+        .expect("the backend connects through the proxy");
+    let mut service = Service::new(
+        world.client(),
+        Lease::new(Holder::random(), SystemClock::new()),
+        vec![Rail {
+            id: RAIL.to_owned(),
+            backend,
+        }],
+        144,
+    )
+    .fee_cap(500);
+    let (user, _) = world.funded(&mut service).await;
+    let (id, _to) = world.withdraw(&user).await;
+    let reports = ticks(&mut service, 3).await;
+    assert!(
+        pages_of(&reports, "cancel_reserve") >= 1,
+        "the send is refused for the reserve: {reports:?}"
+    );
+    assert_eq!(
+        proxy.count("walletprocesspsbt", NodeStep::Arrived),
+        0,
+        "the wallet signs nothing"
+    );
+    assert!(
+        world.attempts(id).await.is_empty(),
+        "no attempt is journaled"
+    );
+}
+
+/// Review round 3, K3: a cancel in the mempool for 3 empty blocks, then a new service, then 4
+/// more: the age comes from the node's mempool entry, so the restart does not reset it and
+/// `cancel_stuck` pages.
+#[tokio::test]
+async fn cancel_stuck_survives_a_restart_inside_the_interval() {
+    let world = pilot::PilotWorld::new(pilot::Contradiction::UnsentNamedElsewhere).await;
+    world.verify_fixture().await;
+    let mut service = world.service_capped(5_000).await;
+    let (cancel, _) = until_cancel_prepared(&world, &mut service).await;
+    let cancel_txid = cancel["txid"].as_str().expect("a txid").to_owned();
+    world.verify_head().await;
+    tick_until(&mut service, "the cancel's broadcast", async || {
+        world.chain.mempool().contains(&cancel_txid)
+    })
+    .await;
+    for _ in 0..3 {
+        world.chain.mine_empty(1);
+        ticks(&mut service, 1).await;
+    }
+    drop(service);
+    let mut again = world.service_capped(5_000).await;
+    let mut reports = Vec::new();
+    for _ in 0..4 {
+        world.chain.mine_empty(1);
+        reports.extend(ticks(&mut again, 1).await);
+    }
+    none_failed(&reports);
+    assert!(
+        pages(&reports).iter().any(|p| p.cause == "cancel_stuck"),
+        "the age survives the restart: {reports:?}"
+    );
+}
+
 /// Each of the 15 coins of [`a_withdrawal_over_too_many_coins_pages_and_the_next_is_served`]:
 /// 13 of them fall short of its 4,000,000 sat withdrawal, which with the next withdrawal stays
 /// under the test journal's 0.05 BTC a day (fbx-journal `Limits::certification`).
