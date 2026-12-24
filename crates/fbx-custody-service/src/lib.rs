@@ -15,8 +15,8 @@ use std::time::Duration;
 pub mod pass;
 
 use fbx_custody_api::{
-    AccountId, Address, AttemptKind, BlockRef, Broadcast, Deposit, Pending, Reserved, Signed,
-    Spender, Status, Terms,
+    AccountId, Address, AttemptKind, BlockRef, Broadcast, Deposit, Outpoint, Pending, Reserved,
+    Signed, Spender, Status, Terms,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -1134,6 +1134,24 @@ pub struct Watched {
     /// section 2), and `withdrawals` lists no `ambiguous` withdrawal, so this is where the
     /// service learns what an ambiguous one pays.
     pub pays: Option<(Address, u64)>,
+    /// Its authorizations on a Bitcoin rail of a pilot-rules journal, prepared or not: an
+    /// authorized attempt never prepared may still have a signature, so a cancel spends its
+    /// coins too (plan 1zzc section 3; spec 3a-4 section 4).
+    pub authorized: Vec<Authorization>,
+}
+
+/// One `attempt_authorized` of a withdrawal on a Bitcoin rail, as `watch`'s `authorizations`
+/// names it (plan 1zr section 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Authorization {
+    /// The attempt it authorizes.
+    pub attempt: u32,
+    /// Its kind.
+    pub kind: AttemptKind,
+    /// The coins it may spend; empty for a nonce.
+    pub coins: Vec<Outpoint>,
+    /// Whether replay still holds it live.
+    pub live: bool,
 }
 
 /// One `attempt_resolved` of a withdrawal, as `watch`'s `resolutions` names it (spec 1o,
@@ -1252,7 +1270,8 @@ pub struct Evidence {
 /// The act plan 1zo permits on a withdrawal whose state the service reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dispatch {
-    /// Nothing: the hold stays.
+    /// The chain proves nothing yet: the hold stays, and the service cancels every send and
+    /// bump that can still be mined (plan 1zzc section 5).
     Hold,
     /// One completion of a final prepared attempt (plan 1zo, "The rule", 3).
     Complete {
@@ -1264,7 +1283,10 @@ pub enum Dispatch {
         /// The proof, one entry per send and bump, by attempt rising.
         proof: Vec<Proven>,
     },
-    /// Both operators must decide; the manual adapter posts their `attempt_resolved`.
+    /// Every send and bump is dead and a final spender is unknown to the journal. When it pays
+    /// the destination, both operators may post `paid`; when it does not, it is a stranger's
+    /// spend of our coins (plan 1zzc section 11): the hold stays, and both operators' `not_paid`
+    /// is refused by the writer.
     Resolve {
         /// The attempt the evidence names.
         attempt: u32,
@@ -1436,9 +1458,49 @@ struct ResolutionBody {
 
 #[derive(Deserialize)]
 struct AuthorizationBody {
+    attempt: u32,
     kind: String,
     destination: String,
     amount: String,
+    inputs_or_nonce: serde_json::Value,
+    live: bool,
+}
+
+#[derive(Deserialize)]
+struct OutpointBody {
+    txid: String,
+    vout: u32,
+}
+
+/// Each authorization among `authorizations` as an [`Authorization`]: its coins when it names
+/// outpoints, none for a nonce.
+fn authorized(
+    authorizations: Option<&[AuthorizationBody]>,
+) -> Result<Vec<Authorization>, CallError> {
+    authorizations
+        .into_iter()
+        .flatten()
+        .map(|a| {
+            let coins = match &a.inputs_or_nonce {
+                serde_json::Value::Array(_) => {
+                    decode::<Vec<OutpointBody>>(a.inputs_or_nonce.clone())?
+                        .into_iter()
+                        .map(|o| Outpoint {
+                            txid: o.txid,
+                            vout: o.vout,
+                        })
+                        .collect()
+                }
+                _ => Vec::new(),
+            };
+            Ok(Authorization {
+                attempt: a.attempt,
+                kind: kind_of(&a.kind)?,
+                coins,
+                live: a.live,
+            })
+        })
+        .collect()
 }
 
 /// What the first `send` authorization among `authorizations` pays: its destination and
@@ -1721,10 +1783,12 @@ impl Exchange {
                 .into_iter()
                 .map(|w| {
                     let pays = send_terms(w.authorizations.as_deref())?;
+                    let authorized = authorized(w.authorizations.as_deref())?;
                     Ok(Watched {
                         id: w.id,
                         state: WithdrawalState::parse(&w.state),
                         pays,
+                        authorized,
                         attempts: attempts(w.attempts)?,
                         outcomes: w
                             .outcomes

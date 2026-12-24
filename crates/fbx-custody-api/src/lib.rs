@@ -386,6 +386,21 @@ pub enum Broadcast {
     Unknown,
 }
 
+/// Whether the network's policy takes a signed attempt now, asked without handing it over (spec
+/// 3a-4: Bitcoin Core's `testmempoolaccept`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Acceptance {
+    /// The node would take it into its mempool.
+    Accepted,
+    /// The node would not, in its own words.
+    Refused {
+        /// The node's short reason, such as `insufficient fee`, `dust` or `missing-inputs`.
+        reason: String,
+        /// The node's whole explanation, with its numbers.
+        details: String,
+    },
+}
+
 /// A transaction that spends one of an attempt's coins, or a coin its coins came from.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Spender {
@@ -521,6 +536,45 @@ pub trait CustodyWrite: Custody {
 
     /// Makes the backend's coin locks exactly `live`.
     fn relock(&self, live: &[Outpoint]) -> impl Future<Output = Result<(), CustodyError>> + Send;
+
+    /// Whether the network would take `signed` now, without handing it over: every replacement,
+    /// dust and input rule of the node's own policy (spec 3a-4).
+    fn test_accept(
+        &self,
+        signed: &Signed,
+    ) -> impl Future<Output = Result<Acceptance, CustodyError>> + Send;
+
+    /// The fee, in base units, of the cancel [`Self::sign`] signs over `coins` coins replacing
+    /// `replaces`: what a send or a bump must leave under the fee cap (spec 3a-4, the cancel
+    /// reserve).
+    ///
+    /// # Errors
+    ///
+    /// [`CustodyError::Decode`] when the fee does not fit.
+    fn cancel_reserve(&self, coins: usize, replaces: &[Signed]) -> Result<u64, CustodyError>;
+
+    /// [`Self::sign`] for a send or bump, refusing before the wallet signs when the cancel that
+    /// would replace `replaces` and it, over all their coins, needs a fee above `fee_cap`: the
+    /// reserve from the funded transaction's actual fee and a lower bound on its signed size
+    /// (spec 3a-4, review round 4). A cancel is signed as [`Self::sign`] signs it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::sign`]; [`CustodyError::Decode`] with method `cancel_reserve` for a reserve
+    /// above the cap, before any signature.
+    fn sign_reserving(
+        &self,
+        terms: &Terms,
+        replaces: &[Signed],
+        fee_cap: u64,
+    ) -> impl Future<Output = Result<Signed, CustodyError>> + Send;
+
+    /// The block height at which the transaction `txid` entered the node's mempool, or `None`
+    /// when it is not there (spec 3a-4, review round 3, K3).
+    fn mempool_height(
+        &self,
+        txid: &str,
+    ) -> impl Future<Output = Result<Option<u64>, CustodyError>> + Send;
 
     /// Hands a signed attempt to the network.
     fn broadcast(
