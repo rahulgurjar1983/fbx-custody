@@ -174,12 +174,15 @@ replaces is at most the cap. That is the same reserve and the same calculation. 
 build its cancels with `plan_cancel` and `sign`, never the trait's older `cancel()`, which still
 pays the absolute rule only. Not built here.
 
-**The reserve is checked before the wallet signs** (review round 3, K2). Before a send or bump is
-signed, the service computes its cancel reserve from the planned terms, and refuses without
-calling the signer if the reserve is over the cap (`planned_cancel_reserve`). A send's fee is
-estimated at `FEE_RATE` over 68 vB a coin plus 73, which is two P2WPKH outputs and the overhead. A
-bump's fee is already fixed by its coins and the attempts it replaces. After signing, the exact
-check on the signed fee stays.
+**The reserve is checked before the wallet signs** (review round 3, K2; round 4). The service signs
+a send or bump with `sign_reserving`. It funds the transaction as `sign` does, then computes the
+cancel reserve from that funded transaction: its actual fee, as `walletcreatefundedpsbt` set it
+(change dropped into the fee included), and its size, which is `analyzepsbt`'s estimate of the
+signed vsize less one byte for each coin. A smaller size asks a higher fee rate of the cancel, so
+the bound is conservative. Over the cap, it refuses before `walletprocesspsbt`, and the service
+pages `cancel_reserve` for that withdrawal. After signing, the exact check on the signed fee stays.
+Round 3's estimate from the terms alone (2 sat/vB over 68 vB a coin plus 73) is gone: a P2TR
+destination or change dropped into the fee made it too low.
 
 **A reused cancel authorization is checked first** (review round 2, H3; round 3, K1). Only the
 newest authorization of the withdrawal is a candidate, and only if it is a live cancel never
@@ -203,7 +206,8 @@ block pages `cancel_stuck` at once, saying it is not in the mempool. The pass al
 again. A cancel never yet broadcast, waiting for the verified run, does not page. This PR has no
 replacement cancel (a custody issue, to settle before any transfer beyond the owner's own first
 ones). **What the operator does on `cancel_stuck`:**
-1. Check the node's mempool and the fee market.
+1. Check the node's mempool and the fee market. The age is the node's own mempool entry, so a
+   restart of the node, or an eviction and the service's broadcast again, starts it again.
 2. If the cancel is in the mempool and its fee is merely low, wait. The hold is safe, and a payment
    that confirms instead completes the withdrawal once.
 3. If the cancel was evicted, the service broadcasts it again each pass (`NotSent`). If the node
@@ -281,6 +285,8 @@ replayed by the pinned exchange (`PilotWorld`):
 | S18 (K1) | `a_node_error_at_the_reuse_check_authorizes_nothing`: SentNamedElsewhere, a cut at `Point::Authorized`; in a new service the reuse check's `gettxout` is dropped at the node RPC proxy; that pass authorizes nothing, and a later one prepares cancel 2 |
 | S19 (K1) | `two_cancel_authorizations_prepare_the_newest`: UnpreparedBump, a cut after cancel 3's authorization, a stranger's spend of coin X, a cut after the fresh cancel 4's authorization; the next service prepares cancel 4 and authorizes nothing more |
 | S20 (K2) | `a_send_over_the_reserve_is_refused_before_the_wallet_signs` (test journal, 500 sat cap, through the node RPC proxy): page `cancel_reserve`; no `walletprocesspsbt` reaches the node |
+| A6 (round 4) | `a_send_to_a_taproot_address_over_the_reserve_is_refused_before_the_wallet_signs`: a one-coin send to a P2TR address under a cap of the old estimate plus 8 sat; `sign_reserving` refuses; no `walletprocesspsbt` reaches the node |
+| A7 (round 4) | `a_send_with_its_change_in_the_fee_over_the_reserve_is_refused_before_the_wallet_signs`: a send of 99,550 sat from a 100,000 sat coin, its dust change dropped into the fee, under a 700 sat cap; refused before the wallet signs |
 | S21 (K3) | `cancel_stuck_survives_a_restart_inside_the_interval`: 3 empty blocks, a new service, 3 more; page `cancel_stuck` |
 | S17 (H5) | `a_writer_refusal_of_the_cancel_pages_and_ends_no_pass`: the journal's house record is not the wallet's house address, so the writer refuses the cancel's authorization; page `cancel_blocked`; no pass fails; nothing written |
 
@@ -317,6 +323,7 @@ W2, W16 and W8, so the PR-level rule holds, but `080e9e9` is not their failing c
 | W24 | the first unprepared cancel authorization reused, not the newest | S19 |
 | W25 | the reserve checked only after the wallet signs | S20 |
 | W26 | the cancel's age counted from the service's first sighting | S21 |
+| W27 | the reserve from round 3's estimate, not the funded transaction | A6, A7 |
 
 Broadcasting the signed bytes in place of the journaled ones has no row: the service now refuses
 unless they are the same bytes, so no test can tell the two apart.
@@ -356,6 +363,15 @@ unless they are the same bytes, so no test can tell the two apart.
 | Opus F8: the "extra byte" wording | Fixed in section 4 | 4 |
 | Opus F9: `cancel_stuck` pages every pass once due | Limit: noise only | |
 | Found in the round 3 gates run: S4's restart passed 30 s under the full binary's load at 5 s seals | Rig: 15 s seals (section 7b) | 7b |
+
+## 6d. Review round 4 (Codex: REWORK, two P2; independent reviewer: MERGE)
+
+| Finding | Decision | Where |
+|---|---|---|
+| Codex P2 / Opus follow-up: the pre-sign reserve can underestimate (P2TR destination, change dropped into the fee) | Fixed: `sign_reserving` checks the reserve on the funded transaction before `walletprocesspsbt` | 4; A6, A7, W27 |
+| Codex P2: a coin absent from the chain's coin set (a reorganisation that removed its creation, or a lagging node) is read as spent, so a fresh cancel over fewer coins can be authorized | Recorded, not built (custody issue 40). The writer still makes every cancel share a coin with every authorization, so it is never a double outcome. The follow-up: require a confirmed spender before reading a coin as spent | |
+| Opus: the rig's backlog is a test artefact | Recorded in 7b. Follow-up: take a snapshot after the fixture's backlog, so the test world can seal at production's interval | 7b |
+| Spec wording: "a fifth of a record"; the `cancel_stuck` age resets | Fixed in 7b and section 4 | 4, 7b |
 
 ## 7. The exchange's routes (checked at `67c5591b`, `crates/fbx-api/src/internal.rs`, `fn custody`)
 
@@ -400,10 +416,12 @@ suspension).
 more than a day back (`check/page_e2e.py`, `MAINNET_SEAL_INTERVAL_MS = "5000"`,
 `MAINNET_HOURS_BACK = 29`). In review round 3's gates run the whole withdrawals binary still failed
 one restart (S4, "the call was abandoned at its bound"): about 18,000 records, with every pilot
-world of the binary sharing the server. It now runs at 15,000 ms, about 6,000 records. 15 s divides
-an hour, as the writer requires. Its launch moves from 26 h to 24 h 56 min back, the 24 h delay plus a
+world of the binary sharing the server. It now runs at 15,000 ms, about 6,000 records, a fifteenth
+of the 1 s count. 15 s divides an hour, as the writer requires. The 30 s is the rig's own wait
+(`until_serving`), not the exchange's start bound. The backlog is an artefact of a journal dated
+about 25 h back. Its launch moves from 26 h to 24 h 56 min back, the 24 h delay plus a
 minute's margin before the authorization 40 minutes ago. Each second of launch age now costs a
-fifth of a record.
+fifteenth of a record.
 
 ## 8. Prove-on
 
