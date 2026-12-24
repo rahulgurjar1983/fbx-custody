@@ -355,6 +355,7 @@ unless they are the same bytes, so no test can tell the two apart.
 | Opus F7: S8's H7 assertion is green on round 1 code; A5's first assertion holds under W18 | Recorded: S8 is red against W17 and A5 against W18 through its `testmempoolaccept` assertion | 6 |
 | Opus F8: the "extra byte" wording | Fixed in section 4 | 4 |
 | Opus F9: `cancel_stuck` pages every pass once due | Limit: noise only | |
+| Found in the round 3 gates run: S4's restart passed 30 s under the full binary's load at 5 s seals | Rig: 15 s seals (section 7b) | 7b |
 
 ## 7. The exchange's routes (checked at `67c5591b`, `crates/fbx-api/src/internal.rs`, `fn custody`)
 
@@ -394,10 +395,13 @@ journals one `seal_skipped` for every second since the launch. No test needs a y
 or a shortcut around the delay, and none exists (`owner_wallet_confirmed` only lifts a
 suspension).
 
-**Fix, in the rig only.** No bound is widened and nothing is retried. The pilot world runs at
+**Fix, in the rig only.** No bound is widened and nothing is retried. The pilot world first ran at
 `FBX_SEAL_INTERVAL_MS=5000`, as fbx-exchange's own mainnet page check runs a journal launched
 more than a day back (`check/page_e2e.py`, `MAINNET_SEAL_INTERVAL_MS = "5000"`,
-`MAINNET_HOURS_BACK = 29`). Its launch moves from 26 h to 24 h 56 min back, the 24 h delay plus a
+`MAINNET_HOURS_BACK = 29`). In review round 3's gates run the whole withdrawals binary still failed
+one restart (S4, "the call was abandoned at its bound"): about 18,000 records, with every pilot
+world of the binary sharing the server. It now runs at 15,000 ms, about 6,000 records. 15 s divides
+an hour, as the writer requires. Its launch moves from 26 h to 24 h 56 min back, the 24 h delay plus a
 minute's margin before the authorization 40 minutes ago. Each second of launch age now costs a
 fifth of a record.
 
