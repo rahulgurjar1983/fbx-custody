@@ -1691,32 +1691,38 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         Ok(true)
     }
 
-    /// The cancel reserve before `terms` are signed (spec 3a-4 section 4, review round 3, K2):
-    /// whether the wallet may sign them at all, which it may only when the cancel that would
-    /// replace them and `replaces` stays under the cap `cap`, their fee estimated from the terms.
-    /// A refusal pages `cancel_reserve` for this withdrawal and the pass goes on.
-    fn reserved_before(
+    /// A send or bump signed with `sign_reserving` (spec 3a-4 section 4, review rounds 3 and 4):
+    /// `None`, with a `cancel_reserve` page for this withdrawal only, when the cancel that would
+    /// replace it and `replaces` needs a fee above the cap `cap`, as the backend finds it on the
+    /// funded transaction before the wallet signs. Any other error ends the pass.
+    async fn signed_reserving(
         &mut self,
         id: u64,
         terms: &Terms,
         replaces: &[Signed],
         cap: u64,
-    ) -> Result<bool, End> {
-        let reserve = match self.rail.backend.planned_cancel_reserve(terms, replaces) {
-            Ok(reserve) => reserve,
-            Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
-        };
-        if reserve > cap {
-            self.page(
-                "cancel_reserve",
-                format!(
-                    "withdrawal {id}: attempt {} would leave a cancel of {reserve} above the cap {cap}; nothing is signed",
-                    terms.attempt
-                ),
-            );
-            return Ok(false);
+    ) -> Result<Option<Signed>, End> {
+        let rail = self.rail;
+        match tokio::time::timeout(
+            SIGN_BOUND,
+            rail.backend.sign_reserving(terms, replaces, cap),
+        )
+        .await
+        {
+            Ok(Ok(signed)) => Ok(Some(signed)),
+            Ok(Err(CustodyError::Decode {
+                method: "cancel_reserve",
+                detail,
+            })) => {
+                self.page(
+                    "cancel_reserve",
+                    format!("withdrawal {id}: attempt {}: {detail}", terms.attempt),
+                );
+                Ok(None)
+            }
+            Ok(Err(e)) => Err(self.node_failed(Step::Withdrawals, &e)),
+            Err(_elapsed) => Err(self.abandoned("sign", SIGN_BOUND)),
         }
-        Ok(true)
     }
 
     /// The legs of withdrawal `id` (spec 3a-4 section 4): each send or bump `watch`'s
@@ -2623,13 +2629,13 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             .await?;
         self.stop(Point::Planned)?;
         self.one_view(withdrawal.id, &terms).await?;
-        if !self.reserved_before(withdrawal.id, &terms, &[], cap)? {
-            return Ok(());
-        }
         self.room("sign", SIGN_LEFT)?;
-        let signed = self
-            .bounded("sign", SIGN_BOUND, backend.sign(&terms, &[], cap))
-            .await?;
+        let Some(signed) = self
+            .signed_reserving(withdrawal.id, &terms, &[], cap)
+            .await?
+        else {
+            return Ok(());
+        };
         self.fenced()?;
         if signed.fee > cap {
             return Err(self.refuse(
@@ -2735,18 +2741,10 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         };
         self.stop(Point::Planned)?;
         self.one_view(id, planned).await?;
-        if !self.reserved_before(id, planned, replaces, cap)? {
-            return Ok(());
-        }
         self.room("sign", SIGN_LEFT)?;
-        let rail = self.rail;
-        let signed = self
-            .bounded(
-                "sign",
-                SIGN_BOUND,
-                rail.backend.sign(planned, replaces, cap),
-            )
-            .await?;
+        let Some(signed) = self.signed_reserving(id, planned, replaces, cap).await? else {
+            return Ok(());
+        };
         self.fenced()?;
         if signed.fee > cap {
             return Err(self.refuse(

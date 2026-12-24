@@ -1108,6 +1108,7 @@ impl BitcoinNode {
         terms: &Terms,
         replaces: &[Signed],
         fee_cap: u64,
+        reserving: bool,
     ) -> Result<Signed, CustodyError> {
         let refused = |detail: String| CustodyError::Decode {
             method: "sign",
@@ -1169,6 +1170,9 @@ impl BitcoinNode {
             return Err(refused(format!(
                 "the bump pays a fee of {checked}, not {fee}"
             )));
+        }
+        if reserving {
+            reserve_holds(coins, replaces, fee, size, fee_cap)?;
         }
         let hex = self.sign_psbt(psbt).await?;
         self.signed(
@@ -1260,44 +1264,119 @@ fn replacing_fee(coins: usize, replaced: &[(u64, u64)]) -> Result<(u64, u64), Cu
     Ok((size, fee))
 }
 
-/// The fee and virtual size a planned attempt will have, estimated before it is signed (spec 3a-4,
-/// review round 3, K2): a send pays [`FEE_RATE`] over 68 vB a coin plus 73 (two P2WPKH outputs and
-/// the overhead); a bump's fee is fixed by its coins and `replaces`, as `sign_bump` pays it.
-fn planned_fee(terms: &Terms, replaces: &[Signed]) -> Result<Option<(u64, u64)>, CustodyError> {
-    let Reserved::Outpoints(coins) = &terms.reserved;
-    let count = u64::try_from(coins.len()).map_err(|_e| overflow("the coin count"))?;
-    let inputs = BYTES_PER_INPUT
-        .checked_mul(count)
-        .ok_or_else(|| overflow("the attempt's size"))?;
-    match terms.kind {
-        AttemptKind::Cancel => Ok(None),
-        AttemptKind::Send => {
-            let vsize = inputs
-                .checked_add(BYTES_OVERHEAD + 2 * BYTES_PER_OUTPUT)
-                .ok_or_else(|| overflow("the send's size"))?;
-            let fee = vsize
-                .checked_mul(FEE_RATE)
-                .ok_or_else(|| overflow("the send's fee"))?;
-            Ok(Some((fee, vsize)))
-        }
-        AttemptKind::Bump => {
-            let (size, fee) = cancel_fee(coins.len(), replaces)?;
-            let vsize = size
-                .checked_add(BYTES_PER_OUTPUT)
-                .ok_or_else(|| overflow("the bump's size"))?;
-            let fee = fee
-                .checked_add(BYTES_PER_OUTPUT * (FEE_RATE + 1))
-                .ok_or_else(|| overflow("the bump's fee"))?;
-            Ok(Some((fee, vsize)))
-        }
-    }
-}
-
 fn overflow(what: &str) -> CustodyError {
     CustodyError::Decode {
         method: "decoderawtransaction",
         detail: format!("{what} does not fit"),
     }
+}
+
+impl BitcoinNode {
+    /// [`CustodyWrite::sign`], and with `reserving` [`CustodyWrite::sign_reserving`]: a send or
+    /// bump is refused before the wallet signs when its cancel reserve is above `fee_cap`.
+    async fn sign_inner(
+        &self,
+        terms: &Terms,
+        replaces: &[Signed],
+        fee_cap: u64,
+        reserving: bool,
+    ) -> Result<Signed, CustodyError> {
+        let refused = |detail: &str| CustodyError::Decode {
+            method: "sign",
+            detail: detail.to_owned(),
+        };
+        if terms.kind == AttemptKind::Cancel {
+            return self.sign_cancel(terms, replaces, fee_cap).await;
+        }
+        if terms.kind == AttemptKind::Bump {
+            return self.sign_bump(terms, replaces, fee_cap, reserving).await;
+        }
+        let Reserved::Outpoints(coins) = &terms.reserved;
+        if coins.is_empty() {
+            return Err(refused("the terms reserve no coin"));
+        }
+        let house = self.house().await?;
+        if terms.to == house {
+            return Err(refused("a withdrawal may not pay the house's own address"));
+        }
+        let options = json!({
+            "add_inputs": false,
+            "replaceable": true,
+            "changeAddress": house.as_str(),
+            "lockUnspents": false,
+            "fee_rate": self.replacing_rate(replaces).await?,
+        });
+        let funded: Funded = self
+            .call(
+                "walletcreatefundedpsbt",
+                json!([
+                    outpoints(coins),
+                    [{terms.to.as_str(): btc(terms.amount)}],
+                    0,
+                    options
+                ]),
+                true,
+            )
+            .await?;
+        let decoded: DecodedPsbt = self.call("decodepsbt", json!([funded.psbt]), false).await?;
+        let analyzed: Analyzed = self
+            .call("analyzepsbt", json!([funded.psbt]), false)
+            .await?;
+        let unsigned = Unsigned {
+            tx: decoded.tx,
+            change: u32::try_from(funded.changepos).ok(),
+            size: analyzed
+                .estimated_vsize
+                .ok_or_else(|| refused("analyzepsbt gives no estimated size"))?,
+        };
+        let fee = self
+            .terms_met(terms, &unsigned, &house, replaces, fee_cap)
+            .await?;
+        if reserving {
+            reserve_holds(coins, replaces, fee, unsigned.size, fee_cap)?;
+        }
+        let hex = self.sign_psbt(funded.psbt).await?;
+        self.signed(
+            &terms.withdrawal,
+            terms.attempt,
+            terms.kind,
+            hex,
+            unsigned.change,
+        )
+        .await
+    }
+}
+
+/// The cancel reserve of an attempt about to be signed (spec 3a-4, review round 4): the fee the
+/// cancel replacing `replaces` and this attempt, over all their coins, needs, with this attempt's
+/// `fee` and a signed size of `size` less a byte for each of its `coins` (a lower size asks a
+/// higher fee rate of the cancel). Above `cap` it is an error before any signature.
+fn reserve_holds(
+    coins: &[Outpoint],
+    replaces: &[Signed],
+    fee: u64,
+    size: u64,
+    cap: u64,
+) -> Result<(), CustodyError> {
+    let count = u64::try_from(coins.len()).map_err(|_e| overflow("the coin count"))?;
+    let lower = size.saturating_sub(count).max(1);
+    let all: BTreeSet<&Outpoint> = replaces
+        .iter()
+        .flat_map(|r| r.inputs.iter())
+        .chain(coins.iter())
+        .collect();
+    let mut pairs = replaced_pairs(replaces)?;
+    pairs.push((fee, lower));
+    let (_, needed) = replacing_fee(all.len(), &pairs)?;
+    if needed > cap {
+        return Err(CustodyError::Decode {
+            method: "cancel_reserve",
+            detail: format!(
+                "the cancel that would replace this attempt needs a fee of {needed}, above the cap {cap}; nothing is signed"
+            ),
+        });
+    }
+    Ok(())
 }
 
 impl CustodyWrite for BitcoinNode {
@@ -1633,65 +1712,16 @@ impl CustodyWrite for BitcoinNode {
         replaces: &[Signed],
         fee_cap: u64,
     ) -> Result<Signed, CustodyError> {
-        let refused = |detail: &str| CustodyError::Decode {
-            method: "sign",
-            detail: detail.to_owned(),
-        };
-        if terms.kind == AttemptKind::Cancel {
-            return self.sign_cancel(terms, replaces, fee_cap).await;
-        }
-        if terms.kind == AttemptKind::Bump {
-            return self.sign_bump(terms, replaces, fee_cap).await;
-        }
-        let Reserved::Outpoints(coins) = &terms.reserved;
-        if coins.is_empty() {
-            return Err(refused("the terms reserve no coin"));
-        }
-        let house = self.house().await?;
-        if terms.to == house {
-            return Err(refused("a withdrawal may not pay the house's own address"));
-        }
-        let options = json!({
-            "add_inputs": false,
-            "replaceable": true,
-            "changeAddress": house.as_str(),
-            "lockUnspents": false,
-            "fee_rate": self.replacing_rate(replaces).await?,
-        });
-        let funded: Funded = self
-            .call(
-                "walletcreatefundedpsbt",
-                json!([
-                    outpoints(coins),
-                    [{terms.to.as_str(): btc(terms.amount)}],
-                    0,
-                    options
-                ]),
-                true,
-            )
-            .await?;
-        let decoded: DecodedPsbt = self.call("decodepsbt", json!([funded.psbt]), false).await?;
-        let analyzed: Analyzed = self
-            .call("analyzepsbt", json!([funded.psbt]), false)
-            .await?;
-        let unsigned = Unsigned {
-            tx: decoded.tx,
-            change: u32::try_from(funded.changepos).ok(),
-            size: analyzed
-                .estimated_vsize
-                .ok_or_else(|| refused("analyzepsbt gives no estimated size"))?,
-        };
-        self.terms_met(terms, &unsigned, &house, replaces, fee_cap)
-            .await?;
-        let hex = self.sign_psbt(funded.psbt).await?;
-        self.signed(
-            &terms.withdrawal,
-            terms.attempt,
-            terms.kind,
-            hex,
-            unsigned.change,
-        )
-        .await
+        self.sign_inner(terms, replaces, fee_cap, false).await
+    }
+
+    async fn sign_reserving(
+        &self,
+        terms: &Terms,
+        replaces: &[Signed],
+        fee_cap: u64,
+    ) -> Result<Signed, CustodyError> {
+        self.sign_inner(terms, replaces, fee_cap, true).await
     }
 
     fn restore(
@@ -1814,25 +1844,6 @@ impl CustodyWrite for BitcoinNode {
 
     fn cancel_reserve(&self, coins: usize, replaces: &[Signed]) -> Result<u64, CustodyError> {
         replacing_cancel_fee(coins, replaces).map(|(_, fee)| fee)
-    }
-
-    fn planned_cancel_reserve(
-        &self,
-        terms: &Terms,
-        replaces: &[Signed],
-    ) -> Result<u64, CustodyError> {
-        let Some(this) = planned_fee(terms, replaces)? else {
-            return Ok(0);
-        };
-        let Reserved::Outpoints(planned) = &terms.reserved;
-        let coins: BTreeSet<&Outpoint> = replaces
-            .iter()
-            .flat_map(|r| r.inputs.iter())
-            .chain(planned.iter())
-            .collect();
-        let mut pairs = replaced_pairs(replaces)?;
-        pairs.push(this);
-        replacing_fee(coins.len(), &pairs).map(|(_, fee)| fee)
     }
 
     async fn mempool_height(&self, txid: &str) -> Result<Option<u64>, CustodyError> {

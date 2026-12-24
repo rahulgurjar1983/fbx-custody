@@ -537,18 +537,21 @@ pub trait CustodyWrite: Custody {
     /// [`CustodyError::Decode`] when the fee does not fit.
     fn cancel_reserve(&self, coins: usize, replaces: &[Signed]) -> Result<u64, CustodyError>;
 
-    /// [`Self::cancel_reserve`] before `terms` are signed (spec 3a-4, review round 3, K2): the fee
-    /// of the cancel that would replace `replaces` and the attempt `terms` plan, over all their
-    /// coins, with that attempt's fee and size estimated from its terms. Zero for a cancel.
+    /// [`Self::sign`] for a send or bump, refusing before the wallet signs when the cancel that
+    /// would replace `replaces` and it, over all their coins, needs a fee above `fee_cap`: the
+    /// reserve from the funded transaction's actual fee and a lower bound on its signed size
+    /// (spec 3a-4, review round 4). A cancel is signed as [`Self::sign`] signs it.
     ///
     /// # Errors
     ///
-    /// [`CustodyError::Decode`] when a fee does not fit or a replaced attempt is no transaction.
-    fn planned_cancel_reserve(
+    /// As [`Self::sign`]; [`CustodyError::Decode`] with method `cancel_reserve` for a reserve
+    /// above the cap, before any signature.
+    fn sign_reserving(
         &self,
         terms: &Terms,
         replaces: &[Signed],
-    ) -> Result<u64, CustodyError>;
+        fee_cap: u64,
+    ) -> impl Future<Output = Result<Signed, CustodyError>> + Send;
 
     /// The block height at which the transaction `txid` entered the node's mempool, or `None`
     /// when it is not there (spec 3a-4, review round 3, K3).
