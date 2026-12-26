@@ -6,38 +6,76 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 CHECK = HERE / "ci_jobs.py"
 PIN = "fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09"
+CACHE_PIN = "55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
+RUST_CACHE_PIN = "d1527c8f67ef9af357290475d4af4b0fab8f12e0"
+TOOLCHAIN_PIN = "683b588c487a69d01f6c6ddf40f036ff682cc2c8"
+INSTALL_PIN = "3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2"
 
 GOOD = f"""
 on: pull_request
 jobs:
   check:
-    runs-on: [self-hosted, dl380]
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@{PIN}
-      - run: true
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/cache@{CACHE_PIN}
+      - uses: Swatinem/rust-cache@{RUST_CACHE_PIN}
+      - uses: dtolnay/rust-toolchain@{TOOLCHAIN_PIN}
+      - uses: taiki-e/install-action@{INSTALL_PIN}
+      - id: changes
+        env:
+          BASE: ${{{{ github.event.pull_request.base.sha }}}}
+          HEAD: ${{{{ github.event.pull_request.head.sha }}}}
+        run: check/ci_changes.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD"
+      - name: a document check
+        run: python3 check/ci_jobs.py
+      - name: a Rust step
+        if: ${{{{ steps.changes.outputs.scope != 'docs' }}}}
+        run: cargo +1.96.0 test --workspace --locked
 """
 
+SECOND_JOB = GOOD + "  smoke:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: true\n"
+
 SECRET = "${{ secrets.FBX_EXCHANGE_DEPLOY_KEY }}"
+IF_LINE = "        if: ${{ steps.changes.outputs.scope != 'docs' }}\n"
 FETCH = GOOD + f"""      - env:
           FBX_EXCHANGE_DEPLOY_KEY: {SECRET}
+        if: ${{{{ steps.changes.outputs.scope != 'docs' }}}}
         run: check/exchange.sh fetch
 """
 
+NAMED = {
+    "a_job_on_a_self_hosted_label_is_refused": (
+        GOOD.replace("runs-on: ubuntu-24.04", "runs-on: [self-hosted, dl380]"),
+        "not 'ubuntu-24.04'",
+    ),
+    "an_action_not_pinned_by_sha_is_refused": (
+        GOOD.replace(f"actions/checkout@{PIN}", "actions/checkout@v6"),
+        "40-hex commit SHA",
+    ),
+    "an_action_outside_the_allow_list_is_refused": (
+        GOOD + f"      - uses: actions/setup-python@{PIN}\n",
+        "not on the allow-list",
+    ),
+}
+
 PLANTS = {
-    "a hosted runner": GOOD.replace("[self-hosted, dl380]", "ubuntu-24.04"),
-    "the fleet without its label": GOOD.replace("[self-hosted, dl380]", "[self-hosted]"),
-    "no runs-on": GOOD.replace("    runs-on: [self-hosted, dl380]\n", ""),
-    "the m93p label": GOOD.replace("[self-hosted, dl380]", "[self-hosted, fbx-custody]"),
+    "a self-hosted job": GOOD.replace("runs-on: ubuntu-24.04", "runs-on: [self-hosted, dl380]"),
+    "a self-hosted job without its label": GOOD.replace("runs-on: ubuntu-24.04", "runs-on: [self-hosted]"),
+    "no runs-on": GOOD.replace("    runs-on: ubuntu-24.04\n", ""),
+    "a runner other than ubuntu-24.04": GOOD.replace("runs-on: ubuntu-24.04", "runs-on: ubuntu-latest"),
+    "a runner label list": GOOD.replace("runs-on: ubuntu-24.04", "runs-on: [ubuntu-24.04]"),
     "setup-python": GOOD + f"      - uses: actions/setup-python@{PIN}\n",
     "setup-go": GOOD + f"      - uses: actions/setup-go@{PIN}\n",
-    "actions/cache": GOOD + f"      - uses: actions/cache@{PIN}\n",
     "actions/cache/restore": GOOD + f"      - uses: actions/cache/restore@{PIN}\n",
-    "Swatinem/rust-cache": GOOD + f"      - uses: Swatinem/rust-cache@{PIN}\n",
-    "an action pinned to a tag": GOOD.replace(f"@{PIN}", "@v6"),
-    "a second job on a hosted runner": GOOD + "  smoke:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: true\n",
+    "an action pinned to a tag": GOOD.replace(f"actions/checkout@{PIN}", "actions/checkout@v6"),
+    "a second job on a self-hosted runner": GOOD + "  smoke:\n    runs-on: [self-hosted, dl380]\n    steps:\n      - run: true\n",
     "no jobs": "on: pull_request\n",
     "setup-python in other case": GOOD + f"      - uses: actions/Setup-Python@{PIN}\n",
-    "rust-cache in other case": GOOD + f"      - uses: swatinem/rust-cache@{PIN}\n",
+    "rust-cache in other case": GOOD + f"      - uses: swatinem/rust-cache@{RUST_CACHE_PIN}\n",
     "another cache action": GOOD + f"      - uses: mozilla-actions/sccache-action@{PIN}\n",
     "a docker image by tag": GOOD + "      - uses: docker://alpine:3.20\n",
     "a service image by tag": GOOD.replace("    steps:\n", "    services:\n      postgres:\n        image: postgres:17.6\n    steps:\n"),
@@ -58,6 +96,14 @@ PLANTS = {
     "a spaced secret in run text": GOOD + "      - run: echo ${{secrets . X}}\n",
     "a bracketed secret in run text": GOOD + "      - run: echo ${{ secrets['X'] }}\n",
     "a bracketed upper-case secret in a job's env": GOOD.replace("    steps:\n", "    env:\n      K: ${{ SECRETS['X'] }}\n    steps:\n", 1),
+    "a Rust step without the condition": GOOD.replace("      - name: a Rust step\n" + IF_LINE, "      - name: a Rust step\n"),
+    "a Rust step whose condition runs it on a docs-only pull request": GOOD.replace(IF_LINE, "        if: ${{ steps.changes.outputs.scope == 'full' }}\n"),
+    "a Rust step that runs always": GOOD.replace(IF_LINE, "        if: always()\n"),
+    "a document step with the full-run condition": GOOD.replace("      - name: a document check\n", "      - name: a document check\n" + IF_LINE),
+    "a checkout without fetch-depth 0": GOOD.replace("          fetch-depth: 0\n", ""),
+    "a changes step without its id": GOOD.replace("      - id: changes\n", "      - name: changes\n"),
+    "a changes step running another command": GOOD.replace('run: check/ci_changes.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD"', "run: true"),
+    "a changes step with an if": GOOD.replace("      - id: changes\n", "      - id: changes\n        if: always()\n"),
 }
 
 COMPOSITE_GOOD = f"""
@@ -65,11 +111,12 @@ runs:
   using: composite
   steps:
     - uses: actions/checkout@{PIN}
+    - uses: actions/cache@{CACHE_PIN}
 """
 
 COMPOSITE_PLANTS = {
     "a composite action using setup-python": COMPOSITE_GOOD + f"    - uses: actions/setup-python@{PIN}\n",
-    "a composite action using a cache": COMPOSITE_GOOD + f"    - uses: actions/cache@{PIN}\n",
+    "a composite action using an action outside the allow-list": COMPOSITE_GOOD + f"    - uses: actions/cache/restore@{CACHE_PIN}\n",
     "a docker action by tag": "runs:\n  using: docker\n  image: docker://alpine:3.20\n",
     "a docker action built from a Dockerfile": "runs:\n  using: docker\n  image: Dockerfile\n",
 }
@@ -129,21 +176,36 @@ def run(text, tmp, name):
 
 def main():
     fails = 0
+    total = 0
     with tempfile.TemporaryDirectory() as tmp:
-        good = run(GOOD, tmp, "good")
-        if good.returncode != 0:
-            fails += 1
-            print(f"FAIL a fleet workflow is refused: {good.stdout}{good.stderr}")
+        for name, text in [("a hosted workflow", GOOD), ("a second job on ubuntu-24.04", SECOND_JOB)]:
+            total += 1
+            r = run(text, tmp, f"good-{total}")
+            if r.returncode != 0:
+                fails += 1
+                print(f"FAIL {name} is refused: {r.stdout}{r.stderr}")
+        for name, (text, phrase) in NAMED.items():
+            total += 1
+            r = run(text, tmp, f"named-{total}")
+            if r.returncode == 0:
+                fails += 1
+                print(f"FAIL {name} is taken")
+            elif phrase not in r.stdout + r.stderr:
+                fails += 1
+                print(f"FAIL {name} is refused, but not for {phrase!r}: {r.stdout}{r.stderr}")
+        total += 1
         fetch = run(FETCH, tmp, "fetch")
         if fetch.returncode != 0:
             fails += 1
             print(f"FAIL a secret in the env of the step that only runs check/exchange.sh fetch is refused: {fetch.stdout}{fetch.stderr}")
         for i, (what, text) in enumerate(PLANTS.items()):
+            total += 1
             r = run(text, tmp, f"plant{i}")
             if r.returncode == 0:
                 fails += 1
                 print(f"FAIL {what} is taken")
         pinned = "alpine@sha256:" + "a" * 64
+        total += 1
         good_tree = run_tree(
             GOOD.replace("    steps:\n", f"    container: {pinned}\n    services:\n      postgres:\n        image: postgres:17.6@sha256:{'b' * 64}\n    steps:\n")
             + f"      - uses: docker://{pinned}\n      - uses: ./.github/actions/tools\n",
@@ -154,29 +216,37 @@ def main():
         )
         if good_tree.returncode != 0:
             fails += 1
-            print(f"FAIL a fleet tree with pinned images, a clean composite action and a pinned Dockerfile is refused: {good_tree.stdout}{good_tree.stderr}")
-        hidden = run_tree(GOOD.replace("[self-hosted, dl380]", "ubuntu-24.04"), None, "yaml", tmp)
+            print(f"FAIL a hosted tree with pinned images, a clean composite action and a pinned Dockerfile is refused: {good_tree.stdout}{good_tree.stderr}")
+        total += 1
+        hidden_good = run_tree(GOOD, None, "yaml", tmp)
+        if hidden_good.returncode != 0:
+            fails += 1
+            print(f"FAIL a hosted workflow in a .yaml file is refused: {hidden_good.stdout}{hidden_good.stderr}")
+        total += 1
+        hidden = run_tree(GOOD.replace("runs-on: ubuntu-24.04", "runs-on: [self-hosted, dl380]"), None, "yaml", tmp)
         if hidden.returncode == 0:
             fails += 1
-            print("FAIL a hosted job in a .yaml workflow is taken")
+            print("FAIL a self-hosted job in a .yaml workflow is taken")
         for what, text in COMPOSITE_PLANTS.items():
+            total += 1
             r = run_tree(GOOD, text, "yml", tmp)
             if r.returncode == 0:
                 fails += 1
                 print(f"FAIL {what} is taken")
+        total += 1
         missing = run_tree(GOOD, None, "yml", tmp, None)
         if missing.returncode == 0 or "Dockerfile" not in missing.stdout + missing.stderr:
             fails += 1
             print(f"FAIL a tree with no Dockerfile is taken or not named: {missing.stdout}{missing.stderr}")
         for what, text in DOCKERFILE_PLANTS.items():
+            total += 1
             r = run_tree(GOOD, None, "yml", tmp, text)
             if r.returncode == 0:
                 fails += 1
                 print(f"FAIL {what} is taken")
     if fails:
         sys.exit(f"{fails} failed")
-    total = len(PLANTS) + len(COMPOSITE_PLANTS) + len(DOCKERFILE_PLANTS) + 2
-    print(f"PASS: the CI job check refuses {total} planted workflows, actions and Dockerfiles and passes two fleet trees and a fetch step with its secret")
+    print(f"PASS: the CI job check refuses every planted workflow, action and Dockerfile and passes hosted trees and a fetch step with its secret ({total} checks)")
 
 
 if __name__ == "__main__":

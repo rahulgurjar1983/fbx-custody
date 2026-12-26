@@ -1275,7 +1275,32 @@ impl Loser {
 }
 
 type Rewrite = dyn Fn(&mut serde_json::Value) + Send + Sync;
-type Rules = Vec<(String, Arc<Rewrite>)>;
+
+/// The `Rewriter`'s rules: JSON rewrites and status replacements, each for one path.
+#[derive(Default)]
+struct Rules {
+    rewrites: Vec<(String, Arc<Rewrite>)>,
+    statuses: Vec<(String, u16)>,
+}
+
+impl Rules {
+    fn rewrites(&self, path: &str) -> Vec<Arc<Rewrite>> {
+        self.rewrites
+            .iter()
+            .filter(|(wanted, _)| wanted == path)
+            .map(|(_, rewrite)| Arc::clone(rewrite))
+            .collect()
+    }
+
+    fn status(&self, path: &str, status: reqwest::StatusCode) -> reqwest::StatusCode {
+        self.statuses
+            .iter()
+            .find(|(wanted, _)| wanted == path)
+            .map_or(status, |(_, code)| {
+                reqwest::StatusCode::from_u16(*code).expect("a status")
+            })
+    }
+}
 
 /// A pass-through HTTP proxy in front of the exchange's custody listener that rewrites the JSON
 /// of the answer to each chosen path, as a faulty custody report does (plan 1zo).
@@ -1318,7 +1343,7 @@ impl Rewriter {
             .await
             .expect("a port");
         let port = listener.local_addr().expect("an address").port();
-        let rules: Arc<std::sync::Mutex<Rules>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let rules = Arc::new(std::sync::Mutex::new(Rules::default()));
         let kept = Arc::clone(&rules);
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -1351,13 +1376,13 @@ impl Rewriter {
                         .to_vec();
                     let path = request.target.split('?').next().unwrap_or_default();
                     if let Ok(mut value) = serde_json::from_slice(&bytes) {
-                        for (wanted, rewrite) in kept.lock().expect("the rewrite rules").iter() {
-                            if wanted == path {
-                                rewrite(&mut value);
-                            }
+                        let matching = kept.lock().expect("the rewrite rules").rewrites(path);
+                        for rewrite in matching {
+                            rewrite(&mut value);
                         }
                         bytes = serde_json::to_vec(&value).expect("JSON");
                     }
+                    let status = kept.lock().expect("the rewrite rules").status(path, status);
                     let head = format!(
                         "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         status.as_u16(),
@@ -1375,6 +1400,15 @@ impl Rewriter {
         Self { port, rules }
     }
 
+    /// Answers `path` with `status` in place of the exchange's, once the exchange has answered.
+    pub fn answer_status(&self, path: &str, status: u16) {
+        self.rules
+            .lock()
+            .expect("the rewrite rules")
+            .statuses
+            .push((path.to_owned(), status));
+    }
+
     /// Rewrites the JSON answer to `path` with `rewrite`, in the order added.
     pub fn rewrite(
         &self,
@@ -1385,6 +1419,7 @@ impl Rewriter {
         self.rules
             .lock()
             .expect("the rewrite rules")
+            .rewrites
             .push((path.to_owned(), rewrite));
     }
 }
