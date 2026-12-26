@@ -21,6 +21,14 @@ fn an_ethereum_amount_above_the_journal_bound_is_refused() {
 }
 
 #[test]
+fn amount_sums_above_the_journal_bound_are_refused() {
+    let below = Amount::new(AMOUNT_BOUND - 1).expect("below the bound");
+    assert_eq!(below.checked_add(Amount::from(1u64)), Some(Amount::MAX));
+    assert_eq!(Amount::MAX.checked_add(Amount::from(1u64)), None);
+    assert_eq!(Amount::MAX.checked_add(Amount::MAX), None);
+}
+
+#[test]
 fn ethereum_networks_use_their_rail_names() {
     assert_eq!(Network::EthereumSepolia.name(), "ethereum-sepolia");
     assert_eq!(Network::EthereumMainnet.name(), "ethereum");

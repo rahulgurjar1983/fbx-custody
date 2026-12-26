@@ -1192,7 +1192,7 @@ impl Custody for BitcoinNode {
 mod tests {
     use std::sync::{Arc, PoisonError};
 
-    use super::{CustodyError, Link, Mark, Rpc, registry, wallet_exclusion};
+    use super::{Amount, CustodyError, Link, Mark, Rpc, held_amount, registry, wallet_exclusion};
 
     fn registered(name: &str) -> bool {
         registry()
@@ -1266,5 +1266,22 @@ mod tests {
         ] {
             assert!(!shown.contains(secret), "{secret} printed: {shown}");
         }
+    }
+
+    #[test]
+    fn a_balance_above_the_journal_bound_is_an_amount_refusal() {
+        let bound = i128::try_from(Amount::MAX.get()).expect("the bound fits in i128");
+        assert_eq!(
+            held_amount(bound, 10).expect("the bound is allowed"),
+            Amount::MAX
+        );
+        assert!(matches!(
+            held_amount(bound + 1, 10),
+            Err(CustodyError::Amount(_))
+        ));
+        assert!(matches!(
+            held_amount(-1, 10),
+            Err(CustodyError::Decode { .. })
+        ));
     }
 }
