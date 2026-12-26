@@ -414,12 +414,12 @@ impl Settings {
         })
     }
 
-    /// Checks the settings against the journal the exchange serves: its launch hash, its rails,
-    /// and the settings a mainnet journal needs.
+    /// Checks the settings against the journal the exchange serves, including its profile.
     ///
     /// # Errors
-    /// Another journal's launch hash, a rail the journal does not have, or a mainnet journal
-    /// without the settings it needs or under `FBX_BITCOIN_PILOT`, named.
+    /// Another journal's launch hash, a rail the journal does not have, a mainnet or pilot-rules
+    /// journal the hot service refuses, or a mainnet journal without the settings it needs or
+    /// under `FBX_BITCOIN_PILOT`, named.
     pub fn check_journal(&self, journal: &Journal) -> Result<(), Refused> {
         if journal.launch != self.journal {
             return Err(Refused::new(
@@ -467,6 +467,16 @@ impl Settings {
                     format!("must be at least {MAINNET_WATCH_BLOCKS} on a mainnet journal"),
                 ));
             }
+        }
+        if journal.mainnet || journal.pilot_rules {
+            return Err(Refused::new(
+                "FBX_CUSTODY_JOURNAL",
+                if journal.mainnet {
+                    "is a mainnet journal: this service refuses a manual launch"
+                } else {
+                    "runs the manual (pilot) rules: the manual adapter serves it, not this service"
+                },
+            ));
         }
         Ok(())
     }
@@ -563,8 +573,8 @@ pub struct AssetLimits {
     pub ceiling: String,
     /// The most one account may withdraw per UTC day.
     pub day: Option<String>,
-    /// The most one account's credited deposits may come to per UTC day: a pilot-rules journal's
-    /// limits name it for every asset, any other journal's for none (plan 1zs section 3.2).
+    /// The most one account's credited deposits may come to per UTC day; only a pilot-rules
+    /// journal's limits name a non-null value (plan 1zs section 3.2).
     #[serde(default)]
     pub deposit_day: Option<String>,
     /// The most every account together may withdraw per UTC day.
@@ -593,7 +603,8 @@ pub struct MarketLimits {
 /// The journal the exchange serves (spec 1o section 3, `journal`; spec 1z section 5).
 ///
 /// It decodes only an answer that carries both `limits` and `markets`, both `null` or both
-/// given.
+/// given, and only one that establishes a profile: a test-rules journal's null pair or four-asset
+/// limits, or a pilot-rules answer the hot service refuses.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "JournalAnswer")]
 pub struct Journal {
@@ -607,7 +618,12 @@ pub struct Journal {
     pub limits: Option<BTreeMap<String, AssetLimits>>,
     /// The launch terms' market limits, by market; `None` on a journal launched with no terms.
     pub markets: Option<BTreeMap<String, MarketLimits>>,
+    /// Whether the journal runs the pilot (manual) rules: the explicit `pilot_rules` boolean when
+    /// the answer gives one, or an older answer whose limits name a non-null `deposit_day`.
+    pub pilot_rules: bool,
 }
+
+const TEST_RULE_ASSETS: [&str; 4] = ["BTC", "ETH", "TRX", "USDT"];
 
 #[derive(Deserialize)]
 struct JournalAnswer {
@@ -618,6 +634,29 @@ struct JournalAnswer {
     limits: Option<BTreeMap<String, AssetLimits>>,
     #[serde(deserialize_with = "Option::deserialize")]
     markets: Option<BTreeMap<String, MarketLimits>>,
+    #[serde(default, deserialize_with = "explicit_bool")]
+    pilot_rules: Option<bool>,
+}
+
+fn explicit_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    <bool as Deserialize>::deserialize(deserializer).map(Some)
+}
+
+fn deposit_day_named(limits: Option<&BTreeMap<String, AssetLimits>>) -> bool {
+    limits.is_some_and(|by_asset| by_asset.values().any(|asset| asset.deposit_day.is_some()))
+}
+
+fn test_rules_limits(limits: Option<&BTreeMap<String, AssetLimits>>) -> bool {
+    let Some(by_asset) = limits else {
+        return true;
+    };
+    TEST_RULE_ASSETS
+        .iter()
+        .all(|asset| by_asset.contains_key(*asset))
+        && by_asset.len() == TEST_RULE_ASSETS.len()
 }
 
 impl TryFrom<JournalAnswer> for Journal {
@@ -627,12 +666,34 @@ impl TryFrom<JournalAnswer> for Journal {
         if answer.limits.is_some() != answer.markets.is_some() {
             return Err("limits and markets must be both null or both given".to_owned());
         }
+        let pilot_rules = match answer.pilot_rules {
+            Some(true) => true,
+            Some(false) => {
+                if deposit_day_named(answer.limits.as_ref()) {
+                    return Err("pilot_rules is false but a limit names deposit_day".to_owned());
+                }
+                if !test_rules_limits(answer.limits.as_ref()) {
+                    return Err("the limits are not the four test-rules assets".to_owned());
+                }
+                false
+            }
+            None => {
+                if deposit_day_named(answer.limits.as_ref()) {
+                    true
+                } else if test_rules_limits(answer.limits.as_ref()) {
+                    false
+                } else {
+                    return Err("the limits are not the four test-rules assets".to_owned());
+                }
+            }
+        };
         Ok(Self {
             launch: answer.launch,
             mainnet: answer.mainnet,
             rails: answer.rails,
             limits: answer.limits,
             markets: answer.markets,
+            pilot_rules,
         })
     }
 }
