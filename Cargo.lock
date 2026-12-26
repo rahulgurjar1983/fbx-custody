@@ -521,6 +521,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "fbx-custody-manual"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "bitcoin",
+ "corepc-node",
+ "fbx-custody-api",
+ "fbx-custody-manual",
+ "fbx-custody-node",
+ "fbx-custody-service",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-postgres",
+ "tokio-rustls",
+ "url",
+]
+
+[[package]]
 name = "fbx-custody-node"
 version = "0.1.0"
 dependencies = [
