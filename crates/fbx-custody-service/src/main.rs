@@ -5,7 +5,8 @@ use std::process::ExitCode;
 use fbx_custody_node::{BitcoinNode, Rpc};
 use fbx_custody_service::pass::{Page, Rail, Service};
 use fbx_custody_service::{
-    EXIT_REFUSED, Exchange, FIRST_CALL_BOUND, Holder, Lease, Settings, SystemClock, TICK,
+    CallError, EXIT_REFUSED, Exchange, FIRST_CALL_BOUND, Holder, Lease, Refused, Settings,
+    SystemClock, TICK,
 };
 
 #[tokio::main]
@@ -25,6 +26,12 @@ async fn main() -> ExitCode {
     let journal = loop {
         match exchange.journal(FIRST_CALL_BOUND).await {
             Ok(journal) => break journal,
+            Err(error @ CallError::Decode(_)) => {
+                return refuse(&Refused {
+                    setting: "FBX_CUSTODY_JOURNAL".to_owned(),
+                    detail: error.to_string(),
+                });
+            }
             Err(error) => {
                 let text = error.to_string();
                 if waiting.as_ref() != Some(&text) {
