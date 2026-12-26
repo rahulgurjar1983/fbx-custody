@@ -10,6 +10,8 @@ CACHE_PIN = "55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
 RUST_CACHE_PIN = "d1527c8f67ef9af357290475d4af4b0fab8f12e0"
 TOOLCHAIN_PIN = "683b588c487a69d01f6c6ddf40f036ff682cc2c8"
 INSTALL_PIN = "3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2"
+INVENTORY = 'python3 check/test_inventory.py "$RUNNER_TEMP/cargo-test.log" --require-file check/required_tests.txt'
+REQUIRED_LIST = "tests/plan.rs\ntests/session.rs\n"
 
 GOOD = f"""
 on: pull_request
@@ -34,7 +36,10 @@ jobs:
         run: python3 check/ci_jobs.py
       - name: a Rust step
         if: ${{{{ steps.changes.outputs.scope != 'docs' }}}}
-        run: cargo +1.96.0 test --workspace --locked
+        run: |
+          set -o pipefail
+          cargo +1.96.0 test --workspace --locked 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"
+          {INVENTORY} | tee -a "$GITHUB_STEP_SUMMARY"
 """
 
 SECOND_JOB = GOOD + "  smoke:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: true\n"
@@ -59,6 +64,14 @@ NAMED = {
     "an_action_outside_the_allow_list_is_refused": (
         GOOD + f"      - uses: actions/setup-python@{PIN}\n",
         "not on the allow-list",
+    ),
+    "the_test_step_naming_its_binaries_after_require_is_refused": (
+        GOOD.replace(INVENTORY, INVENTORY.replace("--require-file check/required_tests.txt", "--require tests/plan.rs tests/session.rs")),
+        "check/required_tests.txt",
+    ),
+    "the_test_step_without_the_required_file_is_refused": (
+        GOOD.replace(f"          {INVENTORY} | tee -a \"$GITHUB_STEP_SUMMARY\"\n", ""),
+        "--require-file check/required_tests.txt",
     ),
 }
 
@@ -104,6 +117,14 @@ PLANTS = {
     "a changes step without its id": GOOD.replace("      - id: changes\n", "      - name: changes\n"),
     "a changes step running another command": GOOD.replace('run: check/ci_changes.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD"', "run: true"),
     "a changes step with an if": GOOD.replace("      - id: changes\n", "      - id: changes\n        if: always()\n"),
+    "a test step with both the required file and --require": GOOD.replace(INVENTORY, INVENTORY + " --require tests/session.rs"),
+    "a test step with --require before the required file": GOOD.replace("--require-file check/required_tests.txt", "--require tests/session.rs --require-file check/required_tests.txt"),
+    "a test step with --require= on the line": GOOD.replace(INVENTORY, INVENTORY + " --require=tests/session.rs"),
+    "a test step reading another required file": GOOD.replace("--require-file check/required_tests.txt", "--require-file check/other.txt"),
+    "a test step reading the required file under another name": GOOD.replace("--require-file check/required_tests.txt", "--require-file ./check/required_tests.txt"),
+    "a check job with no workspace test step": GOOD.replace("cargo +1.96.0 test --workspace --locked", "cargo +1.96.0 clippy --workspace --locked").replace(f"          {INVENTORY} | tee -a \"$GITHUB_STEP_SUMMARY\"\n", ""),
+    "a second workspace test step that names its binaries": GOOD + "      - if: ${{ steps.changes.outputs.scope != 'docs' }}\n        run: |\n          cargo +1.96.0 test --workspace --locked > t.log\n          python3 check/test_inventory.py t.log --require tests/session.rs\n",
+    "an inventory with --require in another job": SECOND_JOB.replace("      - run: true\n", "      - run: python3 check/test_inventory.py t.log --require tests/session.rs\n"),
 }
 
 COMPOSITE_GOOD = f"""
@@ -153,7 +174,7 @@ DOCKERFILE_PLANTS = {
 }
 
 
-def run_tree(workflow, composite, yaml_suffix, tmp, dockerfile=DOCKERFILE_GOOD):
+def run_tree(workflow, composite, yaml_suffix, tmp, dockerfile=DOCKERFILE_GOOD, required=REQUIRED_LIST):
     root = Path(tmp) / "tree"
     if root.exists():
         import shutil
@@ -165,6 +186,9 @@ def run_tree(workflow, composite, yaml_suffix, tmp, dockerfile=DOCKERFILE_GOOD):
         (root / ".github" / "actions" / "tools" / "action.yml").write_text(composite)
     if dockerfile is not None:
         (root / "Dockerfile").write_text(dockerfile)
+    if required is not None:
+        (root / "check").mkdir()
+        (root / "check" / "required_tests.txt").write_text(required)
     return subprocess.run([sys.executable, "-I", str(CHECK), "--root", str(root)], capture_output=True, text=True)
 
 
@@ -238,6 +262,14 @@ def main():
         if missing.returncode == 0 or "Dockerfile" not in missing.stdout + missing.stderr:
             fails += 1
             print(f"FAIL a tree with no Dockerfile is taken or not named: {missing.stdout}{missing.stderr}")
+        total += 1
+        no_list = run_tree(GOOD, None, "yml", tmp, DOCKERFILE_GOOD, None)
+        if no_list.returncode == 0:
+            fails += 1
+            print("FAIL a_tree_without_check_required_tests_txt_is_refused: a tree with no check/required_tests.txt is taken")
+        elif "check/required_tests.txt" not in no_list.stdout + no_list.stderr:
+            fails += 1
+            print(f"FAIL a_tree_without_check_required_tests_txt_is_refused: refused, but not naming check/required_tests.txt: {no_list.stdout}{no_list.stderr}")
         for what, text in DOCKERFILE_PLANTS.items():
             total += 1
             r = run_tree(GOOD, None, "yml", tmp, text)
