@@ -9,6 +9,8 @@
 //! It writes no file. A signature lives in its memory from the device's answer to the `prepared`
 //! call, and is dropped there; what it broadcasts it reads back from the journal.
 
+pub mod funding_stop;
+
 use std::fmt;
 use std::time::Duration;
 
