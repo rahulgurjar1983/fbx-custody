@@ -523,8 +523,8 @@ pub struct AssetLimits {
     pub ceiling: String,
     /// The most one account may withdraw per UTC day.
     pub day: Option<String>,
-    /// The most one account's credited deposits may come to per UTC day: a pilot-rules journal's
-    /// limits name it for every asset, any other journal's for none (plan 1zs section 3.2).
+    /// The most one account's credited deposits may come to per UTC day; only a pilot-rules
+    /// journal's limits name a non-null value (plan 1zs section 3.2).
     #[serde(default)]
     pub deposit_day: Option<String>,
     /// The most every account together may withdraw per UTC day.

@@ -156,7 +156,7 @@ timer and only while the shared lease state holds the lease, so two lines are at
 
 Before it opens a wallet, the binary classifies the journal and refuses a manual launch:
 `mainnet: true`, a `pilot_rules: true` answer, or an older answer whose limits name a
-`deposit_day`. An older test-rules answer (an explicit null limits and markets pair, or
+non-null `deposit_day`. An older test-rules answer (an explicit null limits and markets pair, or
 certification's four-asset limits) still starts; a missing, malformed or inconsistent answer
 does not decode (spec 6, S6a0).
 
