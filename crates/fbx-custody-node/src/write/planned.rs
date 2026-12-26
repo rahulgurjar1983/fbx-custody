@@ -11,7 +11,7 @@ use bitcoin::hashes::Hash as _;
 use bitcoin::secp256k1::{Message, Secp256k1};
 use bitcoin::sighash::SighashCache;
 use bitcoin::{Amount, CompressedPublicKey, EcdsaSighashType, ScriptBuf, Transaction};
-use fbx_custody_api::{AttemptKind, CustodyError, CustodyWrite, Outpoint, Reserved, Signed, Terms};
+use fbx_custody_api::{AttemptKind, CustodyError, CustodyWrite, Outpoint, Signed, Terms};
 use serde_json::json;
 
 use super::{
@@ -74,7 +74,7 @@ impl BitcoinNode {
         if terms.kind != AttemptKind::Send {
             return Err(plan_refused("only a send is planned for a device"));
         }
-        let Reserved::Outpoints(coins) = &terms.reserved;
+        let coins = terms.reserved.coins()?;
         if coins.is_empty() {
             return Err(plan_refused("the terms reserve no coin"));
         }
