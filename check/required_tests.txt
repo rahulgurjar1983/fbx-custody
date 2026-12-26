@@ -1,0 +1,17 @@
+tests/amounts.rs
+tests/bitcoin_amounts.rs
+tests/cancel.rs
+tests/clock.rs
+tests/cut_and_reservations.rs
+tests/deposits.rs
+tests/harness.rs
+tests/pilot_certs.rs
+tests/pilot_wallet.rs
+tests/plan.rs
+tests/provider_urls_never_print.rs
+tests/reconciliation.rs
+tests/recovery.rs
+tests/service.rs
+tests/session.rs
+tests/url_secrets_never_print.rs
+tests/withdrawals.rs

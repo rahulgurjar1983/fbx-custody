@@ -31,6 +31,10 @@ CHANGES_ENV = {
 FULL_IF = "${{ steps.changes.outputs.scope != 'docs' }}"
 GATE_MARK = "steps.changes.outputs.scope"
 CLEANUP_RUNS = {"check/ci_cleanup.sh", "check/exchange.sh stop"}
+REQUIRED_FILE = "check/required_tests.txt"
+INVENTORY_RUN = f'python3 check/test_inventory.py "$RUNNER_TEMP/cargo-test.log" --require-file {REQUIRED_FILE}'
+WORKSPACE_TEST = re.compile(r"\bcargo\s+\+\S+\s+test\s+--workspace\b")
+REQUIRE_FLAG = re.compile(r"(?<!\S)--require(?![\w-])")
 HEAVY_RUN = re.compile(
     r"\bcargo\s+(?:\+[^\s]+|(?:audit|deny|build|check|clippy|doc|fmt|hack|metadata|run|test|udeps)\b)"
     r"|\bdocker\b"
@@ -153,6 +157,24 @@ def step_gate_problems(job, name, job_id):
     return found
 
 
+def inventory_problems(job, where, check_job):
+    steps = job.get("steps") if isinstance(job, dict) else None
+    found, tests = [], 0
+    for step in steps if isinstance(steps, list) else []:
+        run = str(step.get("run", "")) if isinstance(step, dict) else ""
+        label = (step.get("name") if isinstance(step, dict) else None) or " ".join(run.split())[:60]
+        if "check/test_inventory.py" in run and REQUIRE_FLAG.search(run):
+            found.append(f"{where} step {label!r}: names test binaries after --require; the required binaries live in {REQUIRED_FILE}")
+        if not check_job or not WORKSPACE_TEST.search(run):
+            continue
+        tests += 1
+        if not any(line.strip() == INVENTORY_RUN or line.strip().startswith(INVENTORY_RUN + " ") for line in run.splitlines()):
+            found.append(f"{where} step {label!r}: the workspace test step does not run {INVENTORY_RUN!r}")
+    if check_job and tests == 0:
+        found.append(f"{where}: has no workspace test step that runs {INVENTORY_RUN!r}")
+    return found
+
+
 def workflow_problems(workflow, name):
     jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
     if not isinstance(jobs, dict) or not jobs:
@@ -169,6 +191,7 @@ def workflow_problems(workflow, name):
         for service, spec in (services.items() if isinstance(services, dict) else [("services", services)]):
             found += image_problems(spec.get("image") if isinstance(spec, dict) else None, f"{where} service {service}")
         found += step_problems(job.get("steps"), where)
+        found += inventory_problems(job, where, str(job_id) == "check")
         if str(job_id) == "check":
             found += step_gate_problems(job, name, job_id)
     return found + secret_problems(workflow, name)
@@ -269,13 +292,15 @@ def main():
             fails.append(f"{path.name}: there is no Dockerfile at the repository root")
             continue
         fails += dockerfile_problems(path.read_text(), path.name)
+    if not args.files and not (args.root / REQUIRED_FILE).is_file():
+        fails.append(f"{REQUIRED_FILE}: there is no list of the test binaries CI requires")
     for f in fails:
         print(f"FAIL {f}")
     if fails:
         sys.exit(f"{len(fails)} failed")
     print(
         f"PASS: every job in {len(workflows)} workflow file(s) runs on {RUNNER}, and every step there or in "
-        f"{len(actions)} local action(s) uses an action on the allow-list pinned by a full commit SHA, and every step, service and job image is pinned, and a secret is only in the env of a step that runs {FETCH_ONLY!r} alone, and {len(dockerfiles)} Dockerfile(s) pin every base image by digest, end as a user other than root and name no secret"
+        f"{len(actions)} local action(s) uses an action on the allow-list pinned by a full commit SHA, and every step, service and job image is pinned, and a secret is only in the env of a step that runs {FETCH_ONLY!r} alone, and {len(dockerfiles)} Dockerfile(s) pin every base image by digest, end as a user other than root and name no secret, and the workspace test step requires the binaries in {REQUIRED_FILE}"
     )
 
 

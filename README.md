@@ -88,8 +88,11 @@ reconciliation of what the wallet holds against what moved. It never runs in pro
 - Actions: `address <tester>`, `deposits`, `send <withdrawal> <tester> <address> <satoshis>`,
   `bump <withdrawal>`, `rebroadcast <withdrawal>`, `status`, `report`.
 - Verify: `eval "$(check/bitcoind.sh)"`, then `cargo test --workspace --locked > test.log 2>&1 &&
-  python3 check/test_inventory.py test.log`: `PASS`, with every test binary's count (CI writes the same
-  table to its job summary).
+  python3 check/test_inventory.py test.log --require-file check/required_tests.txt`: `PASS`, with
+  every test binary's count (CI writes the same table to its job summary). It fails when a binary
+  in `check/required_tests.txt` did not run or ran no test. That file holds one path a line,
+  sorted bytewise, with no blank, duplicate or comment line; a slice that adds a test binary adds
+  its line there (`python3 check/test_inventory_selftest.py`: `PASS`).
 
 ## The custody service (spec 3a-3, slices 1 and 2)
 
