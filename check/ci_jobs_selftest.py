@@ -14,12 +14,26 @@ jobs:
     runs-on: [self-hosted, dl380]
     steps:
       - uses: actions/checkout@{PIN}
-      - run: true
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: changes
+        env:
+          BASE: ${{{{ github.event.pull_request.base.sha }}}}
+          HEAD: ${{{{ github.event.pull_request.head.sha }}}}
+        run: check/ci_changes.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD"
+      - name: a document check
+        run: python3 check/ci_jobs.py
+      - name: a Rust step
+        if: ${{{{ steps.changes.outputs.scope != 'docs' }}}}
+        run: cargo +1.96.0 test --workspace --locked
 """
 
 SECRET = "${{ secrets.FBX_EXCHANGE_DEPLOY_KEY }}"
+IF_LINE = "        if: ${{ steps.changes.outputs.scope != 'docs' }}\n"
 FETCH = GOOD + f"""      - env:
           FBX_EXCHANGE_DEPLOY_KEY: {SECRET}
+        if: ${{{{ steps.changes.outputs.scope != 'docs' }}}}
         run: check/exchange.sh fetch
 """
 
@@ -58,6 +72,14 @@ PLANTS = {
     "a spaced secret in run text": GOOD + "      - run: echo ${{secrets . X}}\n",
     "a bracketed secret in run text": GOOD + "      - run: echo ${{ secrets['X'] }}\n",
     "a bracketed upper-case secret in a job's env": GOOD.replace("    steps:\n", "    env:\n      K: ${{ SECRETS['X'] }}\n    steps:\n", 1),
+    "a Rust step without the condition": GOOD.replace("      - name: a Rust step\n" + IF_LINE, "      - name: a Rust step\n"),
+    "a Rust step whose condition runs it on a docs-only pull request": GOOD.replace(IF_LINE, "        if: ${{ steps.changes.outputs.scope == 'full' }}\n"),
+    "a Rust step that runs always": GOOD.replace(IF_LINE, "        if: always()\n"),
+    "a document step with the full-run condition": GOOD.replace("      - name: a document check\n", "      - name: a document check\n" + IF_LINE),
+    "a checkout without fetch-depth 0": GOOD.replace("          fetch-depth: 0\n", ""),
+    "a changes step without its id": GOOD.replace("      - id: changes\n", "      - name: changes\n"),
+    "a changes step running another command": GOOD.replace('run: check/ci_changes.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD"', "run: true"),
+    "a changes step with an if": GOOD.replace("      - id: changes\n", "      - id: changes\n        if: always()\n"),
 }
 
 COMPOSITE_GOOD = f"""
