@@ -669,6 +669,47 @@ async fn an_old_test_rules_journal_answer_without_the_flag_still_starts() {
 }
 
 #[tokio::test]
+async fn an_explicit_test_rules_journal_answer_with_the_flag_false_still_starts() {
+    let pki = Pki::new();
+    let launch = "ab".repeat(32);
+    for (case, limits, markets) in [
+        ("four-asset limits", old_test_limits(), old_markets()),
+        (
+            "null limits and markets",
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+        ),
+    ] {
+        let mut answer = journal_body(
+            &launch,
+            false,
+            "BTC/bitcoin-regtest",
+            &limits,
+            &markets,
+        );
+        answer["pilot_rules"] = serde_json::json!(false);
+        let exchange = Answerer::start(&pki, answer.to_string()).await;
+        let (node_port, connections) = counted_node().await;
+        let mut service = Service::new(&pki, exchange.port);
+        service.set("FBX_CUSTODY_JOURNAL", &launch);
+        service.set(
+            "FBX_BITCOIN_RPC_URL",
+            &format!("http://127.0.0.1:{node_port}"),
+        );
+        let (exit, stderr) = Service::run_for(&service.settings, Duration::from_secs(2)).await;
+        assert_eq!(exit, None, "{case}: the service stays up: {stderr}");
+        assert!(
+            !stderr.contains("FBX_CUSTODY_JOURNAL") && !stderr.contains("does not decode"),
+            "{case}: the explicit test-rules flag is accepted: {stderr}"
+        );
+        assert!(
+            connections.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "{case}: the service passes the journal check and reaches the node"
+        );
+    }
+}
+
+#[tokio::test]
 async fn another_journals_launch_hash_is_refused() {
     let pki = Pki::new();
     let server = Server::start(&pki).await;
@@ -1064,7 +1105,8 @@ async fn a_lost_exchange_makes_the_binary_say_lease_lost() {
 #[tokio::test]
 async fn a_journal_answer_without_both_limits_and_markets_is_refused() {
     let pki = Pki::new();
-    let limits = serde_json::json!({"BTC": {"ceiling": "2100000000000000", "day": "5000000", "exchange_day": null, "net": null}});
+    let single = serde_json::json!({"BTC": {"ceiling": "2100000000000000", "day": "5000000", "exchange_day": null, "net": null}});
+    let limits = old_test_limits();
     let markets = serde_json::json!({"BTC-USDT": {"max_lots": 10_000, "max_open": 200, "max_price": 10_000_000_000_u64, "max_value": "1000000000000", "min_price": 1}});
     let null = serde_json::Value::Null;
     let answer = |limits: Option<&serde_json::Value>, markets: Option<&serde_json::Value>| {
@@ -1097,6 +1139,7 @@ async fn a_journal_answer_without_both_limits_and_markets_is_refused() {
         (Some(&null), Some(&markets), "only markets given"),
         (None, Some(&markets), "limits missing, markets given"),
         (Some(&limits), None, "limits given, markets missing"),
+        (Some(&single), Some(&markets), "one asset given"),
     ];
     let mut runs = Vec::new();
     for (limits, markets, why) in refused {
