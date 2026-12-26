@@ -11,10 +11,16 @@ mod common;
 use common::proxy::{Proxy, Step};
 use common::{Chain, account};
 
-fn amounts(deposits: &[Deposit]) -> Vec<(String, u64, u32)> {
+fn amounts(deposits: &[Deposit]) -> Vec<(String, u128, u32)> {
     deposits
         .iter()
-        .map(|d| (d.identity.txid.clone(), d.identity.amount, d.identity.k))
+        .map(|d| {
+            (
+                d.identity.txid.clone(),
+                d.identity.amount.into(),
+                d.identity.k,
+            )
+        })
         .collect()
 }
 
@@ -76,7 +82,7 @@ async fn deposit_waits_for_finality() {
     assert_eq!(d.identity.txid, txid);
     assert_eq!(d.identity.token, None);
     assert_eq!(d.identity.to, to);
-    assert_eq!(d.identity.amount, 150_000);
+    assert_eq!(u128::from(d.identity.amount), 150_000);
     assert_eq!(d.identity.k, 0);
     assert_eq!(d.block.hash, mined[0]);
     assert_eq!(d.block.height, chain.tip() - 5);
@@ -209,10 +215,16 @@ async fn balance_counts_only_blocks_up_to_its_height() {
     let funded = chain.tip();
     chain.pay(to.as_str(), 250_000);
     chain.mine(1);
-    assert_eq!(custody.balance(funded - 1).await.expect("a balance"), 0);
-    assert_eq!(custody.balance(funded).await.expect("a balance"), 1_000_000);
     assert_eq!(
-        custody.balance(funded + 1).await.expect("a balance"),
+        u128::from(custody.balance(funded - 1).await.expect("a balance")),
+        0
+    );
+    assert_eq!(
+        u128::from(custody.balance(funded).await.expect("a balance")),
+        1_000_000
+    );
+    assert_eq!(
+        u128::from(custody.balance(funded + 1).await.expect("a balance")),
         1_250_000
     );
     assert_eq!(chain.block_at(funded).len(), 64);
@@ -237,12 +249,12 @@ async fn balance_counts_only_blocks_up_to_its_height() {
     chain.mine(1);
     let paid_at = chain.tip();
     assert_eq!(
-        custody.balance(paid_at - 1).await.expect("a balance"),
+        u128::from(custody.balance(paid_at - 1).await.expect("a balance")),
         1_250_000
     );
     assert_eq!(
-        custody.balance(paid_at).await.expect("a balance"),
-        1_250_000 - 300_000 - fee,
+        u128::from(custody.balance(paid_at).await.expect("a balance")),
+        1_250_000 - 300_000 - u128::from(fee),
         "a send and its fee, the fee counted once"
     );
 }
