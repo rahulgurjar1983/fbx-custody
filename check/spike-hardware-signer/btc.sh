@@ -66,6 +66,7 @@ say "address check on the device screen (displayaddress, external presses)"
 presser_start "$model" "$d/screens-displayaddress.jsonl"
 shown="$(hwi_ext displayaddress --desc "wpkh([$fp/84h/1h/0h]$(echo "$recv" | sed -E 's/^wpkh\(\[[^]]*\]([^/]*)\/.*/\1/')/0/0)")"
 presser_stop
+"$py" -I "$here/screens.py" "$d/screens-displayaddress.jsonl" || true
 echo "device displayaddress: $shown"
 [ "$(echo "$shown" | jget address)" = "$a0" ] && echo "ADDRESS-MATCH device address equals Core's first receive address" || echo "ADDRESS-MISMATCH"
 
@@ -88,6 +89,7 @@ sign_case() {
   set -e
   t1="$(now_ms)"
   presser_stop
+  "$py" -I "$here/screens.py" "$d/screens-$name.jsonl" || true
   echo "signtx exit $rc in $((t1 - t0)) ms; signed field: $(echo "$signed" | jget signed 2>/dev/null)"
   echo "files written during signing (container fs and work dir, excluding emulator profile, node, logs):"
   { find / -xdev -newer "$d/marker" -type f 2>/dev/null; find "$SPIKE_WORK" -newer "$d/marker" -type f 2>/dev/null; } \
@@ -117,6 +119,7 @@ summary "$tampered"
 presser_start "$model" "$d/screens-e-tampered.jsonl"
 signed="$(hwi_ext signtx "$tampered")"
 presser_stop
+"$py" -I "$here/screens.py" "$d/screens-e-tampered.jsonl" || true
 SIGNED_PSBT="$(echo "$signed" | jget psbt)"
 set +e
 printf '%s\n%s\n' "$checked" "$SIGNED_PSBT" | "$py" -I "$here/psbt_tool.py" same
@@ -134,6 +137,44 @@ sign_case f1-bump "$(echo "$bump" | jget psbt)" || echo "CASE FAILED"
 repl="$(cli sendrawtransaction "$FINAL_HEX")"
 cli generatetoaddress 1 "$maddr" >/dev/null
 echo "BUMP replacement $repl confirmations $(house gettransaction "$repl" | jget confirmations); original $(house gettransaction "$orig" | jget walletconflicts)"
+
+say "case g: the PSBT asks for a sighash type other than ALL"
+for sh in 0x83 0x02 0x03; do
+  p="$(fund 0.05 "$house_chg" 2 | "$py" -I "$here/psbt_tool.py" sighash "$sh")"
+  echo "PSBT sighash field set: $(echo "$p" | "$py" -I "$here/psbt_tool.py" sigtypes)"
+  presser_start "$model" "$d/screens-g-sighash-$sh.jsonl"
+  set +e
+  signed="$(timeout 120 "${HWI_EXT[@]}" signtx "$p" 2>"$d/g-$sh.err")"
+  rc=$?
+  set -e
+  presser_stop
+  "$py" -I "$here/screens.py" "$d/screens-g-sighash-$sh.jsonl" || true
+  echo "SIGHASH $sh: signtx exit $rc $(head -c 200 <<<"$signed") $(tail -c 300 "$d/g-$sh.err" | tr '\n' ' ')"
+  if [ "$rc" = 0 ] && sp="$(echo "$signed" | jget psbt 2>/dev/null)"; then
+    echo "SIGHASH $sh signatures: $(echo "$sp" | "$py" -I "$here/psbt_tool.py" sigtypes)"
+    set +e
+    fin="$(cli finalizepsbt "$sp" 2>&1)"
+    echo "SIGHASH $sh finalizepsbt: $(echo "$fin" | head -c 300 | tr '\n' ' ')"
+    set -e
+  fi
+done
+
+say "case h: account 1 (84h/1h/1h on the regtest coin) with no setting changed"
+d1="$(hwi_auto getdescriptors --account 1)"
+r1="$(echo "$d1" | "$py" -I -c 'import json,sys; print([x for x in json.load(sys.stdin)["receive"] if x.startswith("wpkh(")][0])')"
+c1="$(echo "$d1" | "$py" -I -c 'import json,sys; print([x for x in json.load(sys.stdin)["internal"] if x.startswith("wpkh(")][0])')"
+echo "account 1 receive descriptor $r1"
+cli -named createwallet wallet_name=house1 disable_private_keys=true blank=true descriptors=true >/dev/null
+cli -rpcwallet=house1 importdescriptors "[{\"desc\":\"$r1\",\"active\":true,\"internal\":false,\"timestamp\":\"now\",\"range\":[0,9]},{\"desc\":\"$c1\",\"active\":true,\"internal\":true,\"timestamp\":\"now\",\"range\":[0,9]}]" >/dev/null
+miner sendtoaddress "$(cli -rpcwallet=house1 getnewaddress "" bech32)" 0.5 >/dev/null
+cli generatetoaddress 1 "$maddr" >/dev/null
+p1="$(cli -rpcwallet=house1 -named walletcreatefundedpsbt inputs='[]' outputs="[{\"$dest\":0.1}]" options="{\"changeAddress\":\"$(cli -rpcwallet=house1 getrawchangeaddress bech32)\",\"fee_rate\":2}" | jget psbt)"
+sign_case h-account-1 "$p1" || echo "CASE FAILED"
+say "case h2: a mainnet-coin path 84h/0h/1h while the device is used on the test coin"
+set +e
+x0="$(hwi_auto getxpub "m/84h/0h/1h" 2>&1)"
+echo "getxpub m/84h/0h/1h: $(echo "$x0" | head -c 300)"
+set -e
 
 say "reliability: $reps x HWI signtx as shipped (HWI's own debuglink auto-press on Trezor; Speculos REST presses on Ledger)"
 pass=0; times=""

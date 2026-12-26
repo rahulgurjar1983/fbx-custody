@@ -66,6 +66,18 @@ say "ERC-20 transfer to the test token, chain 31337 (no token information given 
 le_sign erc20-31337 yes --chain-id 31337 --nonce "$(nonce)" --to "$token" --data "$transfer" --gas 100000 --max-fee 3000000000 --priority-fee 1000000000 || echo "CASE FAILED"
 say "mainnet chain 1 Tether transfer (sign only)"
 le_sign usdt-1 no --chain-id 1 --nonce 0 --to 0xdAC17F958D2ee523a2206206994597C13D831ec7 --data "$transfer" --gas 100000 --max-fee 3000000000 --priority-fee 1000000000 || echo "CASE FAILED"
+say "unknown token on chain 1 (the test token address, sign only)"
+le_sign unknown-token-1 no --chain-id 1 --nonce 0 --to "$token" --data "$transfer" --gas 100000 --max-fee 3000000000 --priority-fee 1000000000 || echo "CASE FAILED"
+say "account 1 (44'/60'/1'/0/0)"
+addr1="$(le address "44'/60'/1'/0/0")"
+cast send --private-key "$anvil_key0" --rpc-url "$rpc" "$addr1" --value 1ether >/dev/null
+path_saved="$path0"; path0="44'/60'/1'/0/0"
+le_sign eth-31337-account1 yes --chain-id 31337 --nonce "$(cast nonce "$addr1" --rpc-url "$rpc")" --to "$dest" --value 10000000000000000 "${common[@]}" || echo "CASE FAILED"
+path0="$path_saved"
+for c in eth-31337 erc20-31337 usdt-1 unknown-token-1 eth-sepolia eth-31337-account1; do
+  echo "screens for $c:"
+  "$py" -I "$here/screens.py" "$d/screens-$c.jsonl" || true
+done
 say "Sepolia plain send (sign only)"
 le_sign eth-sepolia no --chain-id 11155111 --nonce 0 --to "$dest" --value 10000000000000000 "${common[@]}" || echo "CASE FAILED"
 

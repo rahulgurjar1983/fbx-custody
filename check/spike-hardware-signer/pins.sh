@@ -1,10 +1,10 @@
 trezor_fw_version=2.13.2
 trezor_models="T2T1 T3T1"
 trezor_emu_base=https://data.trezor.io/dev/firmware/releases/emulators-new
-trezor_emu_sha256_T2T1=unpinned
-trezor_emu_sha256_T3T1=unpinned
+trezor_emu_sha256_T2T1=a5f70890c439e89b119916902f0cacdcf91e5eda892be0a10534abf36b1cdc13
+trezor_emu_sha256_T3T1=d77c7699d66edd3c70c7134bba3e5d0aeea3d04bc57e4a8786901ef5c6abd806
 trezor_defs_url=https://data.trezor.io/firmware/definitions/definitions.tar.xz
-trezor_defs_sha256=unpinned
+trezor_defs_sha256=7e749fe92c13fb6e5728c90ed1f903e8496a3e4f384dbb1dd9bafd2b7b2894c3
 uv_version=0.13.5
 uv_sha256=f68d291c75783122dad58ab77def0e13f3233f358731db5d6d7e8715603b928f
 python_version=3.12

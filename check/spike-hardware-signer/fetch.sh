@@ -81,7 +81,7 @@ if [ "${SPIKE_LEDGER:-0}" = 1 ]; then
     rm -rf "$ld/app-bitcoin-new"
     t0="$(date +%s)"
     docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$ld:/w" -w /w "$ledger_builder_image" bash -c \
-      "git clone -q --branch $ledger_btc_app_tag --depth 1 $ledger_btc_app_repo app-bitcoin-new && cd app-bitcoin-new && [ \"\$(git rev-parse HEAD)\" = $ledger_btc_app_commit ] && make -j8 BOLOS_SDK=\$NANOX_SDK COIN=bitcoin_testnet >/w/build.log 2>&1 || { tail -n 30 /w/build.log; exit 1; }"
+      "git clone -q --branch $ledger_btc_app_tag --depth 1 $ledger_btc_app_repo app-bitcoin-new && cd app-bitcoin-new && [ \"\$(git rev-parse HEAD)\" = $ledger_btc_app_commit ] && make -j8 TARGET=nanox COIN=bitcoin_testnet >/w/build.log 2>&1 || { tail -n 30 /w/build.log; exit 1; }"
     echo "LEDGER-BUILD app-bitcoin-new $ledger_btc_app_tag for nanox in $(( $(date +%s) - t0 )) s (builder image $(docker image inspect -f '{{.Size}}' "$ledger_builder_image") bytes)"
   fi
   echo "LEDGER-APP bitcoin $(sha256sum "$ld/app-bitcoin-new/bin/app.elf" | cut -d' ' -f1) $(stat -c %s "$ld/app-bitcoin-new/bin/app.elf") bytes"

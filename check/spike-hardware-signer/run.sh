@@ -21,15 +21,11 @@ for s in "$@"; do
   case "$s" in *:nanox | *:nanosp | *:flex | *:stax) ledger_steps+=("$s") ;; *) trezor_steps+=("$s") ;; esac
 done
 [ "${#ledger_steps[@]}" = 0 ] || export SPIKE_LEDGER=1
-t0="$(date +%s)"
-"$here/fetch.sh"
-echo "FETCH took $(( $(date +%s) - t0 )) s; download dir $(du -sh "$SPIKE_WORK/dl" | cut -f1), tools $(du -sh "$SPIKE_WORK/tools" | cut -f1), venv $(du -sh "$SPIKE_WORK/venv" | cut -f1), cache $(du -sh "$SPIKE_WORK/cache" | cut -f1)"
-. "$SPIKE_WORK/env.sh"
 name="fbx-h3-spike-$$"
 cleanup() {
   docker rm -f "$name" "$name-l" >/dev/null 2>&1 || true
   if [ "${SPIKE_KEEP_IMAGE:-0}" != 1 ]; then
-    docker image rm "$SPIKE_IMAGE" >/dev/null 2>&1 || true
+    docker images --format '{{.Repository}}:{{.Tag}}' | grep '^fbx-h3-spike-emu:' | xargs -r docker image rm >/dev/null 2>&1 || true
     [ "$had_base" = 1 ] || docker image rm "$base" >/dev/null 2>&1 || true
     [ "$had_builder" = 1 ] || docker image rm "$lbuilder" >/dev/null 2>&1 || true
     [ "$had_spec" = 1 ] || docker image rm "$lspec" >/dev/null 2>&1 || true
@@ -37,6 +33,10 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
+t0="$(date +%s)"
+"$here/fetch.sh"
+. "$SPIKE_WORK/env.sh"
+echo "FETCH took $(( $(date +%s) - t0 )) s; download dir $(du -sh "$SPIKE_WORK/dl" | cut -f1), tools $(du -sh "$SPIKE_WORK/tools" | cut -f1), venv $(du -sh "$SPIKE_WORK/venv" | cut -f1), cache $(du -sh "$SPIKE_WORK/cache" | cut -f1)"
 set +e
 rc=0
 if [ "${#trezor_steps[@]}" -gt 0 ]; then

@@ -103,6 +103,24 @@ tz_sign usdt-1-defs defs -c 1 -n "$path0" -g 100000 -i 0 "${fees[@]}" -d "$trans
 check_and_send usdt-1-defs "$RAW" no || echo "CASE FAILED"
 tz_sign usdt-1-nodefs none -c 1 -n "$path0" -g 100000 -i 0 "${fees[@]}" -d "$transfer" "$usdt" 0
 check_and_send usdt-1-nodefs "$RAW" no || echo "CASE FAILED"
+tz_sign unknown-token-1-defs defs -c 1 -n "$path0" -g 100000 -i 0 "${fees[@]}" -d "$transfer" "$token" 0
+check_and_send unknown-token-1-defs "$RAW" no || echo "CASE FAILED"
+say "screen text read back from the debuglink log, asserted as CI would"
+for c in usdt-1-defs usdt-1-nodefs unknown-token-1-defs erc20-31337-defs eth-31337-defs eth-31337-nodefs eth-4242424-defs approve-31337 blob-31337; do
+  echo "screens for $c:"
+  "$py" -I "$here/screens.py" "$d/screens-$c.jsonl" || true
+done
+"$py" -I "$here/screens.py" "$d/screens-usdt-1-defs.jsonl" --expect USDT --expect 1.234567 --expect "${dest:0:6}" || true
+"$py" -I "$here/screens.py" "$d/screens-unknown-token-1-defs.jsonl" --reject USDT || true
+
+say "account 1 (m/44'/60'/1'/0/0) with no setting changed"
+path1="m/44'/60'/1'/0/0"
+addr1="$(tz ethereum get-address -n "$path1")"
+echo "account 1 address $addr1"
+cast send --private-key "$anvil_key0" --rpc-url "$rpc" "$addr1" --value 1ether >/dev/null
+tz_sign eth-31337-account1 defs -c 31337 -n "$path1" -g 21000 -i "$(cast nonce "$addr1" --rpc-url "$rpc")" "${fees[@]}" "$dest" 10000000000000000
+check_and_send eth-31337-account1 "$RAW" || echo "CASE FAILED"
+"$py" -I "$here/screens.py" "$d/screens-eth-31337-account1.jsonl" || true
 say "trezorctl: Sepolia 11155111 plain send and an unlisted chain 4242424 (sign only)"
 tz_sign eth-sepolia-defs defs -c 11155111 -n "$path0" -g 21000 -i 0 "${fees[@]}" "$dest" 10000000000000000
 check_and_send eth-sepolia-defs "$RAW" no || echo "CASE FAILED"

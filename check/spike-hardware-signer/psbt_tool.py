@@ -22,6 +22,16 @@ def main() -> int:
         p.outputs[index].amount = sats
         print(p.serialize())
         return 0
+    if cmd == "sighash":
+        p = load(sys.stdin.readline().strip())
+        for i in p.inputs:
+            i.sighash = int(sys.argv[2], 0)
+        print(p.serialize())
+        return 0
+    if cmd == "sigtypes":
+        p = load(sys.stdin.readline().strip())
+        print(" ".join(f"input{n}:field={i.sighash} sigs={[hex(sig[-1]) for sig in i.partial_sigs.values()]}" for n, i in enumerate(p.inputs)))
+        return 0
     if cmd == "unsigned":
         print(unsigned_hex(sys.stdin.readline().strip()))
         return 0
