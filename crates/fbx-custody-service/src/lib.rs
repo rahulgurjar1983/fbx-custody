@@ -2854,6 +2854,24 @@ pub enum Verdict {
     NewGeneration,
 }
 
+/// Journal bytes whose `prepared` record is inside the verified run (spec 6, Interface).
+///
+/// The manual adapter's node broadcasts nothing else, and the service hands its backend nothing
+/// else. Only [`Gate::gated`] makes one. It is not `Clone` and holds no position, so bytes restored
+/// after a restart pass the gate again before any broadcast.
+#[derive(Debug)]
+pub struct Gated {
+    signed: Signed,
+}
+
+impl Gated {
+    /// The journal's bytes that passed the gate.
+    #[must_use]
+    pub const fn signed(&self) -> &Signed {
+        &self.signed
+    }
+}
+
 /// The verified-run gate: the active generation noted, and the check before an act.
 #[derive(Debug, Default)]
 pub struct Gate {
@@ -2892,6 +2910,26 @@ impl Gate {
     ) -> Result<Verdict, CallError> {
         self.check_all(exchange, std::slice::from_ref(learned), bound)
             .await
+    }
+
+    /// [`Gate::check`] for the journal's bytes `signed`, whose `prepared` call answered `learned`:
+    /// they come back [`Gated`] only when it is inside, and otherwise the verdict does.
+    ///
+    /// # Errors
+    /// The call failed in any way other than 503 `backup`.
+    pub async fn gated(
+        &mut self,
+        exchange: &Exchange,
+        learned: &Learned,
+        signed: &Signed,
+        bound: Duration,
+    ) -> Result<Result<Gated, Verdict>, CallError> {
+        Ok(match self.check(exchange, learned, bound).await? {
+            Verdict::Inside => Ok(Gated {
+                signed: signed.clone(),
+            }),
+            other => Err(other),
+        })
     }
 
     /// As [`Gate::check`], for an act that waits for every one of `learned`: they are inside

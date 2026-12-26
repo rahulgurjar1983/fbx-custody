@@ -67,6 +67,19 @@ fee cap above `u64` satoshis before any node call, and a journaled fee above it 
   cut_and_reservations > test.log 2>&1 && python3 check/test_inventory.py test.log --require
   tests/cut_and_reservations.rs`: `PASS`.
 
+## The manual broadcast gate (spec 6 slice S5c part 1)
+
+Journal bytes reach the manual adapter's node only as `Gated`. Only `Gate::gated` makes one, once
+the bytes' `prepared` record is inside the verified run. Bytes restored from the journal are data:
+handed straight to the node's broadcast, they do not build. The service's pass broadcasts through
+the same gate, and the test service still signs, bumps and rebroadcasts the journal's bytes.
+
+- Verify: `python3 check/test_hooks.py`: `PASS restored_bytes_cannot_skip_the_manual_broadcast_gate`
+  (its two probes fail to build with E0308 and E0451, and its control builds). Then
+  `eval "$(check/bitcoind.sh)" && eval "$(check/exchange.sh)"` and `cargo test -p
+  fbx-custody-service --locked --test withdrawals the_test_pilot_still_signs_bumps_and_rebroadcasts`:
+  `PASS`.
+
 ## The node backend (specs 3a-1, 3a-2 and 3a-3 slice 5)
 
 `fbx-custody-node` keeps one Bitcoin rail's keys in a Bitcoin Core descriptor wallet. For a test

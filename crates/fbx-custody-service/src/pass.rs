@@ -2936,23 +2936,29 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             self.learned.insert((id, attempt.attempt), learned);
             learned
         };
-        match self
+        let gated = match self
             .gate
-            .check(self.exchange, &learned, self.lease.bound())
+            .gated(self.exchange, &learned, signed, self.lease.bound())
             .await
         {
-            Ok(Verdict::Inside) => {}
-            Ok(Verdict::Outside | Verdict::NoVerifiedRun) => return Ok(None),
-            Ok(Verdict::NewGeneration) => return Err(End::NewGeneration),
+            Ok(Ok(gated)) => gated,
+            Ok(Err(Verdict::Inside | Verdict::Outside | Verdict::NoVerifiedRun)) => {
+                return Ok(None);
+            }
+            Ok(Err(Verdict::NewGeneration)) => return Err(End::NewGeneration),
             Err(e) => return Err(self.exchange_failed(Step::Withdrawals, &e)),
-        }
+        };
         self.stop(Point::Verified)?;
         self.fenced()?;
         self.stop(Point::BeforeBroadcast)?;
         self.room("broadcast", RPC_BOUND)?;
         let rail = self.rail;
         let answer = self
-            .bounded("broadcast", RPC_BOUND, rail.backend.broadcast(signed))
+            .bounded(
+                "broadcast",
+                RPC_BOUND,
+                rail.backend.broadcast(gated.signed()),
+            )
             .await?;
         self.stop(Point::Broadcast)?;
         let newest = match self.exchange.watch(&self.rail.id, self.lease.bound()).await {
