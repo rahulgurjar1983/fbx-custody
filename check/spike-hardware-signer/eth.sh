@@ -152,16 +152,17 @@ if [ "$rc" = 0 ]; then
 fi
 
 say "reliability: $reps x trezorctl sign-tx (ERC-20, chain 31337), presses from the debuglink client"
-pass=0; times=""
+pass=0; times=""; fails=0
 n="$(nonce)"
 presser_start "$model" "$d/screens-reliability-tz.jsonl"
 for i in $(seq 1 "$reps"); do
   t0="$(now_ms)"
   if r="$(timeout 120 "$trezorctl" -p udp:127.0.0.1:21324 ethereum -d "$SPIKE_DEFS" sign-tx -c 31337 -n "$path0" -g 100000 -i "$n" "${fees[@]}" -d "$transfer" "$token" 0 2>"$d/rtz-$i.err" | tail -n 1)" \
     && [ "$(cast decode-transaction "$r" | "$py" -I -c 'import json,sys; d=json.load(sys.stdin); print((d.get("signer") or d.get("from") or "").lower())')" = "${addr,,}" ]; then
-    pass=$((pass + 1)); times="$times $(( $(now_ms) - t0 ))"
+    pass=$((pass + 1)); times="$times $(( $(now_ms) - t0 ))"; fails=0
   else
     echo "RUN $i FAILED: $(tail -n 3 "$d/rtz-$i.err")"
+    fails=$((fails + 1)); [ "$fails" -lt 3 ] || { echo "RELIABILITY stopped after 3 consecutive failures at run $i"; break; }
   fi
 done
 presser_stop
@@ -169,16 +170,17 @@ echo "RELIABILITY trezorctl $model passes $pass of $reps; ms:$times"
 
 if [ "$CAST_OK" = 1 ]; then
   say "reliability: $reps x cast mktx --trezor (ETH send)"
-  pass=0; times=""
+  pass=0; times=""; fails=0
   presser_start "$model" "$d/screens-reliability-cast.jsonl"
   for i in $(seq 1 "$reps"); do
     t0="$(now_ms)"
     if r="$(timeout 120 "$CAST_EXE" mktx --trezor --mnemonic-derivation-path "$path0" --rpc-url "$rpc" --chain 31337 --nonce "$n" \
       --gas-limit 21000 --gas-price 3gwei --priority-gas-price 1gwei "$dest" --value 0.01ether 2>"$d/rcast-$i.err")" \
       && [ "$(cast decode-transaction "$r" | "$py" -I -c 'import json,sys; d=json.load(sys.stdin); print((d.get("signer") or d.get("from") or "").lower())')" = "${addr,,}" ]; then
-      pass=$((pass + 1)); times="$times $(( $(now_ms) - t0 ))"
+      pass=$((pass + 1)); times="$times $(( $(now_ms) - t0 ))"; fails=0
     else
       echo "RUN $i FAILED: $(tail -n 3 "$d/rcast-$i.err")"
+    fails=$((fails + 1)); [ "$fails" -lt 3 ] || { echo "RELIABILITY stopped after 3 consecutive failures at run $i"; break; }
     fi
   done
   presser_stop

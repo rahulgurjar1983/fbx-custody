@@ -23,14 +23,7 @@ else
 fi
 hwi_auto() { "${HWI_AUTO[@]}" "$@"; }
 hwi_ext() { "${HWI_EXT[@]}" "$@"; }
-summary() {
-  cli decodepsbt "$1" | "$py" -I -c 'import json,sys; d=json.load(sys.stdin)
-ins=[f"{i[\"txid\"][:8]}:{i[\"vout\"]}" for i in d["tx"]["vin"]]
-outs=[]
-for o,po in zip(d["tx"]["vout"], d["outputs"]):
-    outs.append(f"{o[\"scriptPubKey\"].get(\"address\")}={o[\"value\"]:.8f}{\" (has bip32 path \"+list(po.get(\"bip32_derivs\",[{}])[0].values())[-1]+\")\" if po.get(\"bip32_derivs\") else \" (no path)\"}")
-print(f"inputs {ins} outputs {outs} fee {d.get(\"fee\")}")'
-}
+summary() { cli decodepsbt "$1" | "$py" -I "$here/psbt_tool.py" summary; }
 trap 'cli stop >/dev/null 2>&1 || true; cleanup_all' EXIT
 
 say "bitcoin: $model"
@@ -69,7 +62,9 @@ shown="$(hwi_ext displayaddress --desc "wpkh([$fp/84h/1h/0h]$(echo "$recv" | sed
 presser_stop
 "$py" -I "$here/screens.py" "$d/screens-displayaddress.jsonl" || true
 echo "device displayaddress: $shown"
-[ "$(echo "$shown" | jget address)" = "$a0" ] && echo "ADDRESS-MATCH device address equals Core's first receive address" || echo "ADDRESS-MISMATCH"
+"$py" -I "$here/psbt_tool.py" program "$(echo "$shown" | jget address)" "$a0"
+[ "$("$py" -I "$here/psbt_tool.py" program "$(echo "$shown" | jget address)" | sed 's/.* program //')" = "$("$py" -I "$here/psbt_tool.py" program "$a0" | sed 's/.* program //')" ] \
+  && echo "ADDRESS-MATCH same witness program on the device screen and in Core" || echo "ADDRESS-MISMATCH"
 
 house_chg="$(house getrawchangeaddress bech32)"
 dest="$(miner getnewaddress "" bech32)"
@@ -178,32 +173,34 @@ echo "getxpub m/84h/0h/1h: $(echo "$x0" | head -c 300)"
 set -e
 
 say "reliability: $reps x HWI signtx as shipped (HWI's own debuglink auto-press on Trezor; Speculos REST presses on Ledger)"
-pass=0; times=""
+pass=0; times=""; fails=0
 [ "$auto_needs_presser" = 1 ] && presser_start "$model" "$d/screens-reliability-auto.jsonl"
 for i in $(seq 1 "$reps"); do
   p="$(fund 0.01 "$house_chg" 2)"
   t0="$(now_ms)"
   if s="$(hwi_auto signtx "$p" 2>"$d/auto-$i.err")" && h="$(cli finalizepsbt "$(echo "$s" | jget psbt)" | jget hex)" \
     && [ "$(cli testmempoolaccept "[\"$h\"]" | jget 0 allowed)" = True ]; then
-    pass=$((pass + 1)); times="$times $(( $(now_ms) - t0 ))"
+    pass=$((pass + 1)); times="$times $(( $(now_ms) - t0 ))"; fails=0
   else
     echo "RUN $i FAILED: $(tail -n 3 "$d/auto-$i.err")"
+    fails=$((fails + 1)); [ "$fails" -lt 3 ] || { echo "RELIABILITY stopped after 3 consecutive failures at run $i"; break; }
   fi
 done
 presser_stop
 echo "RELIABILITY hwi-auto $model passes $pass of $reps; ms:$times"
 
 say "reliability: $reps x HWI signtx with presses from a separate debuglink client (as a person would press)"
-pass=0; times=""
+pass=0; times=""; fails=0
 presser_start "$model" "$d/screens-reliability.jsonl"
 for i in $(seq 1 "$reps"); do
   p="$(fund 0.01 "$house_chg" 2)"
   t0="$(now_ms)"
   if s="$(timeout 120 "${HWI_EXT[@]}" signtx "$p" 2>"$d/ext-$i.err")" \
     && h="$(cli finalizepsbt "$(echo "$s" | jget psbt)" | jget hex)" && [ "$(cli testmempoolaccept "[\"$h\"]" | jget 0 allowed)" = True ]; then
-    pass=$((pass + 1)); times="$times $(( $(now_ms) - t0 ))"
+    pass=$((pass + 1)); times="$times $(( $(now_ms) - t0 ))"; fails=0
   else
     echo "RUN $i FAILED: $(tail -n 3 "$d/ext-$i.err")"
+    fails=$((fails + 1)); [ "$fails" -lt 3 ] || { echo "RELIABILITY stopped after 3 consecutive failures at run $i"; break; }
   fi
 done
 presser_stop

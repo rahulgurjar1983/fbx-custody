@@ -7,7 +7,7 @@ import time
 import urllib.request
 
 ACCEPT = re.compile(r"^(Accept|Approve|Sign transaction|Sign message|Confirm|Accept and send|Sign|Hold to sign|Continue)", re.I)
-IDLE = re.compile(r"(is ready|Application|^Bitcoin Test$|^Ethereum$|^Settings$|^Quit$|Version)", re.I)
+IDLE = re.compile(r"(is ready|Application|^Bitcoin Test$|^Ethereum$|^Settings$|^Quit|App settings|App info|Version)", re.I)
 
 
 def parse() -> argparse.Namespace:

@@ -6,7 +6,7 @@ echo "inside: $(. /etc/os-release && echo "$PRETTY_NAME"), uid $(id -u), network
 if command -v readelf >/dev/null; then
   for m in T2T1 T3T1; do
     v="SPIKE_EMU_$m"
-    echo "emulator $m needs: $(readelf -d "${!v}" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | tr '\n' ' ')"
+    echo "emulator $m needs: $(readelf -d "${!v}" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | tr '\n' ' ') interpreter $(readelf -l "${!v}" | sed -n 's/.*interpreter: \(.*\)\]/\1/p')"
   done
 fi
 rc_all=0

@@ -1,5 +1,7 @@
+import json
 import sys
 
+from hwilib import _bech32 as bech32
 from hwilib.psbt import PSBT
 
 
@@ -31,6 +33,21 @@ def main() -> int:
     if cmd == "sigtypes":
         p = load(sys.stdin.readline().strip())
         print(" ".join(f"input{n}:field={i.sighash} sigs={[hex(sig[-1]) for sig in i.partial_sigs.values()]}" for n, i in enumerate(p.inputs)))
+        return 0
+    if cmd == "summary":
+        d = json.load(sys.stdin)
+        ins = [f"{i['txid'][:8]}:{i['vout']}" for i in d["tx"]["vin"]]
+        outs = []
+        for o, po in zip(d["tx"]["vout"], d["outputs"]):
+            paths = [x["path"] for x in po.get("bip32_derivs", [])]
+            outs.append(f"{o['scriptPubKey'].get('address')}={o['value']:.8f} ({'path ' + paths[0] if paths else 'no path'})")
+        print(f"inputs {ins} outputs {outs} fee {d.get('fee')}")
+        return 0
+    if cmd == "program":
+        for addr in sys.argv[2:]:
+            hrp = addr[: addr.rfind("1")]
+            ver, prog = bech32.decode(hrp, addr)
+            print(f"{addr} hrp {hrp} witness v{ver} program {bytes(prog).hex()}")
         return 0
     if cmd == "unsigned":
         print(unsigned_hex(sys.stdin.readline().strip()))

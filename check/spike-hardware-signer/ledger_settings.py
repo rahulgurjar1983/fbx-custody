@@ -46,6 +46,9 @@ def main() -> int:
             press("both")
             break
         press("right")
+    if not walk_to("app is ready", limit=8):
+        print(f"SETTINGS could not return to the app home: {screen()!r}")
+        return 1
     print(f"SETTINGS-DONE {screen()!r}")
     return 0
 

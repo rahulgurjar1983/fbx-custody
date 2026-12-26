@@ -99,16 +99,17 @@ echo "cast mktx --ledger exit $? $(head -c 80 "$d/cast.out") $(tail -c 300 "$d/c
 set -e
 
 say "reliability: $reps x ledgereth ETH send sign"
-pass=0; times=""
+pass=0; times=""; fails=0
 n="$(nonce)"
 presser_start "$model" "$d/screens-reliability.jsonl"
 for i in $(seq 1 "$reps"); do
   t0="$(now_ms)"
   if r="$(timeout 120 "$lpy" -I "$here/eth_ledger.py" sign "$path0" --chain-id 31337 --nonce "$n" --to "$dest" --value 1 "${common[@]}" 2>"$d/r-$i.err" | tail -n 1)" \
     && [ "$(cast decode-transaction "$r" | "$py" -I -c 'import json,sys; d=json.load(sys.stdin); print((d.get("signer") or d.get("from") or "").lower())')" = "${addr,,}" ]; then
-    pass=$((pass + 1)); times="$times $(( $(now_ms) - t0 ))"
+    pass=$((pass + 1)); times="$times $(( $(now_ms) - t0 ))"; fails=0
   else
     echo "RUN $i FAILED: $(tail -n 3 "$d/r-$i.err")"
+    fails=$((fails + 1)); [ "$fails" -lt 3 ] || { echo "RELIABILITY stopped after 3 consecutive failures at run $i"; break; }
   fi
 done
 presser_stop
