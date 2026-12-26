@@ -158,7 +158,7 @@ Before it opens a wallet, the binary classifies the journal and refuses a manual
 `mainnet: true`, a `pilot_rules: true` answer, or an older answer whose limits name a
 non-null `deposit_day`. An older test-rules answer (an explicit null limits and markets pair, or
 certification's four-asset limits) still starts; a missing, malformed or inconsistent answer
-does not decode (spec 6, S6a0).
+does not decode and the binary refuses it with exit 2 (spec 6, S6a0).
 
 - Verify: `eval "$(check/bitcoind.sh)" && eval "$(check/exchange.sh)"`, then `cargo test -p
   fbx-custody-service --test service --locked > test.log 2>&1 && python3
