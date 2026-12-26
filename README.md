@@ -154,6 +154,16 @@ holds the lease the binary says `lease held` again 45 s of its clock after its l
 timer and only while the shared lease state holds the lease, so two lines are at most 50 s apart;
 `lease standby` and `lease lost` are said on change only (row 48).
 
+Before it opens a wallet, the binary classifies the journal and refuses a manual launch:
+`mainnet: true`, a `pilot_rules: true` answer, or an older answer whose limits name a
+`deposit_day`. An older test-rules answer (an explicit null limits and markets pair, or
+certification's four-asset limits) still starts; a missing, malformed or inconsistent answer
+does not decode (spec 6, S6a0).
+
+- Verify: `eval "$(check/bitcoind.sh)" && eval "$(check/exchange.sh)"`, then `cargo test -p
+  fbx-custody-service --test service --locked > test.log 2>&1 && python3
+  check/test_inventory.py test.log --require tests/service.rs`: `PASS`; then
+  `check/exchange.sh stop`.
 - Verify: `check/exchange.sh fetch` (it clones fbx-exchange at its pinned commit, with
   `FBX_EXCHANGE_DEPLOY_KEY` through a short-lived `ssh-agent` when set) and
   `check/exchange_selftest.sh`: `PASS`; then `eval "$(check/exchange.sh)"` (it builds that commit
