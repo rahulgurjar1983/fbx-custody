@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock, PoisonError};
 
 use fbx_custody_api::{
-    Acceptance, Address, AttemptKind, BlockRef, Broadcast, CustodyError, CustodyWrite, Network,
-    Outpoint, Reserved, Signed, Spender, Status, Terms,
+    Acceptance, Address, Amount, AttemptKind, BlockRef, Broadcast, CustodyError, CustodyWrite,
+    Network, Outpoint, Reserved, Signed, Spender, Status, Terms,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -895,7 +895,7 @@ impl BitcoinNode {
             attempt,
             kind: AttemptKind::Send,
             to: to.clone(),
-            amount,
+            amount: Amount::from(amount),
             reserved: Reserved::outpoints(inputs("decodepsbt", &unsigned.tx)?),
         })
     }
@@ -960,7 +960,7 @@ impl BitcoinNode {
                 if address != Some(house.as_str()) {
                     return Err(refused("the change does not pay the house".to_owned()));
                 }
-            } else if address == Some(terms.to.as_str()) && sats == terms.amount {
+            } else if address == Some(terms.to.as_str()) && Amount::from(sats) == terms.amount {
                 paid = paid.saturating_add(1);
             } else {
                 return Err(refused(format!(
@@ -1021,7 +1021,7 @@ impl BitcoinNode {
             return Err(refused("the cancel reserves no coin".to_owned()));
         }
         let house = self.house().await?;
-        if terms.to != house || terms.amount != 0 {
+        if terms.to != house || terms.amount != Amount::ZERO {
             return Err(refused(
                 "a cancel pays all it spends to the house, and nothing to anyone else".to_owned(),
             ));
@@ -1118,6 +1118,7 @@ impl BitcoinNode {
             method: "sign",
             detail,
         };
+        let amount = u64::try_from(terms.amount)?;
         let coins = terms.reserved.coins()?;
         if coins.is_empty() || replaces.is_empty() {
             return Err(refused(
@@ -1144,7 +1145,7 @@ impl BitcoinNode {
             .checked_add(BYTES_PER_OUTPUT * (FEE_RATE + 1))
             .ok_or_else(|| overflow("the bump's fee"))?;
         let rest = total
-            .checked_sub(terms.amount)
+            .checked_sub(amount)
             .and_then(|r| r.checked_sub(fee))
             .ok_or_else(|| overflow("the coins do not cover the bump's amount and fee"))?;
         let ins: Vec<Value> = coins
@@ -1156,7 +1157,7 @@ impl BitcoinNode {
                 "createpsbt",
                 json!([
                     ins,
-                    [{terms.to.as_str(): btc(terms.amount)}, {house.as_str(): btc(rest)}]
+                    [{terms.to.as_str(): btc(amount)}, {house.as_str(): btc(rest)}]
                 ]),
                 false,
             )
@@ -1295,6 +1296,7 @@ impl BitcoinNode {
         if terms.kind == AttemptKind::Bump {
             return self.sign_bump(terms, replaces, fee_cap, reserving).await;
         }
+        let amount = u64::try_from(terms.amount)?;
         let coins = terms.reserved.coins()?;
         if coins.is_empty() {
             return Err(refused("the terms reserve no coin"));
@@ -1315,7 +1317,7 @@ impl BitcoinNode {
                 "walletcreatefundedpsbt",
                 json!([
                     outpoints(coins),
-                    [{terms.to.as_str(): btc(terms.amount)}],
+                    [{terms.to.as_str(): btc(amount)}],
                     0,
                     options
                 ]),
@@ -1389,9 +1391,10 @@ impl CustodyWrite for BitcoinNode {
         withdrawal: &str,
         attempt: u32,
         to: &Address,
-        amount: u64,
+        amount: Amount,
         live: &[Outpoint],
     ) -> Result<Signed, CustodyError> {
+        let amount = u64::try_from(amount)?;
         self.relock(live).await?;
         match self.prepare_locked(withdrawal, attempt, to, amount).await {
             Ok(signed) => Ok(signed),
@@ -1590,9 +1593,10 @@ impl CustodyWrite for BitcoinNode {
         withdrawal: &str,
         attempt: u32,
         to: &Address,
-        amount: u64,
+        amount: Amount,
         live: &[Outpoint],
     ) -> Result<Terms, CustodyError> {
+        let amount = u64::try_from(amount)?;
         self.relock(live).await?;
         match self.plan_locked(withdrawal, attempt, to, amount).await {
             Ok(terms) => Ok(terms),
@@ -1645,7 +1649,7 @@ impl CustodyWrite for BitcoinNode {
             attempt: next,
             kind: AttemptKind::Cancel,
             to: self.house().await?,
-            amount: 0,
+            amount: Amount::ZERO,
             reserved: Reserved::outpoints(coins.into_iter().collect()),
         })
     }
@@ -1675,7 +1679,7 @@ impl CustodyWrite for BitcoinNode {
         })
     }
 
-    fn payment(&self, signed: &Signed) -> Result<(Address, u64), CustodyError> {
+    fn payment(&self, signed: &Signed) -> Result<(Address, Amount), CustodyError> {
         let refused = |detail: String| CustodyError::Decode {
             method: "payment",
             detail,
@@ -1713,7 +1717,10 @@ impl CustodyWrite for BitcoinNode {
         };
         let to = bitcoin::Address::from_script(&only.script_pubkey, params)
             .map_err(|e| refused(format!("the payment has no address: {e}")))?;
-        Ok((Address::new(to.to_string()), only.value.to_sat()))
+        Ok((
+            Address::new(to.to_string()),
+            Amount::from(only.value.to_sat()),
+        ))
     }
 
     async fn sign(
@@ -1929,8 +1936,9 @@ impl CustodyWrite for BitcoinNode {
         &self,
         spender: &Spender,
         to: &Address,
-        amount: u64,
+        amount: Amount,
     ) -> Result<bool, CustodyError> {
+        let amount = u64::try_from(amount)?;
         let theirs: NodeTx = self
             .call(
                 "getrawtransaction",

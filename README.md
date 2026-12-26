@@ -50,7 +50,8 @@ Bitcoin and Ethereum network names.
 A final read names its cut: `final_height` gives the final block's hash and height, and `balance`
 refuses a cut whose hash is not the canonical block at its height. An attempt reserves coins on
 Bitcoin or one sender's nonce on Ethereum. The Bitcoin backend refuses a nonce reservation before
-any wallet call.
+any wallet call. Holdings, an attempt's amount and what it pays cross the interface as checked
+amounts, and the Bitcoin backend refuses an amount above `u64` satoshis before any wallet call.
 
 - Verify: `eval "$(check/bitcoind.sh)"`, then `cargo test -p fbx-custody-node --locked --test
   cut_and_reservations > test.log 2>&1 && python3 check/test_inventory.py test.log --require

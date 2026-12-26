@@ -2058,7 +2058,7 @@ impl Exchange {
         fenced: Fenced,
         id: u64,
         landing: &Landing<'_>,
-        amount: u64,
+        amount: Amount,
         bound: Duration,
     ) -> Result<Written, CallError> {
         let body = serde_json::json!({

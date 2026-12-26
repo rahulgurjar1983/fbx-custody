@@ -700,8 +700,11 @@ impl<C: Clock, B: CustodyWrite + Sync> Reconciler<'_, C, B> {
                     }
                     one.fee
                 } else {
-                    match backend.payment(one) {
-                        Ok((_, paid)) => paid.saturating_add(one.fee),
+                    match backend
+                        .payment(one)
+                        .and_then(|(_, paid)| u64::try_from(paid))
+                    {
+                        Ok(paid) => paid.saturating_add(one.fee),
                         Err(e) => return Err(self.node_failed(&e)),
                     }
                 };
@@ -1434,7 +1437,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             attempt,
             kind,
             to: withdrawal.to.clone(),
-            amount: withdrawal.amount,
+            amount: Amount::from(withdrawal.amount),
             reserved: Reserved::outpoints(coins),
         };
         let mut terms: Vec<Terms> = live
@@ -1485,7 +1488,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                 };
                 return Ok(Some(Terms {
                     to: house,
-                    amount: 0,
+                    amount: Amount::ZERO,
                     ..kept
                 }));
             }
@@ -1859,7 +1862,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                 match self
                     .rail
                     .backend
-                    .pays(spender, &withdrawal.to, withdrawal.amount)
+                    .pays(spender, &withdrawal.to, Amount::from(withdrawal.amount))
                     .await
                 {
                     Ok(true) => {
@@ -2016,7 +2019,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             attempt: attempt.attempt,
             kind: attempt.kind,
             to: withdrawal.to.clone(),
-            amount: withdrawal.amount,
+            amount: Amount::from(withdrawal.amount),
             reserved: Reserved::outpoints(signed.inputs.clone()),
         };
         self.room("plan_bump", RPC_BOUND)?;
@@ -2453,7 +2456,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                     match self
                         .rail
                         .backend
-                        .pays(spender, &withdrawal.to, withdrawal.amount)
+                        .pays(spender, &withdrawal.to, Amount::from(withdrawal.amount))
                         .await
                     {
                         Ok(true) => return Ok((by_ours, Some(spender.txid.clone()))),
@@ -2634,7 +2637,13 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             .bounded(
                 "plan",
                 RPC_BOUND,
-                backend.plan(&id, number, &withdrawal.to, withdrawal.amount, live),
+                backend.plan(
+                    &id,
+                    number,
+                    &withdrawal.to,
+                    Amount::from(withdrawal.amount),
+                    live,
+                ),
             )
             .await?;
         self.stop(Point::Planned)?;
@@ -2705,7 +2714,11 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                     } else {
                         withdrawal.to.clone()
                     },
-                    amount: if cancel { 0 } else { withdrawal.amount },
+                    amount: if cancel {
+                        Amount::ZERO
+                    } else {
+                        Amount::from(withdrawal.amount)
+                    },
                     reserved: Reserved::outpoints(signed.inputs.clone()),
                 }
             })
