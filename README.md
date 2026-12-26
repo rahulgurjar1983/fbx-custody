@@ -19,6 +19,15 @@ Foundry and solc) are cached with `actions/cache`, and the Cargo target with
   exit 0, no finding.
 - Verify: `eval "$(check/anvil.sh)"`, then `check/token_artifact.sh` and
   `cargo test -p fbx-custody-ethereum`.
+- Two test tokens live in `contracts/`, each with its checked-in artifact that
+  `check/token_artifact.sh` rebuilds and compares (`check/token_artifact.sh write` rewrites them):
+  `TestUsdt.sol`, the capped public mint, and `UsdtShapedToken.sol`, shaped like mainnet Tether
+  (spec 3b, "Build or buy"): `transfer`, `transferFrom` and `approve` return nothing, and the owner
+  can switch on a capped fee, a pause, a blacklist and a deprecation. `tests/usdt_shaped_token.rs`
+  proves each behaviour against anvil. Verify: `eval "$(check/anvil.sh)"`, then
+  `check/token_artifact.sh` (exit 0; one changed byte in `contracts/UsdtShapedToken.json` fails
+  it) and `cargo test -p fbx-custody-ethereum --locked --test usdt_shaped_token`: `PASS`, every
+  test run, none ignored.
 - The service's image (`Dockerfile`, spec 3a-3 deployment need B3, row 49) builds on
   fbx-exchange's digest-pinned Rust and Debian bases, copies only the binary into the run stage
   and runs as `65532:65532`; it takes every setting and secret at `docker run`. `check/ci_jobs.py`
