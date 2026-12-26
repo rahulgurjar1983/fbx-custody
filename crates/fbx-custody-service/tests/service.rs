@@ -676,7 +676,26 @@ async fn an_explicit_test_rules_journal_answer_with_the_flag_false_still_starts(
             "FBX_BITCOIN_RPC_URL",
             &format!("http://127.0.0.1:{node_port}"),
         );
-        let (exit, stderr) = Service::run_for(&service.settings, Duration::from_secs(2)).await;
+        let mut running = Service::spawn(&service.settings);
+        let exit = poll(
+            &format!("{case}: the service exits or reaches the node"),
+            Duration::from_secs(30),
+            || {
+                let exit = running.child.try_wait().expect("the service's state");
+                let reached = connections.load(std::sync::atomic::Ordering::SeqCst) > 0;
+                async move { (exit.is_some() || reached).then_some(exit) }
+            },
+        )
+        .await;
+        if exit.is_none() {
+            running.child.kill().await.expect("the service stops");
+        }
+        let mut stderr = String::new();
+        running
+            .stderr
+            .read_to_string(&mut stderr)
+            .await
+            .expect("stderr");
         assert_eq!(exit, None, "{case}: the service stays up: {stderr}");
         assert!(
             !stderr.contains("FBX_CUSTODY_JOURNAL") && !stderr.contains("does not decode"),
