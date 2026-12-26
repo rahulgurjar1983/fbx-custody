@@ -15,6 +15,20 @@ DIGEST = re.compile(r"@sha256:[0-9a-f]{64}")
 SECRET = re.compile(r"\bsecrets\s*[.[]", re.IGNORECASE)
 FETCH_ONLY = "check/exchange.sh fetch"
 SECRET_NAME = re.compile(r"passphrase|password|secret|token|key", re.IGNORECASE)
+CHANGES_ID = "changes"
+CHANGES_RUN = 'check/ci_changes.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD"'
+CHANGES_ENV = {
+    "BASE": "${{ github.event.pull_request.base.sha }}",
+    "HEAD": "${{ github.event.pull_request.head.sha }}",
+}
+FULL_IF = "${{ steps.changes.outputs.scope != 'docs' }}"
+GATE_MARK = "steps.changes.outputs.scope"
+CLEANUP_RUNS = {"check/ci_cleanup.sh", "check/exchange.sh stop"}
+HEAVY_RUN = re.compile(
+    r"\bcargo\s+(?:\+[^\s]+|(?:audit|deny|build|check|clippy|doc|fmt|hack|metadata|run|test|udeps)\b)"
+    r"|\bdocker\b"
+    r"|check/(?:lints_deny\.py|test_hooks\.py|exchange_selftest\.sh|exchange\.sh|docker_build\.sh|image_run\.sh)\b"
+)
 
 
 def step_problems(steps, where):
@@ -76,6 +90,65 @@ def secret_problems(workflow, name):
     ]
 
 
+def checkout_problems(steps, where):
+    found = []
+    for step in steps or []:
+        if not isinstance(step, dict):
+            continue
+        if str(step.get("uses", "")).partition("@")[0] != "actions/checkout":
+            continue
+        with_ = step.get("with")
+        depth = with_.get("fetch-depth") if isinstance(with_, dict) else None
+        if depth not in (0, "0"):
+            found.append(f"{where}: the checkout fetch-depth is {depth!r}, not 0, so the change diff cannot read the base commit")
+        break
+    return found
+
+
+def step_gate_problems(job, name, job_id):
+    steps = job.get("steps") if isinstance(job, dict) else None
+    if not isinstance(steps, list):
+        return []
+    where = f"{name} job {job_id}"
+    found = []
+    changes_index = None
+    for i, step in enumerate(steps):
+        if not isinstance(step, dict) or step.get("id") != CHANGES_ID:
+            continue
+        if changes_index is not None:
+            found.append(f"{where}: two steps have id {CHANGES_ID!r}")
+        changes_index = i
+        extra = set(step) - {"name", "id", "env", "run"}
+        if extra:
+            found.append(f"{where}: the {CHANGES_ID!r} step has keys {sorted(extra)}, not only name, id, env and run")
+        if step.get("env") != CHANGES_ENV:
+            found.append(f"{where}: the {CHANGES_ID!r} step env is {step.get('env')!r}, not {CHANGES_ENV!r}")
+        if str(step.get("run", "")).strip() != CHANGES_RUN:
+            found.append(f"{where}: the {CHANGES_ID!r} step runs {str(step.get('run', '')).strip()!r}, not {CHANGES_RUN!r}")
+        if "if" in step:
+            found.append(f"{where}: the {CHANGES_ID!r} step has if {step.get('if')!r}, so the decision could be skipped")
+    if changes_index is None:
+        found.append(f"{where}: has no step with id {CHANGES_ID!r} that decides whether a pull request's changed paths allow skipping the Rust suites")
+        return found
+    found += checkout_problems(steps, where)
+    for i, step in enumerate(steps):
+        if not isinstance(step, dict) or i == changes_index:
+            continue
+        run = str(step.get("run", "")).strip()
+        condition = step.get("if")
+        label = step.get("name") or step.get("uses") or " ".join(run.split())[:60]
+        if run in CLEANUP_RUNS:
+            continue
+        if run and HEAVY_RUN.search(run):
+            if i < changes_index:
+                found.append(f"{where} step {label!r}: runs before the {CHANGES_ID!r} decision")
+            if condition != FULL_IF:
+                found.append(f"{where} step {label!r}: a Rust, image or node step has if {condition!r}, not {FULL_IF!r}")
+        elif condition is not None and GATE_MARK in str(condition):
+            found.append(f"{where} step {label!r}: a document or tool step has the full-run condition {condition!r}")
+    return found
+
+
 def workflow_problems(workflow, name):
     jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
     if not isinstance(jobs, dict) or not jobs:
@@ -92,6 +165,8 @@ def workflow_problems(workflow, name):
         for service, spec in (services.items() if isinstance(services, dict) else [("services", services)]):
             found += image_problems(spec.get("image") if isinstance(spec, dict) else None, f"{where} service {service}")
         found += step_problems(job.get("steps"), where)
+        if str(job_id) == "check":
+            found += step_gate_problems(job, name, job_id)
     return found + secret_problems(workflow, name)
 
 

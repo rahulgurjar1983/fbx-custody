@@ -24,7 +24,14 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
+          fetch-depth: 0
           persist-credentials: false
+      - name: whether the changed paths allow skipping the Rust suites (spec 1)
+        id: changes
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: check/ci_changes.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD"
       - name: this repo's own Rust, Cargo and tool homes on the box (spec 1)
         run: |
           echo "CARGO_HOME=$HOME/.cache/fbx-custody-ci/cargo" >> "$GITHUB_ENV"
@@ -49,6 +56,7 @@ jobs:
           python3 check/ci_jobs.py
           python3 check/ci_jobs_selftest.py
           python3 check/test_inventory_selftest.py
+          check/ci_changes_selftest.sh
       - name: shellcheck 0.11.0 from the hash-checked shellcheck-py finds nothing at warning level in this repo's scripts
         run: |
           shellcheck --version | grep -qx 'version: 0.11.0'
@@ -63,16 +71,21 @@ jobs:
         with:
           tool: cargo-audit@0.22.2,cargo-deny@0.20.2,cargo-hack@0.6.46,cargo-udeps@0.1.61
       - name: rustfmt
+        if: ${{ steps.changes.outputs.scope != 'docs' }}
         run: cargo +1.96.0 fmt --all --check
       - name: clippy
+        if: ${{ steps.changes.outputs.scope != 'docs' }}
         run: cargo +1.96.0 clippy --workspace --all-targets --locked -- -D warnings
       - name: docs
+        if: ${{ steps.changes.outputs.scope != 'docs' }}
         run: cargo +1.96.0 doc --workspace --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings
       - name: lints stop a plain local build
+        if: ${{ steps.changes.outputs.scope != 'docs' }}
         run: python3 check/lints_deny.py
       - name: the stop point, the test clock and the device emulator exist only in a debug build with the feature test-util (spec 3a-3 slice 3, spec 5)
+        if: ${{ steps.changes.outputs.scope != 'docs' }}
         run: python3 check/test_hooks.py
       - name: Bitcoin Core 30.2, hash-checked
         run: |
@@ -86,33 +99,43 @@ jobs:
       - name: reproducible test token artifact
         run: check/token_artifact.sh
       - name: fetch fbx-exchange at its pinned commit, the only step with the deploy key (spec 3a-3 slice 1)
+        if: ${{ steps.changes.outputs.scope != 'docs' }}
         env:
           FBX_EXCHANGE_DEPLOY_KEY: ${{ secrets.FBX_EXCHANGE_DEPLOY_KEY }}
           FBX_EXCHANGE_REPO: git@github.com:rahulgurjar1983/fbx-exchange.git
         run: check/exchange.sh fetch
       - name: the deploy key reaches no agent, file or started service (spec 3a-3 slice 1)
+        if: ${{ steps.changes.outputs.scope != 'docs' }}
         run: check/exchange_selftest.sh
       - name: build fbx-exchange and start its PostgreSQL and MinIO, with no deploy key (spec 3a-3 slice 1)
+        if: ${{ steps.changes.outputs.scope != 'docs' }}
         run: |
           set -euo pipefail
           out="$(check/exchange.sh)"
           printf '%s\n' "$out" | sed 's/^export //' | tr ' ' '\n' | grep -v '^$' >> "$GITHUB_ENV"
       - name: test (against Bitcoin Core 30.2 on regtest), every binary reported and nothing failed, ignored or filtered out
+        if: ${{ steps.changes.outputs.scope != 'docs' }}
         run: |
           set -o pipefail
           cargo +1.96.0 test --workspace --locked 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"
           python3 check/test_inventory.py "$RUNNER_TEMP/cargo-test.log" --require tests/plan.rs tests/cancel.rs tests/provider_urls_never_print.rs tests/url_secrets_never_print.rs tests/service.rs tests/harness.rs tests/clock.rs tests/deposits.rs tests/recovery.rs tests/withdrawals.rs tests/reconciliation.rs tests/pilot_wallet.rs tests/pilot_certs.rs tests/session.rs | tee -a "$GITHUB_STEP_SUMMARY"
       - name: cargo-hack
+        if: ${{ steps.changes.outputs.scope != 'docs' }}
         run: cargo +1.96.0 hack check --workspace --each-feature --locked
       - name: cargo-udeps
+        if: ${{ steps.changes.outputs.scope != 'docs' }}
         run: cargo +nightly-2026-08-04 udeps --workspace --all-targets --locked
       - name: cargo-audit
+        if: ${{ steps.changes.outputs.scope != 'docs' }}
         run: cargo audit --deny warnings
       - name: cargo-deny (one version of each crate, licences, sources)
+        if: ${{ steps.changes.outputs.scope != 'docs' }}
         run: cargo deny check
       - name: the service image builds on pinned bases, runs as a user other than root and holds no secret (spec 3a-3, deployment need B3)
+        if: ${{ steps.changes.outputs.scope != 'docs' }}
         run: check/docker_build.sh
       - name: the image as built, with no system CA store, holds the lease and passes against a real regtest node and the test exchange (spec 3a-3, the image's trust, row 50)
+        if: ${{ steps.changes.outputs.scope != 'docs' }}
         run: check/image_run.sh
       - name: stop the exchange's PostgreSQL and MinIO, even when the run failed (spec 3a-3 slice 1)
         if: always()
