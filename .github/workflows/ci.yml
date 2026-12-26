@@ -20,6 +20,11 @@ jobs:
       UV_VERSION: 0.13.5
       UV_SHA256: f68d291c75783122dad58ab77def0e13f3233f358731db5d6d7e8715603b928f
       PYTHON_VERSION: 3.14.9
+      MINIO_RELEASE: RELEASE.2025-10-15T17-29-55Z
+      MINIO_COMMIT: 9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a
+      MINIO_SHA256: ac0e948b4a1a1bbeab417ae50468a0a20d4f211f516576df7fd1042a14ef5fcb
+      GO_VERSION: 1.24.13
+      GO_SHA256: 1fc94b57134d51669c72173ad5d49fd62afb0f1db9bf3f798fd98ee423f8d730
       FBX_CI_TOOLS: /home/runner/.cache/fbx-custody-ci
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
@@ -39,15 +44,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: nightly-2026-08-04
-      - name: restore the pinned tool downloads (spec 1)
+      - name: restore the pinned tool downloads and the patched MinIO (spec 1)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             /home/runner/.cache/fbx-custody-ci/downloads
             /home/runner/.cache/fbx-custody-ci/python
+            /home/runner/.cache/fbx-custody-ci/minio
             /home/runner/.cache/fbx/bitcoin-30.2
             /home/runner/.cache/fbx/foundry-1.9.0
-          key: fbx-custody-ci-tools-${{ hashFiles('check/ci_tools.sh', 'check/ci-requirements.txt', 'check/bitcoind.sh', 'check/anvil.sh') }}
+          key: fbx-custody-ci-tools-${{ env.MINIO_RELEASE }}-${{ env.MINIO_COMMIT }}-${{ env.MINIO_SHA256 }}-${{ env.GO_VERSION }}-${{ env.GO_SHA256 }}-${{ hashFiles('check/ci_tools.sh', 'check/ci-requirements.txt', 'check/bitcoind.sh', 'check/anvil.sh', 'check/exchange.sh') }}
       - name: uv, Python, PyYAML and shellcheck-py, pinned and hash-checked (spec 1)
         run: check/ci_tools.sh
         env:
@@ -107,6 +113,8 @@ jobs:
         run: |
           set -o pipefail
           check/anvil.sh | sed "s/^export //" >> "$GITHUB_ENV"
+      - name: the pinned exchange's MinIO builder is called with the pins from a SHA-256-checked Go tarball (spec 3a-3 slice 1)
+        run: check/minio_selftest.sh
       - name: reproducible test token artifact
         run: check/token_artifact.sh
       - name: fetch fbx-exchange at its pinned commit, the only step with the deploy key (spec 3a-3 slice 1)
@@ -115,9 +123,19 @@ jobs:
           FBX_EXCHANGE_DEPLOY_KEY: ${{ secrets.FBX_EXCHANGE_DEPLOY_KEY }}
           FBX_EXCHANGE_REPO: git@github.com:rahulgurjar1983/fbx-exchange.git
         run: check/exchange.sh fetch
+      - name: patched MinIO at the pinned commit from the pinned exchange checkout's own builder and its checked Go tarball (spec 3a-3 slice 1)
+        if: ${{ steps.changes.outputs.scope != 'docs' }}
+        run: |
+          out="$(check/exchange.sh minio)"
+          echo "${out#export }" >> "$GITHUB_ENV"
       - name: the deploy key reaches no agent, file or started service (spec 3a-3 slice 1)
         if: ${{ steps.changes.outputs.scope != 'docs' }}
-        run: check/exchange_selftest.sh
+        run: |
+          docker version --format 'docker client {{.Client.Version}} server {{.Server.Version}}' || echo "the docker daemon did not answer"
+          df -h / /dev/shm || true
+          unshare --user --map-root-user --time --boottime 1000 --monotonic 0 true && echo "unshare user and time namespaces: ok" || echo "unshare user and time namespaces: refused"
+          unshare --user --map-root-user --mount true && echo "unshare user and mount namespaces: ok" || echo "unshare user and mount namespaces: refused"
+          check/exchange_selftest.sh
       - name: build fbx-exchange and start its PostgreSQL and MinIO, with no deploy key (spec 3a-3 slice 1)
         if: ${{ steps.changes.outputs.scope != 'docs' }}
         run: |
