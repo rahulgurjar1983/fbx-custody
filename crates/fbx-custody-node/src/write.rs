@@ -382,7 +382,7 @@ impl BitcoinNode {
             tx: hex,
             txid: tx.txid,
             inputs,
-            fee,
+            fee: Amount::from(fee),
             change,
         })
     }
@@ -912,8 +912,7 @@ impl BitcoinNode {
                     detail: format!("{} has no size", replaced.txid),
                 });
             }
-            let theirs = replaced
-                .fee
+            let theirs = fee_sats(replaced)?
                 .div_ceil(size)
                 .checked_add(FEE_RATE)
                 .ok_or_else(|| overflow("a replaced fee rate"))?;
@@ -986,8 +985,7 @@ impl BitcoinNode {
             return Err(refused(format!("the fee {fee} is above the cap {fee_cap}")));
         }
         for replaced in replaces {
-            let least = replaced
-                .fee
+            let least = fee_sats(replaced)?
                 .checked_add(unsigned.size)
                 .ok_or_else(|| overflow("the least replacement fee"))?;
             if fee < least {
@@ -1071,8 +1069,7 @@ impl BitcoinNode {
             return Err(refused(format!("the fee {fee} is above the cap {fee_cap}")));
         }
         for a in replaces {
-            let least = a
-                .fee
+            let least = fee_sats(a)?
                 .checked_add(size)
                 .ok_or_else(|| overflow("the least replacement fee"))?;
             if fee < least {
@@ -1092,7 +1089,7 @@ impl BitcoinNode {
                 None,
             )
             .await?;
-        if signed.fee != fee {
+        if signed.fee != Amount::from(fee) {
             return Err(refused(format!(
                 "the signed cancel pays a fee of {}, not {fee}",
                 signed.fee
@@ -1111,6 +1108,7 @@ impl BitcoinNode {
         &self,
         terms: &Terms,
         replaces: &[Signed],
+        amount: u64,
         fee_cap: u64,
         reserving: bool,
     ) -> Result<Signed, CustodyError> {
@@ -1118,7 +1116,6 @@ impl BitcoinNode {
             method: "sign",
             detail,
         };
-        let amount = u64::try_from(terms.amount)?;
         let coins = terms.reserved.coins()?;
         if coins.is_empty() || replaces.is_empty() {
             return Err(refused(
@@ -1197,7 +1194,7 @@ fn cancel_fee(coins: usize, replaces: &[Signed]) -> Result<(u64, u64), CustodyEr
     let mut sum = 0u64;
     for a in replaces {
         sum = sum
-            .checked_add(a.fee)
+            .checked_add(fee_sats(a)?)
             .ok_or_else(|| overflow("the replaced fees"))?;
     }
     absolute_fee(coins, sum)
@@ -1236,7 +1233,7 @@ fn replaced_pairs(replaces: &[Signed]) -> Result<Vec<(u64, u64)>, CustodyError> 
             })?;
         let theirs = u64::try_from(decoded.vsize())
             .map_err(|_e| overflow("a replaced transaction's size"))?;
-        pairs.push((one.fee, theirs));
+        pairs.push((fee_sats(one)?, theirs));
     }
     Ok(pairs)
 }
@@ -1269,6 +1266,11 @@ fn replacing_fee(coins: usize, replaced: &[(u64, u64)]) -> Result<(u64, u64), Cu
     Ok((size, fee))
 }
 
+/// An attempt's fee in satoshis: [`CustodyError::Amount`] for a fee no Bitcoin transaction pays.
+fn fee_sats(signed: &Signed) -> Result<u64, CustodyError> {
+    u64::try_from(signed.fee)
+}
+
 fn overflow(what: &str) -> CustodyError {
     CustodyError::Decode {
         method: "decoderawtransaction",
@@ -1278,25 +1280,29 @@ fn overflow(what: &str) -> CustodyError {
 
 impl BitcoinNode {
     /// [`CustodyWrite::sign`], and with `reserving` [`CustodyWrite::sign_reserving`]: a send or
-    /// bump is refused before the wallet signs when its cancel reserve is above `fee_cap`.
+    /// bump is refused before the wallet signs when its cancel reserve is above `fee_cap`. A fee
+    /// cap or amount above `u64` satoshis is [`CustodyError::Amount`] before any call.
     async fn sign_inner(
         &self,
         terms: &Terms,
         replaces: &[Signed],
-        fee_cap: u64,
+        fee_cap: Amount,
         reserving: bool,
     ) -> Result<Signed, CustodyError> {
         let refused = |detail: &str| CustodyError::Decode {
             method: "sign",
             detail: detail.to_owned(),
         };
+        let fee_cap = u64::try_from(fee_cap)?;
+        let amount = u64::try_from(terms.amount)?;
         if terms.kind == AttemptKind::Cancel {
             return self.sign_cancel(terms, replaces, fee_cap).await;
         }
         if terms.kind == AttemptKind::Bump {
-            return self.sign_bump(terms, replaces, fee_cap, reserving).await;
+            return self
+                .sign_bump(terms, replaces, amount, fee_cap, reserving)
+                .await;
         }
-        let amount = u64::try_from(terms.amount)?;
         let coins = terms.reserved.coins()?;
         if coins.is_empty() {
             return Err(refused("the terms reserve no coin"));
@@ -1423,8 +1429,7 @@ impl CustodyWrite for BitcoinNode {
         if before.vsize == 0 {
             return Err(refused(format!("{} has no size", attempt.txid)));
         }
-        let rate = attempt
-            .fee
+        let rate = fee_sats(attempt)?
             .div_ceil(before.vsize)
             .checked_add(FEE_RATE)
             .ok_or_else(|| refused(format!("{}'s fee rate does not fit", attempt.txid)))?;
@@ -1545,7 +1550,7 @@ impl CustodyWrite for BitcoinNode {
         let mut replaced = 0u64;
         for a in attempts {
             replaced = replaced
-                .checked_add(a.fee)
+                .checked_add(fee_sats(a)?)
                 .ok_or_else(|| overflow("the replaced fees"))?;
         }
         let count = u64::try_from(coins.len()).map_err(|_e| overflow("the coin count"))?;
@@ -1727,7 +1732,7 @@ impl CustodyWrite for BitcoinNode {
         &self,
         terms: &Terms,
         replaces: &[Signed],
-        fee_cap: u64,
+        fee_cap: Amount,
     ) -> Result<Signed, CustodyError> {
         self.sign_inner(terms, replaces, fee_cap, false).await
     }
@@ -1736,7 +1741,7 @@ impl CustodyWrite for BitcoinNode {
         &self,
         terms: &Terms,
         replaces: &[Signed],
-        fee_cap: u64,
+        fee_cap: Amount,
     ) -> Result<Signed, CustodyError> {
         self.sign_inner(terms, replaces, fee_cap, true).await
     }
@@ -1747,13 +1752,14 @@ impl CustodyWrite for BitcoinNode {
         attempt: u32,
         kind: AttemptKind,
         tx: &str,
-        network_fee: u64,
+        network_fee: Amount,
         change: Option<u32>,
     ) -> Result<Signed, CustodyError> {
         let refused = |detail: String| CustodyError::Decode {
             method: "restore",
             detail,
         };
+        let fee = u64::try_from(network_fee)?;
         let decoded: bitcoin::Transaction = bitcoin::consensus::encode::deserialize_hex(tx)
             .map_err(|e| refused(format!("the journal's bytes are no transaction: {e}")))?;
         if let Some(index) = change
@@ -1777,7 +1783,7 @@ impl CustodyWrite for BitcoinNode {
                     vout: i.previous_output.vout,
                 })
                 .collect(),
-            fee: network_fee,
+            fee: Amount::from(fee),
             change,
         })
     }
@@ -1859,8 +1865,8 @@ impl CustodyWrite for BitcoinNode {
         })
     }
 
-    fn cancel_reserve(&self, coins: usize, replaces: &[Signed]) -> Result<u64, CustodyError> {
-        replacing_cancel_fee(coins, replaces).map(|(_, fee)| fee)
+    fn cancel_reserve(&self, coins: usize, replaces: &[Signed]) -> Result<Amount, CustodyError> {
+        replacing_cancel_fee(coins, replaces).map(|(_, fee)| Amount::from(fee))
     }
 
     async fn mempool_height(&self, txid: &str) -> Result<Option<u64>, CustodyError> {

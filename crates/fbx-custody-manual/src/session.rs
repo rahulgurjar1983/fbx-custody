@@ -131,7 +131,7 @@ impl Node for BitcoinNode {
             attempt.attempt,
             attempt.kind,
             &attempt.tx,
-            attempt.network_fee,
+            Amount::from(attempt.network_fee),
             attempt.change,
         )
     }

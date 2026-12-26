@@ -255,7 +255,7 @@ impl BitcoinNode {
             tx: bitcoin::consensus::encode::serialize_hex(&tx),
             txid: planned.txid.clone(),
             inputs: planned.inputs.clone(),
-            fee: planned.fee,
+            fee: planned.fee.into(),
             change: planned.change,
         })
     }

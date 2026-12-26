@@ -946,8 +946,8 @@ pub struct Landing<'a> {
     pub txid: &'a str,
     /// The final block that holds it.
     pub block: &'a BlockRef,
-    /// The fee it paid, in satoshis.
-    pub network_fee: u64,
+    /// The fee it paid, in base units.
+    pub network_fee: Amount,
 }
 
 /// A `credit` answer: the record, and the disposition the writer gave the transfer.

@@ -273,16 +273,16 @@ fn kind_of(name: &str) -> Result<AttemptKind, DrillError> {
     }
 }
 
-fn stored(s: &Signed) -> Stored {
-    Stored {
+fn stored(s: &Signed) -> Result<Stored, DrillError> {
+    Ok(Stored {
         attempt: s.attempt,
         kind: kind_name(s.kind).to_owned(),
         tx: s.tx.clone(),
         txid: s.txid.clone(),
         inputs: s.inputs.iter().map(|o| (o.txid.clone(), o.vout)).collect(),
-        fee: s.fee,
+        fee: u64::try_from(s.fee).map_err(backend)?,
         change: s.change,
-    }
+    })
 }
 
 fn signed(withdrawal: &str, s: &Stored) -> Result<Signed, DrillError> {
@@ -300,7 +300,7 @@ fn signed(withdrawal: &str, s: &Stored) -> Result<Signed, DrillError> {
                 vout: *vout,
             })
             .collect(),
-        fee: s.fee,
+        fee: s.fee.into(),
         change: s.change,
     })
 }
@@ -783,7 +783,7 @@ impl Drill {
             .prepare(withdrawal, 1, &address, satoshis.into(), &live)
             .await
             .map_err(backend)?;
-        let kept = stored(&s);
+        let kept = stored(&s)?;
         self.state.withdrawals.insert(
             withdrawal.to_owned(),
             Withdrawal {
@@ -865,7 +865,7 @@ impl Drill {
             .checked_add(1)
             .ok_or_else(|| DrillError::Refused("too many attempts".to_owned()))?;
         let bumped = self.node.bump(&s, next).await.map_err(backend)?;
-        let kept_line = stored(&bumped);
+        let kept_line = stored(&bumped)?;
         if let Some(w) = self.state.withdrawals.get_mut(withdrawal) {
             w.attempts.push(kept_line.clone());
         }
@@ -1056,6 +1056,7 @@ impl Drill {
                     }
                 ));
                 if let Some(fee) = final_here {
+                    let fee = u64::try_from(fee).map_err(backend)?;
                     fees = fees.checked_add(fee).ok_or_else(overflow)?;
                     if s.kind != AttemptKind::Cancel {
                         paying = paying.saturating_add(1);
