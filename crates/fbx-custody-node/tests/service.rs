@@ -210,7 +210,7 @@ async fn an_input_without_an_address_is_an_error() {
             txid: mined["tx"][0].as_str().expect("a coinbase").to_owned(),
             token: None,
             to: to.clone(),
-            amount: 0,
+            amount: 0u64.into(),
             k: 0,
         },
         block: BlockRef {

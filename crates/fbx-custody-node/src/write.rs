@@ -1704,6 +1704,12 @@ impl CustodyWrite for BitcoinNode {
             Network::BitcoinRegtest => bitcoin::Network::Regtest,
             Network::BitcoinTestnet4 => bitcoin::Network::Testnet,
             Network::BitcoinMainnet => bitcoin::Network::Bitcoin,
+            Network::EthereumSepolia | Network::EthereumMainnet => {
+                return Err(refused(format!(
+                    "{} is not a Bitcoin network",
+                    self.network
+                )));
+            }
         };
         let to = bitcoin::Address::from_script(&only.script_pubkey, params)
             .map_err(|e| refused(format!("the payment has no address: {e}")))?;

@@ -37,6 +37,14 @@ Foundry and solc) are cached with `actions/cache`, and the Cargo target with
 - Tests make their regtest nodes under `TEMPDIR_ROOT` (default `/dev/shm`); CI sets it to a
   folder under the runner's `$RUNNER_TEMP`.
 
+## The custody interface (spec 3, spec 6 slice S5a)
+
+`fbx-custody-api` shares checked base-unit amounts, at most the journal's 2^126 bound, and the
+Bitcoin and Ethereum network names.
+
+- Verify: `cargo test -p fbx-custody-api --locked`: `PASS`, with `tests/amounts.rs` and
+  `tests/bitcoin_amounts.rs` both run.
+
 ## The node backend (specs 3a-1, 3a-2 and 3a-3 slice 5)
 
 `fbx-custody-node` keeps one Bitcoin rail's keys in a Bitcoin Core descriptor wallet. For a test

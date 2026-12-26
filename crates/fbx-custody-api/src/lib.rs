@@ -15,6 +15,10 @@ pub enum Network {
     BitcoinTestnet4,
     /// Bitcoin's main chain, for the pilot's mainnet journal only.
     BitcoinMainnet,
+    /// Ethereum Sepolia, for CI and certification.
+    EthereumSepolia,
+    /// Ethereum's main chain, for the pilot's mainnet journal only.
+    EthereumMainnet,
 }
 
 impl Network {
@@ -25,6 +29,8 @@ impl Network {
             Self::BitcoinRegtest => "bitcoin-regtest",
             Self::BitcoinTestnet4 => "bitcoin-testnet4",
             Self::BitcoinMainnet => "bitcoin",
+            Self::EthereumSepolia => "ethereum-sepolia",
+            Self::EthereumMainnet => "ethereum",
         }
     }
 }
@@ -32,6 +38,79 @@ impl Network {
 impl fmt::Display for Network {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
+    }
+}
+
+/// The journal's amount bound, in base units: 2^126 (spec 1c section 4).
+pub const AMOUNT_BOUND: u128 = 1 << 126;
+
+/// A base-unit amount or fee the journal can hold: at most [`AMOUNT_BOUND`], widened for
+/// Ethereum without truncation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Amount(u128);
+
+impl Amount {
+    /// Zero.
+    pub const ZERO: Self = Self(0);
+
+    /// The largest amount the journal can hold.
+    pub const MAX: Self = Self(AMOUNT_BOUND);
+
+    /// Wraps `value`, refusing a value above [`AMOUNT_BOUND`].
+    ///
+    /// # Errors
+    ///
+    /// [`CustodyError::Amount`] when `value` is above [`AMOUNT_BOUND`].
+    pub fn new(value: u128) -> Result<Self, CustodyError> {
+        if value > AMOUNT_BOUND {
+            return Err(CustodyError::Amount(format!(
+                "{value} is above the journal's amount bound {AMOUNT_BOUND}"
+            )));
+        }
+        Ok(Self(value))
+    }
+
+    /// The amount in base units.
+    #[must_use]
+    pub const fn get(self) -> u128 {
+        self.0
+    }
+
+    /// The sum of two amounts, or `None` when it would pass [`AMOUNT_BOUND`].
+    #[must_use]
+    pub fn checked_add(self, other: Self) -> Option<Self> {
+        self.0
+            .checked_add(other.0)
+            .filter(|sum| *sum <= AMOUNT_BOUND)
+            .map(Self)
+    }
+}
+
+impl From<u64> for Amount {
+    fn from(value: u64) -> Self {
+        Self(u128::from(value))
+    }
+}
+
+impl From<Amount> for u128 {
+    fn from(value: Amount) -> Self {
+        value.0
+    }
+}
+
+impl TryFrom<Amount> for u64 {
+    type Error = CustodyError;
+
+    fn try_from(value: Amount) -> Result<Self, Self::Error> {
+        u64::try_from(value.0).map_err(|error| {
+            CustodyError::Amount(format!("{} does not fit in u64: {error}", value.0))
+        })
+    }
+}
+
+impl fmt::Display for Amount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
     }
 }
 
@@ -116,8 +195,8 @@ pub struct Identity {
     pub token: Option<String>,
     /// The address paid.
     pub to: Address,
-    /// The amount, in the asset's base units (satoshis for BTC).
-    pub amount: u64,
+    /// The amount, in the asset's base units (satoshis for BTC), at most the journal bound.
+    pub amount: Amount,
     /// How many identical transfers come before this one in the transaction.
     pub k: u32,
 }
@@ -200,6 +279,8 @@ pub enum CustodyError {
     /// The wallet's lock after an opening was not confirmed, so the backend opens it for no call
     /// until a later lock is confirmed.
     Quarantined(String),
+    /// An amount the journal cannot hold: above 2^126 base units, or outside a narrower range.
+    Amount(String),
 }
 
 impl fmt::Display for CustodyError {
@@ -222,6 +303,7 @@ impl fmt::Display for CustodyError {
             Self::Wallet(detail) => write!(f, "the wallet is refused: {detail}"),
             Self::Origin(detail) => write!(f, "the deposit's origin cannot be told: {detail}"),
             Self::Quarantined(detail) => write!(f, "the wallet is quarantined: {detail}"),
+            Self::Amount(detail) => write!(f, "the amount is refused: {detail}"),
         }
     }
 }
@@ -259,7 +341,7 @@ pub trait Custody {
     fn final_height(&self) -> impl Future<Output = Result<u64, CustodyError>> + Send;
 
     /// The rail's holdings from blocks at or below `at` only, in base units.
-    fn balance(&self, at: u64) -> impl Future<Output = Result<u64, CustodyError>> + Send;
+    fn balance(&self, at: u64) -> impl Future<Output = Result<Amount, CustodyError>> + Send;
 
     /// The addresses a final deposit came from: every input's, sorted and each once. An input
     /// with no address is an error, never left out.

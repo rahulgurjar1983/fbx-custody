@@ -645,11 +645,12 @@ impl Drill {
             let Some(tester) = self.tester_at(d.identity.to.as_str()) else {
                 continue;
             };
+            let amount = u64::try_from(d.identity.amount).map_err(backend)?;
             let same = |k: &Kept| {
                 k.txid == d.identity.txid
                     && k.k == d.identity.k
                     && k.to == d.identity.to.as_str()
-                    && k.amount == d.identity.amount
+                    && k.amount == amount
             };
             if let Some(kept) = self.state.deposits.iter_mut().find(|k| same(k)) {
                 if kept.block != d.block.hash {
@@ -663,7 +664,7 @@ impl Drill {
                     txid: d.identity.txid.clone(),
                     k: d.identity.k,
                     to: d.identity.to.as_str().to_owned(),
-                    amount: d.identity.amount,
+                    amount,
                     height: d.block.height,
                     block: d.block.hash.clone(),
                     history: Vec::new(),
@@ -701,7 +702,7 @@ impl Drill {
                     tester,
                     txid: p.identity.txid.clone(),
                     k: p.identity.k,
-                    amount: p.identity.amount,
+                    amount: u64::try_from(p.identity.amount).map_err(backend)?,
                     block: None,
                     confirmations: p.confirmations,
                 });
@@ -952,6 +953,7 @@ impl Drill {
             let (inn, displaced) = self.count_deposits(height, &mut lines).await?;
             let (out, fees, double_paid) = self.count_withdrawals(height, &mut lines).await?;
             let held = self.node.balance(height).await.map_err(backend)?;
+            let held = u64::try_from(held).map_err(backend)?;
             if self.raw.call(false, "getchaintips", json!([])).await? != tips {
                 continue;
             }

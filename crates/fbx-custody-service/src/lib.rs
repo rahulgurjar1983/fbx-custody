@@ -15,8 +15,8 @@ use std::time::Duration;
 pub mod pass;
 
 use fbx_custody_api::{
-    AccountId, Address, AttemptKind, BlockRef, Broadcast, Deposit, Outpoint, Pending, Reserved,
-    Signed, Spender, Status, Terms,
+    AccountId, Address, Amount, AttemptKind, BlockRef, Broadcast, Deposit, Outpoint, Pending,
+    Reserved, Signed, Spender, Status, Terms,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -2229,7 +2229,7 @@ pub struct Reading {
     /// Each rail of the asset with the final block `H` its holdings were read at, by rail.
     pub heights: Vec<(String, BlockRef)>,
     /// The sum of each rail's `balance(H)`, in base units.
-    pub holdings: u64,
+    pub holdings: Amount,
     /// Final deposits with no live disposition, by canonical identity JSON.
     pub final_unjournaled_in: Vec<fbx_custody_api::Identity>,
     /// Final attempts with no live completion: `(id, attempt, amount)`, by id then attempt.

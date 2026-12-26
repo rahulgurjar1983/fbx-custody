@@ -18,8 +18,8 @@ use std::time::Duration;
 use corepc_types::model::{TransactionCategory, TransactionItem};
 use corepc_types::v30::ListSinceBlock;
 use fbx_custody_api::{
-    AccountId, Address, BlockRef, Cursor, Custody, CustodyError, Deposit, Identity, Network,
-    Pending, Tip,
+    AccountId, Address, Amount, BlockRef, Cursor, Custody, CustodyError, Deposit, Identity,
+    Network, Pending, Tip,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -922,7 +922,7 @@ impl BitcoinNode {
             txid: txid.to_string(),
             token: None,
             to: Address::new(address.assume_checked().to_string()),
-            amount,
+            amount: Amount::from(amount),
             k: 0,
         }))
     }
@@ -945,7 +945,7 @@ fn parse_cursor(cursor: &Cursor) -> Result<(u64, &str), CustodyError> {
 }
 
 fn count_identical(deposits: &mut [Deposit]) {
-    let mut seen: BTreeMap<(String, Address, u64), u32> = BTreeMap::new();
+    let mut seen: BTreeMap<(String, Address, Amount), u32> = BTreeMap::new();
     for d in deposits {
         let key = (
             d.identity.txid.clone(),
@@ -956,6 +956,19 @@ fn count_identical(deposits: &mut [Deposit]) {
         d.identity.k = *k;
         *k += 1;
     }
+}
+
+fn held_amount(total: i128, at: u64) -> Result<Amount, CustodyError> {
+    let value = u128::try_from(total).map_err(|e| CustodyError::Decode {
+        method: "listsinceblock",
+        detail: format!("the wallet's holdings at height {at} come to {total} satoshis: {e}"),
+    })?;
+    Amount::new(value).map_err(|_e| {
+        CustodyError::Amount(format!(
+            "the wallet's holdings at height {at} come to {total} satoshis, above the journal's amount bound {}",
+            Amount::MAX.get()
+        ))
+    })
 }
 
 impl BitcoinNode {
@@ -1116,7 +1129,7 @@ impl Custody for BitcoinNode {
             .saturating_sub(FINAL_CONFIRMATIONS - 1))
     }
 
-    async fn balance(&self, at: u64) -> Result<u64, CustodyError> {
+    async fn balance(&self, at: u64) -> Result<Amount, CustodyError> {
         let mut total: i128 = 0;
         let mut fees_counted = std::collections::BTreeSet::new();
         let (items, _) = self.since(None).await?;
@@ -1135,10 +1148,7 @@ impl Custody for BitcoinNode {
                 _ => {}
             }
         }
-        u64::try_from(total).map_err(|e| CustodyError::Decode {
-            method: "listsinceblock",
-            detail: format!("the wallet's holdings at height {at} come to {total} satoshis: {e}"),
-        })
+        held_amount(total, at)
     }
 
     async fn origin(&self, deposit: &Deposit) -> Result<Vec<Address>, CustodyError> {
@@ -1188,7 +1198,7 @@ impl Custody for BitcoinNode {
 mod tests {
     use std::sync::{Arc, PoisonError};
 
-    use super::{CustodyError, Link, Mark, Rpc, registry, wallet_exclusion};
+    use super::{Amount, CustodyError, Link, Mark, Rpc, held_amount, registry, wallet_exclusion};
 
     fn registered(name: &str) -> bool {
         registry()
@@ -1262,5 +1272,22 @@ mod tests {
         ] {
             assert!(!shown.contains(secret), "{secret} printed: {shown}");
         }
+    }
+
+    #[test]
+    fn a_balance_above_the_journal_bound_is_an_amount_refusal() {
+        let bound = i128::try_from(Amount::MAX.get()).expect("the bound fits in i128");
+        assert_eq!(
+            held_amount(bound, 10).expect("the bound is allowed"),
+            Amount::MAX
+        );
+        assert!(matches!(
+            held_amount(bound + 1, 10),
+            Err(CustodyError::Amount(_))
+        ));
+        assert!(matches!(
+            held_amount(-1, 10),
+            Err(CustodyError::Decode { .. })
+        ));
     }
 }

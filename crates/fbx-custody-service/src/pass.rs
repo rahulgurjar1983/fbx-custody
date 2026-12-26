@@ -9,8 +9,8 @@ use std::fmt;
 use std::time::Duration;
 
 use fbx_custody_api::{
-    Acceptance, Address, AttemptKind, BlockRef, Broadcast, Cursor, CustodyError, CustodyWrite,
-    Identity, Outpoint, Pending, Reserved, Signed, Status, Terms, Tip,
+    Acceptance, Address, Amount, AttemptKind, BlockRef, Broadcast, Cursor, CustodyError,
+    CustodyWrite, Identity, Outpoint, Pending, Reserved, Signed, Status, Terms, Tip,
 };
 
 use crate::{
@@ -435,7 +435,7 @@ struct RailRead<'w> {
     still: bool,
     batch: Vec<fbx_custody_api::Deposit>,
     at: BlockRef,
-    held: u64,
+    held: Amount,
     finals: Vec<Finals<'w>>,
 }
 
@@ -511,7 +511,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Reconciler<'_, C, B> {
             };
             let mut reading = Reading {
                 heights: Vec::new(),
-                holdings: 0,
+                holdings: Amount::ZERO,
                 final_unjournaled_in: Vec::new(),
                 final_unjournaled_out: Vec::new(),
             };
@@ -660,10 +660,9 @@ impl<C: Clock, B: CustodyWrite + Sync> Reconciler<'_, C, B> {
         reading.holdings = match reading.holdings.checked_add(read.held) {
             Some(total) => total,
             None => {
-                return Err(self.node_failed(&CustodyError::Decode {
-                    method: "balance",
-                    detail: "the asset's holdings do not fit".to_owned(),
-                }));
+                return Err(self.node_failed(&CustodyError::Amount(
+                    "the asset's holdings pass the journal's amount bound".to_owned(),
+                )));
             }
         };
         Ok(true)
