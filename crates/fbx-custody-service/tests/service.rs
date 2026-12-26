@@ -171,14 +171,6 @@ impl Running {
         );
         said
     }
-
-    /// Stops the service and gives what it wrote to stderr.
-    async fn stop(mut self) -> String {
-        self.child.kill().await.expect("the service stops");
-        let mut text = String::new();
-        self.stderr.read_to_string(&mut text).await.expect("stderr");
-        text
-    }
 }
 
 async fn journal_of(pki: &Pki, server: &Server) -> Journal {
@@ -606,24 +598,18 @@ async fn a_malformed_journal_answer_is_refused() {
             } = service;
             settings.retain(|(k, _)| k != "FBX_CUSTODY_JOURNAL");
             settings.push(("FBX_CUSTODY_JOURNAL".to_owned(), launch));
-            let mut running = Service::spawn(&settings);
-            let said = running.during(TICK.saturating_mul(2)).await;
-            let stderr = running.stop().await;
-            (why, said, stderr)
+            let (exit, stderr) = Service::run_for(&settings, Duration::from_secs(30)).await;
+            (why, exit, stderr)
         }));
     }
     for run in runs {
-        let (why, said, stderr) = run.await.expect("a run");
-        assert_eq!(
-            said,
-            Vec::<String>::new(),
-            "{why}: the binary never reaches its lease loop; stderr: {stderr}"
-        );
+        let (why, exit, stderr) = run.await.expect("a run");
+        assert_eq!(exit, Some(2), "{why}: the refusal exits 2: {stderr}");
         assert!(
             stderr.starts_with(
-                "fbx-custody-service: waiting for the exchange: the answer does not decode: "
+                "fbx-custody-service: FBX_CUSTODY_JOURNAL: the answer does not decode: "
             ),
-            "{why}: the binary keeps waiting for a journal answer that decodes: {stderr}"
+            "{why}: the refusal names the journal answer that does not decode: {stderr}"
         );
     }
 }
@@ -1149,24 +1135,18 @@ async fn a_journal_answer_without_both_limits_and_markets_is_refused() {
                 dir: _dir,
                 settings,
             } = service;
-            let mut running = Service::spawn(&settings);
-            let said = running.during(TICK.saturating_mul(2)).await;
-            let stderr = running.stop().await;
-            (why, said, stderr)
+            let (exit, stderr) = Service::run_for(&settings, Duration::from_secs(30)).await;
+            (why, exit, stderr)
         }));
     }
     for run in runs {
-        let (why, said, stderr) = run.await.expect("a run");
-        assert_eq!(
-            said,
-            Vec::<String>::new(),
-            "{why}: the binary never reaches its lease loop; stderr: {stderr}"
-        );
+        let (why, exit, stderr) = run.await.expect("a run");
+        assert_eq!(exit, Some(2), "{why}: the refusal exits 2: {stderr}");
         assert!(
             stderr.starts_with(
-                "fbx-custody-service: waiting for the exchange: the answer does not decode: "
+                "fbx-custody-service: FBX_CUSTODY_JOURNAL: the answer does not decode: "
             ),
-            "{why}: the binary keeps waiting for a journal answer that decodes: {stderr}"
+            "{why}: the refusal names the journal answer that does not decode: {stderr}"
         );
     }
 }
