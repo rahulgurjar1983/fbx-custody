@@ -18,8 +18,8 @@ use std::time::Duration;
 use corepc_types::model::{TransactionCategory, TransactionItem};
 use corepc_types::v30::ListSinceBlock;
 use fbx_custody_api::{
-    AccountId, Address, BlockRef, Cursor, Custody, CustodyError, Deposit, Identity, Network,
-    Pending, Tip,
+    AccountId, Address, Amount, BlockRef, Cursor, Custody, CustodyError, Deposit, Identity,
+    Network, Pending, Tip,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -922,7 +922,7 @@ impl BitcoinNode {
             txid: txid.to_string(),
             token: None,
             to: Address::new(address.assume_checked().to_string()),
-            amount,
+            amount: Amount::from(amount),
             k: 0,
         }))
     }
@@ -945,7 +945,7 @@ fn parse_cursor(cursor: &Cursor) -> Result<(u64, &str), CustodyError> {
 }
 
 fn count_identical(deposits: &mut [Deposit]) {
-    let mut seen: BTreeMap<(String, Address, u64), u32> = BTreeMap::new();
+    let mut seen: BTreeMap<(String, Address, Amount), u32> = BTreeMap::new();
     for d in deposits {
         let key = (
             d.identity.txid.clone(),
@@ -1116,7 +1116,7 @@ impl Custody for BitcoinNode {
             .saturating_sub(FINAL_CONFIRMATIONS - 1))
     }
 
-    async fn balance(&self, at: u64) -> Result<u64, CustodyError> {
+    async fn balance(&self, at: u64) -> Result<Amount, CustodyError> {
         let mut total: i128 = 0;
         let mut fees_counted = std::collections::BTreeSet::new();
         let (items, _) = self.since(None).await?;
@@ -1135,7 +1135,11 @@ impl Custody for BitcoinNode {
                 _ => {}
             }
         }
-        u64::try_from(total).map_err(|e| CustodyError::Decode {
+        let value = u128::try_from(total).map_err(|e| CustodyError::Decode {
+            method: "listsinceblock",
+            detail: format!("the wallet's holdings at height {at} come to {total} satoshis: {e}"),
+        })?;
+        Amount::new(value).map_err(|e| CustodyError::Decode {
             method: "listsinceblock",
             detail: format!("the wallet's holdings at height {at} come to {total} satoshis: {e}"),
         })
