@@ -16,7 +16,7 @@ pub mod pass;
 
 use fbx_custody_api::{
     AccountId, Address, Amount, AttemptKind, BlockRef, Broadcast, Deposit, Outpoint, Pending,
-    Reserved, Signed, Spender, Status, Terms,
+    Signed, Spender, Status, Terms,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -500,6 +500,8 @@ pub enum CallError {
     },
     /// A 200 answer that does not decode.
     Decode(String),
+    /// No call made: what was given cannot be sent, so nothing reached the exchange.
+    Unsent(String),
 }
 
 impl fmt::Display for CallError {
@@ -523,6 +525,7 @@ impl fmt::Display for CallError {
                 }
             }
             Self::Decode(why) => write!(f, "the answer does not decode: {why}"),
+            Self::Unsent(why) => write!(f, "nothing is sent to the exchange: {why}"),
         }
     }
 }
@@ -2457,7 +2460,8 @@ impl Exchange {
     /// signature exists (spec 1o section 3; plan 1zs section 2.2).
     ///
     /// # Errors
-    /// As [`Exchange::address`].
+    /// As [`Exchange::address`]; [`CallError::Unsent`] for terms that reserve no coins, before
+    /// any call.
     pub async fn authorize(
         &self,
         fenced: Fenced,
@@ -2465,7 +2469,10 @@ impl Exchange {
         terms: &Terms,
         bound: Duration,
     ) -> Result<Authorized, CallError> {
-        let Reserved::Outpoints(coins) = &terms.reserved;
+        let coins = terms
+            .reserved
+            .coins()
+            .map_err(|e| CallError::Unsent(e.to_string()))?;
         let inputs: Vec<serde_json::Value> = coins
             .iter()
             .map(|c| serde_json::json!({"txid": c.txid, "vout": c.vout}))

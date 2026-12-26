@@ -512,6 +512,7 @@ version = "0.1.0"
 dependencies = [
  "bip39",
  "bitcoin",
+ "fbx-custody-api",
  "reqwest",
  "serde",
  "serde_json",

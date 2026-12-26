@@ -938,11 +938,11 @@ impl BitcoinNode {
             method: "sign",
             detail,
         };
-        let Reserved::Outpoints(coins) = &terms.reserved;
+        let coins = terms.reserved.coins()?;
         let tx = &unsigned.tx;
         let mut spent = inputs("decodepsbt", tx)?;
         spent.sort();
-        if &spent != coins {
+        if spent.as_slice() != coins {
             return Err(refused(
                 "the transaction does not spend exactly the reserved coins".to_owned(),
             ));
@@ -1016,7 +1016,7 @@ impl BitcoinNode {
             method: "sign",
             detail,
         };
-        let Reserved::Outpoints(coins) = &terms.reserved;
+        let coins = terms.reserved.coins()?;
         if coins.is_empty() {
             return Err(refused("the cancel reserves no coin".to_owned()));
         }
@@ -1052,7 +1052,7 @@ impl BitcoinNode {
         let unsigned: DecodedPsbt = self.call("decodepsbt", json!([psbt]), false).await?;
         let mut spent = inputs("decodepsbt", &unsigned.tx)?;
         spent.sort();
-        if &spent != coins {
+        if spent.as_slice() != coins {
             return Err(refused(
                 "the cancel does not spend exactly the reserved coins".to_owned(),
             ));
@@ -1118,7 +1118,7 @@ impl BitcoinNode {
             method: "sign",
             detail,
         };
-        let Reserved::Outpoints(coins) = &terms.reserved;
+        let coins = terms.reserved.coins()?;
         if coins.is_empty() || replaces.is_empty() {
             return Err(refused(
                 "a bump reserves coins and replaces an attempt".to_owned(),
@@ -1295,7 +1295,7 @@ impl BitcoinNode {
         if terms.kind == AttemptKind::Bump {
             return self.sign_bump(terms, replaces, fee_cap, reserving).await;
         }
-        let Reserved::Outpoints(coins) = &terms.reserved;
+        let coins = terms.reserved.coins()?;
         if coins.is_empty() {
             return Err(refused("the terms reserve no coin"));
         }
@@ -1622,7 +1622,7 @@ impl CustodyWrite for BitcoinNode {
                     terms.attempt, terms.withdrawal, first.withdrawal
                 )));
             }
-            let Reserved::Outpoints(theirs) = &terms.reserved;
+            let theirs = terms.reserved.coins()?;
             let mut conflicts = false;
             for coin in theirs {
                 let out: Value = self
@@ -1651,7 +1651,7 @@ impl CustodyWrite for BitcoinNode {
     }
 
     async fn plan_bump(&self, live: &Terms, next: u32) -> Result<Terms, CustodyError> {
-        let Reserved::Outpoints(coins) = &live.reserved;
+        let coins = live.reserved.coins()?;
         let mut conflicts = false;
         for coin in coins {
             let out: Value = self
@@ -1949,7 +1949,7 @@ impl CustodyWrite for BitcoinNode {
     }
 
     async fn spenders(&self, reserved: &Reserved) -> Result<Vec<Spender>, CustodyError> {
-        let Reserved::Outpoints(coins) = reserved;
+        let coins = reserved.coins()?;
         for _ in 0..VIEW_TRIES {
             let view = self.pin().await?;
             let read = self.gone(coins, None, &view).await;

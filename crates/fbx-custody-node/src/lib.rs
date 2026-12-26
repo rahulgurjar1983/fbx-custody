@@ -852,6 +852,21 @@ impl Link {
 }
 
 impl BitcoinNode {
+    /// Refuses `cut` with [`CustodyError::Cut`] unless its hash is the node's canonical block at
+    /// its height.
+    async fn canonical(&self, cut: &BlockRef) -> Result<(), CustodyError> {
+        let hash = self
+            .call::<String>("getblockhash", json!([cut.height]), false)
+            .await?;
+        if hash == cut.hash {
+            return Ok(());
+        }
+        Err(CustodyError::Cut(format!(
+            "block {} is not the canonical block at height {}, which is {hash}",
+            cut.hash, cut.height
+        )))
+    }
+
     async fn wallet_tip(&self) -> Result<u64, CustodyError> {
         let info: WalletInfo = self.call("getwalletinfo", json!([]), true).await?;
         Ok(info.lastprocessedblock.height)
@@ -1122,19 +1137,24 @@ impl Custody for BitcoinNode {
         Ok(header.confirmations >= 1)
     }
 
-    async fn final_height(&self) -> Result<u64, CustodyError> {
-        Ok(self
+    async fn final_height(&self) -> Result<BlockRef, CustodyError> {
+        let height = self
             .wallet_tip()
             .await?
-            .saturating_sub(FINAL_CONFIRMATIONS - 1))
+            .saturating_sub(FINAL_CONFIRMATIONS - 1);
+        let hash = self
+            .call::<String>("getblockhash", json!([height]), false)
+            .await?;
+        Ok(BlockRef { hash, height })
     }
 
-    async fn balance(&self, at: u64) -> Result<Amount, CustodyError> {
+    async fn balance(&self, at: &BlockRef) -> Result<Amount, CustodyError> {
+        self.canonical(at).await?;
         let mut total: i128 = 0;
         let mut fees_counted = std::collections::BTreeSet::new();
         let (items, _) = self.since(None).await?;
         for item in items {
-            if item.block_height.is_none_or(|h| u64::from(h) > at) {
+            if item.block_height.is_none_or(|h| u64::from(h) > at.height) {
                 continue;
             }
             match item.category {
@@ -1148,7 +1168,8 @@ impl Custody for BitcoinNode {
                 _ => {}
             }
         }
-        held_amount(total, at)
+        self.canonical(at).await?;
+        held_amount(total, at.height)
     }
 
     async fn origin(&self, deposit: &Deposit) -> Result<Vec<Address>, CustodyError> {
