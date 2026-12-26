@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   check:
-    runs-on: [self-hosted, dl380]
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       UV_VERSION: 0.13.5
