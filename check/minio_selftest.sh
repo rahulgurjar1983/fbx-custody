@@ -188,7 +188,7 @@ write_cached_builder "$src"
 rc=0
 XDG_CACHE_HOME="$work/nopin/cache" FBX_CI_TOOLS="$work/nopin/tools" TMPDIR="$work/nopin/tmp" \
   PATH="$work/stub:$PATH" STUB_HEAD="$commit" STUB_MINIO_BIN="$work/nopin/minio" \
-  MINIO_RELEASE="$minio_release" MINIO_COMMIT="$minio_commit" MINIO_SHA256= \
+  MINIO_RELEASE="$minio_release" MINIO_COMMIT="$minio_commit" MINIO_SHA256='' \
   GO_VERSION="$go_version" GO_SHA256="$minio_sha256" \
   "$here/exchange.sh" minio >/dev/null 2>"$work/nopin/err" || rc=$?
 if [ "$rc" = 0 ] || ! grep -q 'MINIO_SHA256' "$work/nopin/err"; then
