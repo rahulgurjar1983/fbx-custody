@@ -380,7 +380,7 @@ impl World {
 
 #[test]
 fn the_pinned_source_answers_give_the_last_hours_high_and_the_newest_candles_time() {
-    let newest = Duration::from_secs(1_798_326_900);
+    let newest = PINNED_AT.saturating_sub(Duration::from_secs(39));
     assert_eq!(
         Shape::Bitstamp.high(BITSTAMP_PINNED.as_bytes(), PINNED_AT),
         Ok(High {
