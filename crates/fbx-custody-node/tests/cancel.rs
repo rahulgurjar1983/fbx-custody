@@ -84,7 +84,7 @@ fn send_over(chain: &Chain, coin: Outpoint) -> Terms {
         attempt: 1,
         kind: AttemptKind::Send,
         to: payee(chain),
-        amount: 1,
+        amount: 1u64.into(),
         reserved: Reserved::outpoints(vec![coin]),
     }
 }
@@ -133,13 +133,13 @@ fn refused(acceptance: &Acceptance) -> (&str, &str) {
 async fn a_cancel_over_a_send_and_its_bump_is_taken_by_the_node() {
     let (chain, custody) = funded(&[COIN, COIN]).await;
     let terms = custody
-        .plan("w1", 1, &payee(&chain), PAID, &[])
+        .plan("w1", 1, &payee(&chain), PAID.into(), &[])
         .await
         .expect("the send's terms");
     let send = custody.sign(&terms, &[], CAP).await.expect("the send");
     assert_eq!(custody.broadcast(&send).await, Ok(Broadcast::Broadcast));
     let other = custody
-        .plan("w2", 1, &payee(&chain), PAID, &coins(&terms))
+        .plan("w2", 1, &payee(&chain), PAID.into(), &coins(&terms))
         .await
         .expect("another coin");
     let mut both = coins(&terms);
@@ -208,7 +208,7 @@ async fn a_cancel_over_a_send_and_its_bump_is_taken_by_the_node() {
 async fn a_strangers_higher_spend_refuses_the_cancel_with_the_numbers() {
     let (chain, custody) = funded(&[COIN]).await;
     let terms = custody
-        .plan("w1", 1, &payee(&chain), PAID, &[])
+        .plan("w1", 1, &payee(&chain), PAID.into(), &[])
         .await
         .expect("the send's terms");
     let send = custody.sign(&terms, &[], CAP).await.expect("the send");
@@ -288,7 +288,7 @@ async fn the_cancel_reserve_is_the_cancel_fee_formula() {
     assert_eq!(custody.cancel_reserve(1, &[]), Ok(110 * 3));
     assert_eq!(custody.cancel_reserve(2, &[]), Ok(178 * 3));
     let terms = custody
-        .plan("w1", 1, &payee(&chain), PAID, &[])
+        .plan("w1", 1, &payee(&chain), PAID.into(), &[])
         .await
         .expect("the send's terms");
     let send: Signed = custody.sign(&terms, &[], CAP).await.expect("the send");
@@ -418,7 +418,7 @@ async fn a_send_to_a_taproot_address_over_the_reserve_is_refused_before_the_wall
         .call("getnewaddress", &[json!(""), json!("bech32m")])
         .expect("a P2TR address");
     let terms = custody
-        .plan("w1", 1, &Address::new(taproot), PAID, &[])
+        .plan("w1", 1, &Address::new(taproot), PAID.into(), &[])
         .await
         .expect("the send's terms");
     let cap = ONE_COIN_ESTIMATE + 8;
@@ -444,7 +444,7 @@ async fn a_send_to_a_taproot_address_over_the_reserve_is_refused_before_the_wall
 async fn a_send_with_its_change_in_the_fee_over_the_reserve_is_refused_before_the_wallet_signs() {
     let (chain, proxy, custody) = funded_through_proxy(&[100_000]).await;
     let terms = custody
-        .plan("w1", 1, &payee(&chain), 99_550, &[])
+        .plan("w1", 1, &payee(&chain), 99_550u64.into(), &[])
         .await
         .expect("the send's terms");
     let cap = 700;

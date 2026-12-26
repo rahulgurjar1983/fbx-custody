@@ -61,7 +61,7 @@ fn live(attempts: &[&Signed]) -> Vec<Outpoint> {
 
 async fn send(chain: &Chain, custody: &BitcoinNode, amount: u64, keep: &[&Signed]) -> Signed {
     custody
-        .prepare("w1", 1, &payee(chain), amount, &live(keep))
+        .prepare("w1", 1, &payee(chain), amount.into(), &live(keep))
         .await
         .expect("an attempt is prepared")
 }
@@ -125,7 +125,7 @@ async fn prepare_locks_its_inputs() {
     let a = send(&chain, &custody, 200_000, &[]).await;
     assert_eq!(chain.locked(), live(&[&a]));
     let b = custody
-        .prepare("w2", 1, &payee(&chain), 200_000, &live(&[&a]))
+        .prepare("w2", 1, &payee(&chain), 200_000u64.into(), &live(&[&a]))
         .await
         .expect("a second attempt");
     let shared: Vec<_> = a.inputs.iter().filter(|i| b.inputs.contains(i)).collect();
@@ -141,7 +141,7 @@ async fn prepare_never_spends_a_live_attempts_change() {
         chain.settle();
         chain.mine(depth);
         let b = custody
-            .prepare("w2", 1, &payee(&chain), 100_000, &live(&[&a]))
+            .prepare("w2", 1, &payee(&chain), 100_000u64.into(), &live(&[&a]))
             .await
             .expect("a second attempt from the other final coin");
         assert!(
@@ -187,7 +187,7 @@ async fn a_node_restart_keeps_the_locks_the_journal_names() {
         .expect("a stray lock");
     assert_eq!(locked, json!(true));
     let b = custody
-        .prepare("w2", 1, &payee(&chain), 200_000, &live(&[&a]))
+        .prepare("w2", 1, &payee(&chain), 200_000u64.into(), &live(&[&a]))
         .await
         .expect("a second attempt");
     assert!(a.inputs.iter().all(|i| !b.inputs.contains(i)));
@@ -209,7 +209,7 @@ async fn failed_prepare_unlocks() {
         .expect("the wallet is encrypted, so signing fails until it is unlocked");
     chain.settle();
     custody
-        .prepare("w1", 1, &payee(&chain), 200_000, &[])
+        .prepare("w1", 1, &payee(&chain), 200_000u64.into(), &[])
         .await
         .expect_err("a locked wallet cannot sign");
     assert_eq!(
@@ -571,11 +571,11 @@ async fn attempts_final_finds_both() {
     let (chain, custody) = funded(&[COIN, COIN, COIN]).await;
     let a = send(&chain, &custody, 200_000, &[]).await;
     let b = custody
-        .prepare("w1", 2, &payee(&chain), 200_000, &live(&[&a]))
+        .prepare("w1", 2, &payee(&chain), 200_000u64.into(), &live(&[&a]))
         .await
         .expect("a second attempt from other coins");
     let never = custody
-        .prepare("w1", 3, &payee(&chain), 100_000, &live(&[&a, &b]))
+        .prepare("w1", 3, &payee(&chain), 100_000u64.into(), &live(&[&a, &b]))
         .await
         .expect("a third attempt, never sent");
     custody.broadcast(&a).await.expect("sent");
@@ -598,7 +598,7 @@ async fn a_bump_can_be_bumped_and_never_cuts_the_payment() {
     let (chain, custody) = funded(&[COIN]).await;
     let to = payee(&chain);
     let a = custody
-        .prepare("w1", 1, &to, 200_000, &[])
+        .prepare("w1", 1, &to, 200_000u64.into(), &[])
         .await
         .expect("an attempt");
     custody.broadcast(&a).await.expect("sent");
@@ -692,7 +692,7 @@ async fn a_cancel_covers_every_attempt_s_coins() {
     let (chain, custody) = funded(&[COIN, COIN]).await;
     let a = send(&chain, &custody, 200_000, &[]).await;
     let b = custody
-        .prepare("w1", 2, &payee(&chain), 200_000, &live(&[&a]))
+        .prepare("w1", 2, &payee(&chain), 200_000u64.into(), &live(&[&a]))
         .await
         .expect("a second attempt from other coins");
     custody.broadcast(&a).await.expect("sent");
@@ -735,7 +735,7 @@ async fn a_bump_with_no_change_to_cut_is_refused() {
     let coin = common::outpoint(&coins[0]);
     let all = Chain::coin_value(&fbx, &coin) - 300;
     let a = custody
-        .prepare("w1", 1, &payee(&chain), all, &[])
+        .prepare("w1", 1, &payee(&chain), all.into(), &[])
         .await
         .expect("an attempt that leaves no change");
     assert_eq!(a.change, None);
@@ -862,7 +862,7 @@ async fn a_cancel_refuses_to_leave_out_a_mined_attempt() {
     chain.settle();
     chain.mine(3);
     let b = custody
-        .prepare("w1", 2, &payee(&chain), 200_000, &live(&[&a]))
+        .prepare("w1", 2, &payee(&chain), 200_000u64.into(), &live(&[&a]))
         .await
         .expect("a second attempt from other coins");
     custody.broadcast(&b).await.expect("sent");
@@ -884,7 +884,7 @@ async fn a_cancel_refuses_to_leave_out_an_attempt_whose_bump_is_mined() {
     chain.settle();
     chain.mine(3);
     let c = custody
-        .prepare("w1", 3, &payee(&chain), 200_000, &live(&[&a, &b]))
+        .prepare("w1", 3, &payee(&chain), 200_000u64.into(), &live(&[&a, &b]))
         .await
         .expect("an attempt from other coins");
     custody.broadcast(&c).await.expect("sent");
@@ -1450,7 +1450,7 @@ async fn a_cancel_refuses_once_a_bump_has_paid_whether_or_not_it_is_named() {
         Status::Final { .. }
     ));
     let c = custody
-        .prepare("w1", 3, &payee(&chain), 200_000, &live(&[&a, &b]))
+        .prepare("w1", 3, &payee(&chain), 200_000u64.into(), &live(&[&a, &b]))
         .await
         .expect("an attempt from other coins");
     custody.broadcast(&c).await.expect("sent");
