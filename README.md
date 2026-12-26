@@ -287,9 +287,27 @@ over mutual TLS, takes no lease, prints one line and exits: run on the owner's h
 pilot's listener, it is the route's proof. The only signer in this slice is a device emulator over
 our node's wallet, in a debug build with the feature `test-util`; the hardware signer is slice 19.
 
-- Verify: `eval "$(check/exchange.sh)"` and `eval "$(check/bitcoind.sh)"`, then `cargo test -p
-  fbx-custody-manual --locked > test.log 2>&1 && python3 check/test_inventory.py test.log
-  --require tests/session.rs`: `PASS`; then `check/exchange.sh stop`.
+- Verify: `eval "$(check/exchange.sh)"`, `eval "$(check/bitcoind.sh)"` and
+  `eval "$(check/trezor_emulator.sh)"`, then `cargo test -p fbx-custody-manual --locked > test.log
+  2>&1 && python3 check/test_inventory.py test.log --require tests/session.rs`: `PASS`; then
+  `check/exchange.sh stop`.
+
+## The Trezor emulator (spec 6 slice S6e0)
+
+`check/trezor_emulator.sh` fetches the Trezor Model T (`T2T1`) and Safe 5 (`T3T1`) emulators of
+firmware 2.13.2 and checks each against its pinned SHA-256. It installs Python 3.12 through the
+pinned uv, with `trezor==0.20.2` and `hwi==3.2.0` hash-locked in `check/trezor/requirements.txt`.
+It builds the emulator's image on a digest-pinned Debian base from a dated snapshot. Then
+`check/trezor_emulator.sh probe` checks each file and pin again and starts each emulator in a
+container with no network. It asks the emulator for its model and firmware through trezorlib. An
+absent or changed emulator, a changed pin, or a missing tool or client fails the gate and names
+it; nothing is skipped. The device's own screens stay an owner gate.
+
+- Verify: `eval "$(check/trezor_emulator.sh)"`, then `check/trezor_emulator.sh probe` (it needs
+  Docker and fails without it): two `PASS` lines, models `T2T1` and `T3T1`, firmware 2.13.2; then
+  `cargo test -p fbx-custody-manual --locked --test trezor_emulator --test trezor_emulator_gate >
+  test.log 2>&1 && python3 check/test_inventory.py test.log --require tests/trezor_emulator.rs
+  tests/trezor_emulator_gate.rs`: `PASS`.
 
 ## URLs never print (spec 4)
 
