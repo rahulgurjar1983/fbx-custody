@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-commit=4e74e93d5db77846fb2784411a35d6f77f954375
+commit=483ea5ac5896e1b62b7b1e8cb1a46c6cbe9e1ffe
 repo="${FBX_EXCHANGE_REPO:-https://github.com/rahulgurjar1983/fbx-exchange.git}"
 dir="${XDG_CACHE_HOME:-$HOME/.cache}/fbx/fbx-exchange-$commit"
 src="$dir/src"
@@ -18,6 +18,50 @@ clone() {
   git -C "$src.part" checkout --quiet --detach "$commit" >&2 \
     || { rm -rf "$src.part"; echo "$repo has no commit $commit" >&2; exit 1; }
   mv "$src.part" "$src"
+}
+
+prepare_minio() {
+  [ "$#" = 1 ] || { echo "usage: $0 minio" >&2; exit 1; }
+  for v in MINIO_RELEASE MINIO_COMMIT MINIO_SHA256 GO_VERSION GO_SHA256; do
+    [ -n "${!v:-}" ] || { echo "$v is required" >&2; exit 1; }
+  done
+  for t in curl sha256sum tar mktemp; do
+    command -v "$t" >/dev/null || { echo "$t is required" >&2; exit 1; }
+  done
+  [ -d "$src/.git" ] || { echo "$src is missing: run $0 fetch first" >&2; exit 1; }
+  [ "$(git -C "$src" rev-parse HEAD)" = "$commit" ] || { echo "$src is not at fbx-exchange $commit" >&2; exit 1; }
+  builder="$src/check/ci_minio_build.sh"
+  [ -x "$builder" ] || { echo "$builder is missing or not executable at fbx-exchange $commit" >&2; exit 1; }
+  export FBX_CI_TOOLS="${FBX_CI_TOOLS:-$HOME/.cache/fbx-custody-ci}"
+  local cached=0
+  local minio_bin=""
+  minio_bin="$("$builder" cached)" || cached=$?
+  if [ "$cached" = 3 ]; then
+    local go_tar
+    local go_root
+    go_tar="$FBX_CI_TOOLS/downloads/go-$GO_VERSION.tar.gz"
+    mkdir -p "$FBX_CI_TOOLS/downloads"
+    if [ ! -f "$go_tar" ]; then
+      curl -sSfL --retry 40 --retry-all-errors --retry-delay 20 --retry-max-time 900 -o "$go_tar.part" "https://go.dev/dl/go$GO_VERSION.linux-amd64.tar.gz" \
+        || { rm -f "$go_tar.part"; echo "could not download go$GO_VERSION.linux-amd64.tar.gz" >&2; exit 1; }
+      mv "$go_tar.part" "$go_tar"
+    fi
+    echo "$GO_SHA256  $go_tar" | sha256sum -c --quiet - \
+      || { rm -f "$go_tar"; echo "go$GO_VERSION.linux-amd64.tar.gz does not have the pinned SHA-256" >&2; exit 1; }
+    go_root="$(mktemp -d)"
+    tar -xzf "$go_tar" -C "$go_root" \
+      || { rm -rf "$go_root"; echo "could not unpack $go_tar" >&2; exit 1; }
+    if ! minio_bin="$("$builder" build "$go_root/go/bin/go")"; then
+      rm -rf "$go_root"
+      exit 1
+    fi
+    rm -rf "$go_root"
+  elif [ "$cached" != 0 ]; then
+    echo "$builder cached exited $cached" >&2
+    exit 1
+  fi
+  [ -x "$minio_bin" ] || { echo "$minio_bin is missing or not executable" >&2; exit 1; }
+  echo "export MINIO_BIN=$minio_bin"
 }
 
 case "${1:-}" in
@@ -59,8 +103,13 @@ case "${1:-}" in
     [ ! -e "/dev/shm/fbx-minio-$tag" ] || { echo "the test MinIO's data /dev/shm/fbx-minio-$tag is still there" >&2; exit 1; }
     exit 0
     ;;
+  minio)
+    unset FBX_EXCHANGE_DEPLOY_KEY SSH_AUTH_SOCK SSH_AGENT_PID
+    prepare_minio "$@"
+    exit 0
+    ;;
   "") ;;
-  *) echo "usage: $0 [fetch | stop]" >&2; exit 1 ;;
+  *) echo "usage: $0 [fetch | minio | stop]" >&2; exit 1 ;;
 esac
 unset FBX_EXCHANGE_DEPLOY_KEY SSH_AUTH_SOCK SSH_AGENT_PID
 command -v cargo >/dev/null || { echo "cargo is required" >&2; exit 1; }

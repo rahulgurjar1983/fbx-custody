@@ -15,7 +15,8 @@ use std::time::Duration;
 pub mod pass;
 
 use fbx_custody_api::{
-    AccountId, Address, AttemptKind, BlockRef, Broadcast, Deposit, Pending, Signed, Spender, Status,
+    AccountId, Address, AttemptKind, BlockRef, Broadcast, Deposit, Outpoint, Pending, Reserved,
+    Signed, Spender, Status, Terms,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -261,8 +262,34 @@ fn two_hosts(name: &str, list: &[reqwest::Url]) -> Result<(), Refused> {
     Ok(())
 }
 
-impl Settings {
-    /// Reads and checks every setting that needs no answer from the exchange.
+/// The custody listener's settings alone: the journal served, its URL, the roots trusted for it
+/// and the client identity. The service reads them with its own; the manual adapter (spec 5)
+/// reads only these.
+pub struct Listener {
+    /// The launch hash of the one journal served, 64 lower-case hex digits.
+    pub journal: String,
+    /// The exchange's custody listener, `https` only.
+    pub internal_url: reqwest::Url,
+    /// The only roots trusted for that URL.
+    pub ca: Vec<CertificateDer<'static>>,
+    /// The client certificate `custody_ca` issued.
+    pub cert: CertificateDer<'static>,
+    /// Its key.
+    pub key: PrivateKeyDer<'static>,
+}
+
+impl fmt::Debug for Listener {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Listener")
+            .field("journal", &self.journal)
+            .field("internal_url", &host_only(&self.internal_url))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Listener {
+    /// Reads and checks `FBX_CUSTODY_JOURNAL`, `FBX_CUSTODY_INTERNAL_URL`, `FBX_CUSTODY_CA`,
+    /// `FBX_CUSTODY_CERT` and `FBX_CUSTODY_KEY` (spec 3a-3 section 3).
     ///
     /// # Errors
     /// A missing or empty setting, or one section 3 refuses, named.
@@ -308,6 +335,29 @@ impl Settings {
         let cert = certs.remove(0);
         let key = PrivateKeyDer::from_pem_slice(&read_file("FBX_CUSTODY_KEY", &key_path, true)?)
             .map_err(|e| Refused::new("FBX_CUSTODY_KEY", format!("not a PEM private key: {e}")))?;
+        Ok(Self {
+            journal,
+            internal_url,
+            ca,
+            cert,
+            key,
+        })
+    }
+}
+
+impl Settings {
+    /// Reads and checks every setting that needs no answer from the exchange.
+    ///
+    /// # Errors
+    /// A missing or empty setting, or one section 3 refuses, named.
+    pub fn from_env() -> Result<Self, Refused> {
+        let Listener {
+            journal,
+            internal_url,
+            ca,
+            cert,
+            key,
+        } = Listener::from_env()?;
         let rails: Vec<String> = required("FBX_CUSTODY_RAILS")?
             .split(',')
             .map(|rail| rail.trim().to_owned())
@@ -959,7 +1009,9 @@ impl Recorded {
 
 /// One journaled attempt of a withdrawal: its `withdrawal_prepared` fields, whether it was
 /// `sent`, and its broadcast results in journal order.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Its `Debug` leaves out the journal's bytes.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Attempt {
     /// Its number within the withdrawal.
     pub attempt: u32,
@@ -977,6 +1029,20 @@ pub struct Attempt {
     pub sent: bool,
     /// Its broadcast results, oldest first.
     pub broadcasts: Vec<Recorded>,
+}
+
+impl fmt::Debug for Attempt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Attempt")
+            .field("attempt", &self.attempt)
+            .field("kind", &self.kind)
+            .field("txid", &self.txid)
+            .field("network_fee", &self.network_fee)
+            .field("change", &self.change)
+            .field("sent", &self.sent)
+            .field("broadcasts", &self.broadcasts)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Attempt {
@@ -1068,6 +1134,24 @@ pub struct Watched {
     /// section 2), and `withdrawals` lists no `ambiguous` withdrawal, so this is where the
     /// service learns what an ambiguous one pays.
     pub pays: Option<(Address, u64)>,
+    /// Its authorizations on a Bitcoin rail of a pilot-rules journal, prepared or not: an
+    /// authorized attempt never prepared may still have a signature, so a cancel spends its
+    /// coins too (plan 1zzc section 3; spec 3a-4 section 4).
+    pub authorized: Vec<Authorization>,
+}
+
+/// One `attempt_authorized` of a withdrawal on a Bitcoin rail, as `watch`'s `authorizations`
+/// names it (plan 1zr section 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Authorization {
+    /// The attempt it authorizes.
+    pub attempt: u32,
+    /// Its kind.
+    pub kind: AttemptKind,
+    /// The coins it may spend; empty for a nonce.
+    pub coins: Vec<Outpoint>,
+    /// Whether replay still holds it live.
+    pub live: bool,
 }
 
 /// One `attempt_resolved` of a withdrawal, as `watch`'s `resolutions` names it (spec 1o,
@@ -1186,7 +1270,8 @@ pub struct Evidence {
 /// The act plan 1zo permits on a withdrawal whose state the service reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dispatch {
-    /// Nothing: the hold stays.
+    /// The chain proves nothing yet: the hold stays, and the service cancels every send and
+    /// bump that can still be mined (plan 1zzc section 5).
     Hold,
     /// One completion of a final prepared attempt (plan 1zo, "The rule", 3).
     Complete {
@@ -1198,7 +1283,10 @@ pub enum Dispatch {
         /// The proof, one entry per send and bump, by attempt rising.
         proof: Vec<Proven>,
     },
-    /// Both operators must decide; the manual adapter posts their `attempt_resolved`.
+    /// Every send and bump is dead and a final spender is unknown to the journal. When it pays
+    /// the destination, both operators may post `paid`; when it does not, it is a stranger's
+    /// spend of our coins (plan 1zzc section 11): the hold stays, and both operators' `not_paid`
+    /// is refused by the writer.
     Resolve {
         /// The attempt the evidence names.
         attempt: u32,
@@ -1370,9 +1458,49 @@ struct ResolutionBody {
 
 #[derive(Deserialize)]
 struct AuthorizationBody {
+    attempt: u32,
     kind: String,
     destination: String,
     amount: String,
+    inputs_or_nonce: serde_json::Value,
+    live: bool,
+}
+
+#[derive(Deserialize)]
+struct OutpointBody {
+    txid: String,
+    vout: u32,
+}
+
+/// Each authorization among `authorizations` as an [`Authorization`]: its coins when it names
+/// outpoints, none for a nonce.
+fn authorized(
+    authorizations: Option<&[AuthorizationBody]>,
+) -> Result<Vec<Authorization>, CallError> {
+    authorizations
+        .into_iter()
+        .flatten()
+        .map(|a| {
+            let coins = match &a.inputs_or_nonce {
+                serde_json::Value::Array(_) => {
+                    decode::<Vec<OutpointBody>>(a.inputs_or_nonce.clone())?
+                        .into_iter()
+                        .map(|o| Outpoint {
+                            txid: o.txid,
+                            vout: o.vout,
+                        })
+                        .collect()
+                }
+                _ => Vec::new(),
+            };
+            Ok(Authorization {
+                attempt: a.attempt,
+                kind: kind_of(&a.kind)?,
+                coins,
+                live: a.live,
+            })
+        })
+        .collect()
 }
 
 /// What the first `send` authorization among `authorizations` pays: its destination and
@@ -1655,10 +1783,12 @@ impl Exchange {
                 .into_iter()
                 .map(|w| {
                     let pays = send_terms(w.authorizations.as_deref())?;
+                    let authorized = authorized(w.authorizations.as_deref())?;
                     Ok(Watched {
                         id: w.id,
                         state: WithdrawalState::parse(&w.state),
                         pays,
+                        authorized,
                         attempts: attempts(w.attempts)?,
                         outcomes: w
                             .outcomes
@@ -2211,6 +2341,111 @@ impl Exchange {
             .written()?,
             difference,
         ))
+    }
+}
+
+/// An `authorize` answer: the `attempt_authorized` record and the fence it was journaled under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Authorized {
+    /// The record and whether this call wrote it.
+    pub written: Written,
+    /// The lease token the record carries as its fence.
+    pub fence: u64,
+}
+
+#[derive(Deserialize)]
+struct AuthorizedBody {
+    position: PositionBody,
+    first: bool,
+    fence: u64,
+}
+
+/// A rail's state, as `rail_state` answers it (spec 1o section 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RailState {
+    /// The causes of the rail's pause, in journal order; empty when it is not paused.
+    pub paused: Vec<String>,
+    /// Whether the rail is closing.
+    pub closing: bool,
+    /// Whether the rail is in funding stop.
+    pub funding_stop: bool,
+    /// The rail's first journaled house address, if it has one.
+    pub house: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PauseBody {
+    cause: String,
+}
+
+#[derive(Deserialize)]
+struct HouseBody {
+    address: String,
+}
+
+#[derive(Deserialize)]
+struct RailStateBody {
+    paused: Vec<PauseBody>,
+    closing: bool,
+    funding_stop: bool,
+    house: Option<HouseBody>,
+}
+
+impl Exchange {
+    /// `POST authorize`: the exact terms of attempt `terms.attempt` of withdrawal `id`, before any
+    /// signature exists (spec 1o section 3; plan 1zs section 2.2).
+    ///
+    /// # Errors
+    /// As [`Exchange::address`].
+    pub async fn authorize(
+        &self,
+        fenced: Fenced,
+        id: u64,
+        terms: &Terms,
+        bound: Duration,
+    ) -> Result<Authorized, CallError> {
+        let Reserved::Outpoints(coins) = &terms.reserved;
+        let inputs: Vec<serde_json::Value> = coins
+            .iter()
+            .map(|c| serde_json::json!({"txid": c.txid, "vout": c.vout}))
+            .collect();
+        let body = serde_json::json!({
+            "id": id,
+            "attempt": terms.attempt,
+            "kind": kind_name(terms.kind),
+            "destination": terms.to.as_str(),
+            "amount": terms.amount.to_string(),
+            "inputs_or_nonce": inputs,
+        });
+        let body: AuthorizedBody = decode(
+            self.write("/internal/v1/authorize", fenced, body, bound)
+                .await?,
+        )?;
+        Ok(Authorized {
+            written: WrittenBody {
+                position: body.position,
+                first: body.first,
+            }
+            .written()?,
+            fence: body.fence,
+        })
+    }
+
+    /// `GET rail_state?rail=`.
+    ///
+    /// # Errors
+    /// As [`Exchange::address_requests`].
+    pub async fn rail_state(&self, rail: &str, bound: Duration) -> Result<RailState, CallError> {
+        let body: RailStateBody = decode(
+            self.read_rail("/internal/v1/rail_state", rail, bound)
+                .await?,
+        )?;
+        Ok(RailState {
+            paused: body.paused.into_iter().map(|p| p.cause).collect(),
+            closing: body.closing,
+            funding_stop: body.funding_stop,
+            house: body.house.map(|h| h.address),
+        })
     }
 }
 
