@@ -17,6 +17,10 @@ use common::{Chain, account};
 const COIN: u64 = 1_000_000;
 const PAID: u64 = 300_000;
 
+fn sats(fee: Amount) -> u64 {
+    u64::try_from(fee).expect("a Bitcoin fee in satoshis")
+}
+
 async fn funded(coins: &[u64]) -> (Chain, Proxy, BitcoinNode) {
     let chain = Chain::start();
     let proxy = Proxy::start(&chain.node.rpc_url()).await;
@@ -141,7 +145,7 @@ async fn sign_spends_exactly_its_terms() {
     let (chain, _proxy, custody) = funded(&[COIN, COIN, COIN]).await;
     let terms = planned(&chain, &custody).await;
     let signed = custody
-        .sign(&terms, &[], u64::MAX)
+        .sign(&terms, &[], u64::MAX.into())
         .await
         .expect("the terms are signed");
     assert_eq!(
@@ -173,7 +177,7 @@ async fn sign_spends_exactly_its_terms() {
     let out: u64 = outputs(&chain, &signed.tx).iter().map(|(_, s)| s).sum();
     assert_eq!(
         signed.fee,
-        held - out,
+        Amount::from(held - out),
         "the fee is the inputs less the outputs"
     );
     let txid = decoded(&chain, &signed.tx)["txid"]
@@ -189,7 +193,7 @@ async fn change_pays_the_journaled_house_address() {
     let (chain, _proxy, custody) = funded(&[COIN, COIN]).await;
     let terms = planned(&chain, &custody).await;
     let signed = custody
-        .sign(&terms, &[], u64::MAX)
+        .sign(&terms, &[], u64::MAX.into())
         .await
         .expect("the terms are signed");
     let house = custody.house().await.expect("the house");
@@ -213,7 +217,7 @@ async fn change_pays_the_journaled_house_address() {
 async fn a_fee_above_the_cap_is_not_signed() {
     let (chain, proxy, custody) = funded(&[COIN, COIN]).await;
     let terms = planned(&chain, &custody).await;
-    let refused = custody.sign(&terms, &[], 1).await;
+    let refused = custody.sign(&terms, &[], 1u64.into()).await;
     assert!(refused.is_err(), "a fee above the cap: {refused:?}");
     for method in ["walletprocesspsbt", "signrawtransactionwithwallet"] {
         assert_eq!(
@@ -224,10 +228,10 @@ async fn a_fee_above_the_cap_is_not_signed() {
     }
     assert!(chain.mempool().is_empty());
     let signed = custody
-        .sign(&terms, &[], u64::MAX)
+        .sign(&terms, &[], u64::MAX.into())
         .await
         .expect("under a cap it meets, the same terms are signed");
-    assert!(signed.fee > 1);
+    assert!(signed.fee > Amount::from(1u64));
     let capped = custody.sign(&terms, &[], signed.fee).await;
     assert!(capped.is_ok(), "a fee at the cap is signed: {capped:?}");
 }
@@ -236,8 +240,14 @@ async fn a_fee_above_the_cap_is_not_signed() {
 async fn two_signatures_of_one_terms_share_every_input() {
     let (chain, _proxy, custody) = funded(&[COIN, COIN, COIN]).await;
     let terms = planned(&chain, &custody).await;
-    let one = custody.sign(&terms, &[], u64::MAX).await.expect("one");
-    let two = custody.sign(&terms, &[], u64::MAX).await.expect("two");
+    let one = custody
+        .sign(&terms, &[], u64::MAX.into())
+        .await
+        .expect("one");
+    let two = custody
+        .sign(&terms, &[], u64::MAX.into())
+        .await
+        .expect("two");
     assert_eq!(
         inputs(&chain, &one.tx),
         inputs(&chain, &two.tx),
@@ -263,7 +273,10 @@ async fn two_signatures_of_one_terms_share_every_input() {
 async fn a_replacement_pays_more_than_each_it_replaces() {
     let (chain, _proxy, custody) = funded(&[COIN, COIN]).await;
     let terms = planned(&chain, &custody).await;
-    let first = custody.sign(&terms, &[], u64::MAX).await.expect("first");
+    let first = custody
+        .sign(&terms, &[], u64::MAX.into())
+        .await
+        .expect("first");
     let next = Terms {
         attempt: 2,
         kind: AttemptKind::Bump,
@@ -277,12 +290,12 @@ async fn a_replacement_pays_more_than_each_it_replaces() {
         "a replacement capped at the replaced fee is not signed: {under:?}"
     );
     let bump = custody
-        .sign(&next, std::slice::from_ref(&first), u64::MAX)
+        .sign(&next, std::slice::from_ref(&first), u64::MAX.into())
         .await
         .expect("the replacement");
     let vsize = decoded(&chain, &bump.tx)["vsize"].as_u64().expect("a size");
     assert!(
-        bump.fee >= first.fee + vsize,
+        sats(bump.fee) >= sats(first.fee) + vsize,
         "the BIP 125 minimum: {} over {} at {vsize} vB",
         bump.fee,
         first.fee
@@ -301,7 +314,10 @@ async fn a_replacement_pays_more_than_each_it_replaces() {
 async fn restore_gives_back_the_signed_attempt() {
     let (chain, _proxy, custody) = funded(&[COIN, COIN]).await;
     let terms = planned(&chain, &custody).await;
-    let signed: Signed = custody.sign(&terms, &[], u64::MAX).await.expect("signed");
+    let signed: Signed = custody
+        .sign(&terms, &[], u64::MAX.into())
+        .await
+        .expect("signed");
     let restored = custody
         .restore(
             &signed.withdrawal,
@@ -315,7 +331,7 @@ async fn restore_gives_back_the_signed_attempt() {
     assert_eq!(restored, signed);
     assert!(
         custody
-            .restore("w1", 1, AttemptKind::Send, "00ff", 1, None)
+            .restore("w1", 1, AttemptKind::Send, "00ff", 1u64.into(), None)
             .is_err(),
         "bytes that are no transaction are an error"
     );
@@ -367,7 +383,10 @@ async fn plan_cancel_takes_every_live_coin_and_signs_nothing() {
         custody.plan_cancel(&[one.clone(), other], 3).await.is_err(),
         "a cancel spans one withdrawal only"
     );
-    let sent = custody.sign(&one, &[], u64::MAX).await.expect("signed");
+    let sent = custody
+        .sign(&one, &[], u64::MAX.into())
+        .await
+        .expect("signed");
     assert_eq!(custody.broadcast(&sent).await, Ok(Broadcast::Broadcast));
     chain.mine(1);
     assert!(
@@ -380,7 +399,10 @@ async fn plan_cancel_takes_every_live_coin_and_signs_nothing() {
 async fn a_cancel_signs_exactly_its_terms_and_replaces_the_send() {
     let (chain, proxy, custody) = funded(&[COIN, COIN]).await;
     let terms = planned(&chain, &custody).await;
-    let send = custody.sign(&terms, &[], u64::MAX).await.expect("the send");
+    let send = custody
+        .sign(&terms, &[], u64::MAX.into())
+        .await
+        .expect("the send");
     assert_eq!(custody.broadcast(&send).await, Ok(Broadcast::Broadcast));
     let cancel = custody
         .plan_cancel(std::slice::from_ref(&terms), 2)
@@ -400,7 +422,7 @@ async fn a_cancel_signs_exactly_its_terms_and_replaces_the_send() {
         ..cancel.clone()
     };
     let paid_away = custody
-        .sign(&elsewhere, std::slice::from_ref(&send), u64::MAX)
+        .sign(&elsewhere, std::slice::from_ref(&send), u64::MAX.into())
         .await;
     assert!(
         paid_away.is_err(),
@@ -412,7 +434,7 @@ async fn a_cancel_signs_exactly_its_terms_and_replaces_the_send() {
         "the wallet signed nothing it refused"
     );
     let signed = custody
-        .sign(&cancel, std::slice::from_ref(&send), u64::MAX)
+        .sign(&cancel, std::slice::from_ref(&send), u64::MAX.into())
         .await
         .expect("the cancel is signed");
     assert_eq!(
@@ -427,14 +449,14 @@ async fn a_cancel_signs_exactly_its_terms_and_replaces_the_send() {
         .sum();
     assert_eq!(
         outs,
-        vec![(house.as_str().to_owned(), held - signed.fee)],
+        vec![(house.as_str().to_owned(), held - sats(signed.fee))],
         "one output, all to the house"
     );
     let vsize = decoded(&chain, &signed.tx)["vsize"]
         .as_u64()
         .expect("a size");
     assert!(
-        signed.fee >= send.fee + vsize,
+        sats(signed.fee) >= sats(send.fee) + vsize,
         "the BIP 125 minimum: {} over {} at {vsize} vB",
         signed.fee,
         send.fee
@@ -457,7 +479,10 @@ async fn a_cancel_signs_exactly_its_terms_and_replaces_the_send() {
 async fn pays_is_one_exact_output() {
     let (chain, _proxy, custody) = funded(&[COIN, COIN]).await;
     let terms = planned(&chain, &custody).await;
-    let signed = custody.sign(&terms, &[], u64::MAX).await.expect("signed");
+    let signed = custody
+        .sign(&terms, &[], u64::MAX.into())
+        .await
+        .expect("signed");
     assert_eq!(custody.broadcast(&signed).await, Ok(Broadcast::Broadcast));
     chain.mine(6);
     let Ok(Status::Final { block, .. }) = custody.status(&signed).await else {
@@ -507,7 +532,10 @@ async fn pays_is_one_exact_output() {
 async fn plan_bump_keeps_every_coin_and_signs_nothing() {
     let (chain, proxy, custody) = funded(&[COIN, COIN]).await;
     let terms = planned(&chain, &custody).await;
-    let send = custody.sign(&terms, &[], u64::MAX).await.expect("the send");
+    let send = custody
+        .sign(&terms, &[], u64::MAX.into())
+        .await
+        .expect("the send");
     assert_eq!(custody.broadcast(&send).await, Ok(Broadcast::Broadcast));
     let before = [
         "walletprocesspsbt",
@@ -547,7 +575,7 @@ async fn plan_bump_keeps_every_coin_and_signs_nothing() {
         "a bump capped at the replaced fee: {capped:?}"
     );
     let signed = custody
-        .sign(&bump, std::slice::from_ref(&send), u64::MAX)
+        .sign(&bump, std::slice::from_ref(&send), u64::MAX.into())
         .await
         .expect("the bump is signed");
     assert_eq!(
@@ -564,7 +592,7 @@ async fn plan_bump_keeps_every_coin_and_signs_nothing() {
     outs.sort();
     let mut want = vec![
         (terms.to.as_str().to_owned(), PAID),
-        (house.as_str().to_owned(), held - PAID - signed.fee),
+        (house.as_str().to_owned(), held - PAID - sats(signed.fee)),
     ];
     want.sort();
     assert_eq!(
@@ -575,7 +603,7 @@ async fn plan_bump_keeps_every_coin_and_signs_nothing() {
         .as_u64()
         .expect("a size");
     assert!(
-        signed.fee >= send.fee + vsize,
+        sats(signed.fee) >= sats(send.fee) + vsize,
         "the BIP 125 minimum: {} over {} at {vsize} vB",
         signed.fee,
         send.fee
@@ -597,7 +625,10 @@ async fn plan_bump_keeps_every_coin_and_signs_nothing() {
 async fn payment_is_the_output_beside_the_change() {
     let (chain, _proxy, custody) = funded(&[COIN, COIN]).await;
     let terms = planned(&chain, &custody).await;
-    let signed = custody.sign(&terms, &[], u64::MAX).await.expect("signed");
+    let signed = custody
+        .sign(&terms, &[], u64::MAX.into())
+        .await
+        .expect("signed");
     assert!(signed.change.is_some(), "the send has change");
     assert_eq!(
         custody.payment(&signed),
@@ -608,7 +639,7 @@ async fn payment_is_the_output_beside_the_change() {
         .await
         .expect("the cancel's terms");
     let cancelled = custody
-        .sign(&cancel, std::slice::from_ref(&signed), u64::MAX)
+        .sign(&cancel, std::slice::from_ref(&signed), u64::MAX.into())
         .await
         .expect("the cancel is signed");
     assert!(

@@ -3,8 +3,8 @@
 //! `testmempoolaccept` takes or in a refusal that names the numbers.
 
 use fbx_custody_api::{
-    Acceptance, Address, AttemptKind, Broadcast, Custody, CustodyWrite, Outpoint, Reserved, Signed,
-    Terms,
+    Acceptance, Address, Amount, AttemptKind, Broadcast, Custody, CustodyWrite, Outpoint, Reserved,
+    Signed, Terms,
 };
 use fbx_custody_node::BitcoinNode;
 use serde_json::{Value, json};
@@ -136,7 +136,10 @@ async fn a_cancel_over_a_send_and_its_bump_is_taken_by_the_node() {
         .plan("w1", 1, &payee(&chain), PAID.into(), &[])
         .await
         .expect("the send's terms");
-    let send = custody.sign(&terms, &[], CAP).await.expect("the send");
+    let send = custody
+        .sign(&terms, &[], CAP.into())
+        .await
+        .expect("the send");
     assert_eq!(custody.broadcast(&send).await, Ok(Broadcast::Broadcast));
     let other = custody
         .plan("w2", 1, &payee(&chain), PAID.into(), &coins(&terms))
@@ -152,7 +155,7 @@ async fn a_cancel_over_a_send_and_its_bump_is_taken_by_the_node() {
         ..terms.clone()
     };
     let bump = custody
-        .sign(&bump_terms, std::slice::from_ref(&send), CAP)
+        .sign(&bump_terms, std::slice::from_ref(&send), CAP.into())
         .await
         .expect("the bump on more coins");
     assert_eq!(custody.broadcast(&bump).await, Ok(Broadcast::Broadcast));
@@ -174,7 +177,7 @@ async fn a_cancel_over_a_send_and_its_bump_is_taken_by_the_node() {
     );
     let replaced = [send.clone(), bump.clone()];
     let cancel = custody
-        .sign(&cancel_terms, &replaced, CAP)
+        .sign(&cancel_terms, &replaced, CAP.into())
         .await
         .expect("the cancel");
     assert_eq!(
@@ -211,12 +214,15 @@ async fn a_strangers_higher_spend_refuses_the_cancel_with_the_numbers() {
         .plan("w1", 1, &payee(&chain), PAID.into(), &[])
         .await
         .expect("the send's terms");
-    let send = custody.sign(&terms, &[], CAP).await.expect("the send");
+    let send = custody
+        .sign(&terms, &[], CAP.into())
+        .await
+        .expect("the send");
     let reserve = custody
         .cancel_reserve(coins(&terms).len(), std::slice::from_ref(&send))
         .expect("the reserve");
     assert!(
-        reserve <= CAP,
+        reserve <= Amount::from(CAP),
         "the send left a cancel of {reserve} under the cap {CAP}"
     );
     assert_eq!(custody.broadcast(&send).await, Ok(Broadcast::Broadcast));
@@ -231,7 +237,7 @@ async fn a_strangers_higher_spend_refuses_the_cancel_with_the_numbers() {
         .await
         .expect("the coin is unspent in the chain");
     let cancel = custody
-        .sign(&cancel_terms, std::slice::from_ref(&send), CAP)
+        .sign(&cancel_terms, std::slice::from_ref(&send), CAP.into())
         .await
         .expect("the cancel at the backend's fee");
     assert_eq!(cancel.fee, reserve);
@@ -258,18 +264,18 @@ async fn coins_too_small_for_the_cancel_fee_and_a_non_dust_output_are_refused() 
         .await
         .expect("the cancel's terms");
     let cancel = custody
-        .sign(&small, &[], CAP)
+        .sign(&small, &[], CAP.into())
         .await
         .expect("signed: the coin covers the fee");
-    assert_eq!(cancel.fee, 330);
-    assert_eq!(custody.cancel_reserve(1, &[]), Ok(330));
+    assert_eq!(cancel.fee, Amount::from(330u64));
+    assert_eq!(custody.cancel_reserve(1, &[]), Ok(Amount::from(330u64)));
     let answer = custody.test_accept(&cancel).await.expect("an answer");
     assert_eq!(refused(&answer).0, "dust", "{answer:?}");
     let tiny = custody
         .plan_cancel(&[send_over(&chain, coin_of(&chain, 300))], 2)
         .await
         .expect("the cancel's terms");
-    let unsigned = custody.sign(&tiny, &[], CAP).await;
+    let unsigned = custody.sign(&tiny, &[], CAP.into()).await;
     let Err(error) = unsigned else {
         panic!("a cancel above its coins is signed: {unsigned:?}");
     };
@@ -285,26 +291,29 @@ async fn coins_too_small_for_the_cancel_fee_and_a_non_dust_output_are_refused() 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_cancel_reserve_is_the_cancel_fee_formula() {
     let (chain, custody) = funded(&[COIN, COIN]).await;
-    assert_eq!(custody.cancel_reserve(1, &[]), Ok(110 * 3));
-    assert_eq!(custody.cancel_reserve(2, &[]), Ok(178 * 3));
+    assert_eq!(custody.cancel_reserve(1, &[]), Ok(Amount::from(110u64 * 3)));
+    assert_eq!(custody.cancel_reserve(2, &[]), Ok(Amount::from(178u64 * 3)));
     let terms = custody
         .plan("w1", 1, &payee(&chain), PAID.into(), &[])
         .await
         .expect("the send's terms");
-    let send: Signed = custody.sign(&terms, &[], CAP).await.expect("the send");
+    let send: Signed = custody
+        .sign(&terms, &[], CAP.into())
+        .await
+        .expect("the send");
     let cancel_terms = custody
         .plan_cancel(std::slice::from_ref(&terms), 2)
         .await
         .expect("the cancel's terms");
     let cancel = custody
-        .sign(&cancel_terms, std::slice::from_ref(&send), CAP)
+        .sign(&cancel_terms, std::slice::from_ref(&send), CAP.into())
         .await
         .expect("the cancel");
     assert_eq!(
         custody.cancel_reserve(coins(&cancel_terms).len(), std::slice::from_ref(&send)),
         Ok(cancel.fee)
     );
-    assert_eq!(cancel.fee, send.fee + 110 * 3);
+    assert_eq!(cancel.fee.get(), send.fee.get() + 110 * 3);
     assert_eq!(
         custody.test_accept(&cancel).await,
         Ok(Acceptance::Accepted),
@@ -372,7 +381,7 @@ async fn a_cancel_over_many_coins_pays_a_fee_rate_above_the_send_it_replaces() {
     let hex = signed["hex"].as_str().expect("hex").to_owned();
     chain.send_raw(&hex);
     let send = custody
-        .restore("w1", 1, AttemptKind::Send, &hex, 2_000, Some(1))
+        .restore("w1", 1, AttemptKind::Send, &hex, 2_000u64.into(), Some(1))
         .expect("the send as a signed attempt");
     let mut all = vec![coin.clone()];
     all.extend(pads);
@@ -391,11 +400,11 @@ async fn a_cancel_over_many_coins_pays_a_fee_rate_above_the_send_it_replaces() {
         .cancel_reserve(31, std::slice::from_ref(&send))
         .expect("the reserve");
     assert!(
-        reserve > CAP,
+        reserve > Amount::from(CAP),
         "a cancel over 31 coins of a 14 sat/vB send needs more than the cap: {reserve}"
     );
     let cancel = custody
-        .sign(&cancel_terms, std::slice::from_ref(&send), u64::MAX)
+        .sign(&cancel_terms, std::slice::from_ref(&send), u64::MAX.into())
         .await
         .expect("the cancel with no cap");
     assert_eq!(cancel.fee, reserve, "the cancel pays the reserve's fee");
@@ -422,7 +431,7 @@ async fn a_send_to_a_taproot_address_over_the_reserve_is_refused_before_the_wall
         .await
         .expect("the send's terms");
     let cap = ONE_COIN_ESTIMATE + 8;
-    let refused = custody.sign_reserving(&terms, &[], cap).await;
+    let refused = custody.sign_reserving(&terms, &[], Amount::from(cap)).await;
     let Err(error) = refused else {
         panic!("a send whose cancel passes the cap {cap} is signed: {refused:?}");
     };
@@ -449,7 +458,7 @@ async fn a_send_with_its_change_in_the_fee_over_the_reserve_is_refused_before_th
         .expect("the send's terms");
     let cap = 700;
     assert!(cap > ONE_COIN_ESTIMATE);
-    let refused = custody.sign_reserving(&terms, &[], cap).await;
+    let refused = custody.sign_reserving(&terms, &[], Amount::from(cap)).await;
     let Err(error) = refused else {
         panic!("a send whose cancel passes the cap {cap} is signed: {refused:?}");
     };

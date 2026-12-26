@@ -897,8 +897,9 @@ fn restored(backend: &BitcoinNode, id: u64, attempt: &Value) -> Signed {
             attempt["network_fee"]
                 .as_str()
                 .expect("a fee")
-                .parse()
-                .expect("a whole number"),
+                .parse::<u64>()
+                .expect("a whole number")
+                .into(),
             attempt["change"]
                 .as_u64()
                 .map(|c| u32::try_from(c).expect("an index")),
@@ -1005,7 +1006,7 @@ async fn journal_cells(
             .await
             .expect("the cell's terms");
         let signed = backend
-            .sign(&terms, &[], FEE_CAP)
+            .sign(&terms, &[], FEE_CAP.into())
             .await
             .expect("the cell's attempt");
         live.extend(signed.inputs.iter().cloned());
@@ -1625,7 +1626,7 @@ async fn spenders_are_classified_before_any_plan() {
     terms.reserved = fbx_custody_api::Reserved::outpoints(spent_by(&world, &attempt["tx"]));
     let first_signed = restored(&backend, spent, &attempt);
     let signed = backend
-        .sign(&terms, std::slice::from_ref(&first_signed), FEE_CAP)
+        .sign(&terms, std::slice::from_ref(&first_signed), FEE_CAP.into())
         .await
         .expect("the other withdrawal's attempt over the first's coin, at a higher fee");
     assert_ne!(
@@ -2806,7 +2807,7 @@ async fn a_lost_prepared_race_broadcasts_the_journaled_bytes() {
                 1,
                 AttemptKind::Send,
                 &hex,
-                fee,
+                fee.into(),
                 Some(change),
             )
             .expect("the second signature decodes");
@@ -3082,7 +3083,7 @@ fn ambiguity_decisions() {
             Status::Final {
                 txid: "01".repeat(32),
                 block: block.clone(),
-                network_fee: 1_000,
+                network_fee: 1_000u64.into(),
             },
         )],
         false,

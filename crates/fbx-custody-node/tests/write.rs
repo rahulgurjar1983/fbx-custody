@@ -242,7 +242,11 @@ async fn prepare_reports_its_fee_and_change() {
                 .to_sat()
         })
         .sum();
-    assert_eq!(a.fee, COIN - paid, "the fee is the inputs less the outputs");
+    assert_eq!(
+        a.fee.get(),
+        u128::from(COIN - paid),
+        "the fee is the inputs less the outputs"
+    );
     let house = custody.house().await.expect("the house");
     let to_house = decoded["vout"]
         .as_array()
