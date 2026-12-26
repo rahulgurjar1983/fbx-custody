@@ -13,6 +13,8 @@ tests/reconciliation.rs
 tests/recovery.rs
 tests/service.rs
 tests/session.rs
+tests/trezor_emulator.rs
+tests/trezor_emulator_gate.rs
 tests/url_secrets_never_print.rs
 tests/usdt_shaped_token.rs
 tests/withdrawals.rs
