@@ -18,7 +18,11 @@ fn artifact(name: &str) -> Value {
 }
 
 fn hex_of(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    use std::fmt::Write;
+    bytes.iter().fold(String::new(), |mut text, byte| {
+        write!(text, "{byte:02x}").expect("a string takes text");
+        text
+    })
 }
 
 fn selector(signature: &str) -> String {
@@ -415,7 +419,7 @@ async fn a_fresh_token_reads_every_control_off() {
     );
     assert_eq!(
         chain
-            .read("getBlackListStatus(address)", &[holder.clone()])
+            .read("getBlackListStatus(address)", std::slice::from_ref(&holder))
             .await,
         0
     );
