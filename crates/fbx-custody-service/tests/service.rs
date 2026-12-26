@@ -680,13 +680,7 @@ async fn an_explicit_test_rules_journal_answer_with_the_flag_false_still_starts(
             serde_json::Value::Null,
         ),
     ] {
-        let mut answer = journal_body(
-            &launch,
-            false,
-            "BTC/bitcoin-regtest",
-            &limits,
-            &markets,
-        );
+        let mut answer = journal_body(&launch, false, "BTC/bitcoin-regtest", &limits, &markets);
         answer["pilot_rules"] = serde_json::json!(false);
         let exchange = Answerer::start(&pki, answer.to_string()).await;
         let (node_port, connections) = counted_node().await;
