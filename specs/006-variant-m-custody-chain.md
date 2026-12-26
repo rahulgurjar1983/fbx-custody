@@ -470,7 +470,7 @@ dependencies. It does not qualify the fixture as Money v0 launch evidence. A row
 exchange prerequisite may still develop its pure checks before integration. Each proof family
 gets a README Verify row when built (`README.md:51`, `:65`, `:182`).
 
-The row that first adds a test binary adds it to `--require` in `.github/workflows/ci.yml:100-104`.
+The row that first adds a test binary adds its line to `check/required_tests.txt` (sorted bytewise), which the workspace test step in `.github/workflows/ci.yml` requires.
 For a separate log, run the same inventory check with that binary required against its log.
 Missing, empty, ignored or filtered-out proof binaries fail the gate (`check/test_inventory.py:34-45`,
 `:66-84`). S6e0 brings the pinned Trezor emulator setup into CI. S6e and S8b run their device

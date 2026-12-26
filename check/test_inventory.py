@@ -51,11 +51,58 @@ def inventory(text):
     return rows, problems
 
 
+USAGE = "FAIL: usage: test_inventory.py <cargo test log> [--require <test binary>... | --require-file <file>]"
+
+
+def required_file_problems(text):
+    if not text:
+        return ["is empty"]
+    if not text.endswith("\n"):
+        return ["has no final newline"]
+    lines = text[:-1].split("\n")
+    found, seen = [], set()
+    for number, line in enumerate(lines, 1):
+        if not line.strip():
+            found.append(f"line {number} is a blank line")
+        elif line.lstrip().startswith("#"):
+            found.append(f"line {number} is a comment")
+        elif line in seen:
+            found.append(f"line {number} is a duplicate of {line!r}")
+        elif number > 1 and line.encode() < lines[number - 2].encode():
+            found.append(f"line {number} {line!r} is not sorted bytewise after {lines[number - 2]!r}")
+        seen.add(line)
+    return found
+
+
+def required_binaries(args):
+    if "--require" in args[1:] and "--require-file" in args[1:]:
+        print(f"{USAGE}: give --require or --require-file, not both")
+        return None
+    if len(args) == 1:
+        return []
+    if args[1] == "--require" and len(args) > 2:
+        return args[2:]
+    if args[1] != "--require-file" or len(args) != 3:
+        print(USAGE)
+        return None
+    try:
+        text = Path(args[2]).read_text()
+    except OSError as e:
+        print(f"FAIL: the required test binaries file cannot be read: {e}")
+        return None
+    problems = required_file_problems(text)
+    for p in problems:
+        print(f"FAIL: the required test binaries file {args[2]} {p}")
+    return None if problems else text[:-1].split("\n")
+
+
 def main():
     args = sys.argv[1:]
-    required = args[2:] if len(args) > 2 and args[1] == "--require" else []
-    if len(args) != 1 and not required:
-        print("FAIL: usage: test_inventory.py <cargo test log> [--require <test binary>...]")
+    if not args:
+        print(USAGE)
+        return 2
+    required = required_binaries(args)
+    if required is None:
         return 2
     path = Path(args[0])
     try:
