@@ -376,9 +376,10 @@ pub struct Outpoint {
     pub vout: u32,
 }
 
-/// What an attempt reserves so that no other attempt can confirm beside it: coins on Bitcoin, one
-/// sender's nonce on Ethereum (spec 6, D8). The order of the coins here is not the order of the
-/// transaction's inputs, which [`Signed::inputs`] keeps.
+/// What an attempt reserves so that no other attempt can confirm beside it.
+///
+/// Coins on Bitcoin, one sender's nonce on Ethereum (spec 6, D8). The order of the coins here is
+/// not the order of the transaction's inputs, which [`Signed::inputs`] keeps.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Reserved {
     /// The coins it spends, sorted and each once.
