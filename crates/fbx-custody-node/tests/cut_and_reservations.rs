@@ -28,7 +28,7 @@ const WALLET_CALLS: [&str; 8] = [
     "scantxoutset",
 ];
 
-fn refused_as_a_reservation<T: Debug>(what: &str, read: Result<T, CustodyError>) {
+fn refused_as_a_reservation<T: Debug>(what: &str, read: &Result<T, CustodyError>) {
     assert!(
         matches!(read, Err(CustodyError::Reservation(_))),
         "{what} takes a sender nonce reservation for Bitcoin coins: {read:?}"
@@ -95,7 +95,7 @@ async fn a_sender_nonce_reservation_cannot_be_used_as_bitcoin_outpoints() {
     chain.fund(to.as_str(), &[COIN, COIN]);
     let house = custody.house().await.expect("the house");
     let reserved = Reserved::nonce(house.clone(), 7);
-    refused_as_a_reservation("coins", reserved.coins());
+    refused_as_a_reservation("coins", &reserved.coins());
     assert_ne!(
         reserved,
         Reserved::outpoints(Vec::new()),
@@ -125,20 +125,20 @@ async fn a_sender_nonce_reservation_cannot_be_used_as_bitcoin_outpoints() {
         .iter()
         .map(|method| proxy.count(method, Step::Arrived))
         .collect();
-    refused_as_a_reservation("sign a send", custody.sign(&send, &[], CAP).await);
-    refused_as_a_reservation("sign a bump", custody.sign(&bump, &[], CAP).await);
-    refused_as_a_reservation("sign a cancel", custody.sign(&cancel, &[], CAP).await);
+    refused_as_a_reservation("sign a send", &custody.sign(&send, &[], CAP).await);
+    refused_as_a_reservation("sign a bump", &custody.sign(&bump, &[], CAP).await);
+    refused_as_a_reservation("sign a cancel", &custody.sign(&cancel, &[], CAP).await);
     refused_as_a_reservation(
         "sign_reserving",
-        custody.sign_reserving(&send, &[], CAP).await,
+        &custody.sign_reserving(&send, &[], CAP).await,
     );
-    refused_as_a_reservation("plan_bump", custody.plan_bump(&send, 2).await);
+    refused_as_a_reservation("plan_bump", &custody.plan_bump(&send, 2).await);
     refused_as_a_reservation(
         "plan_cancel",
-        custody.plan_cancel(std::slice::from_ref(&send), 2).await,
+        &custody.plan_cancel(std::slice::from_ref(&send), 2).await,
     );
-    refused_as_a_reservation("planned", custody.planned(&send, CAP).await);
-    refused_as_a_reservation("spenders", custody.spenders(&reserved).await);
+    refused_as_a_reservation("planned", &custody.planned(&send, CAP).await);
+    refused_as_a_reservation("spenders", &custody.spenders(&reserved).await);
     let after: Vec<usize> = WALLET_CALLS
         .iter()
         .map(|method| proxy.count(method, Step::Arrived))
