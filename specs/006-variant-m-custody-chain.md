@@ -1,6 +1,6 @@
 # Spec 6: the Variant M custody chain (Money v0, S5 to S10)
 
-Status: plan, draft 7. Class A (custody, keys, money). This is the custody build plan for
+Status: plan, draft 8. Class A (custody, keys, money). This is the custody build plan for
 Money v0 (exchange `specs/001zzh-money-v0.md`, called 1zzh below) and the real-money plan version
 2.1, sections 2, 4 and 10. Rule numbers V1 to V21 and gaps G1 to G7 refer to 1zzh. Money v0
 decides the money rules. This spec decides where custody implements them and replaces the old
@@ -138,11 +138,21 @@ all affected nonces, including after a completion, and account for any already s
 that lands using the existing completion, paid-twice or related failure routes (1c:186).
 If a payment wins before the next cancel and leaves the withdrawal completed, the writer
 refuses a new cancel for it (checkout `ledgers.rs:1331-1338`). Keep the rail paused while that
-nonce lacks final evidence. V17.2 closing is available with the unresolved nonce listed in
-the owner's signed acknowledgement. Release the hold only through a chain-proven outcome.
-Resume requires final evidence for every affected nonce, a clean reconciliation and both keys.
-Until the amendment is agreed and the exchange release proves the outcome routes, keep
-multi-nonce recovery paused.
+nonce lacks final evidence. Release the hold only through a chain-proven outcome.
+
+A finalized cancel at nonce 10 followed by an already signed payment at nonce 11 can leave
+the cancel's gas unbooked. A failure proof must cover every live paying attempt, and the
+writer refuses a new failure after completion (checkout `ledgers.rs:6226-6267`;
+`001zzc:125-133`). Keep both the USDT and ETH gas rails paused. Record the payment through the
+applicable outcome route and preserve the paired finalized evidence for both transactions,
+including the actual gas and any unbooked amount. A temporary V13 reconciliation entry for
+final but unjournaled gas cannot satisfy the clean-resume condition. With today's outcome
+routes this case goes to manual closing under V17.2–4. List unresolved items in the owner's
+signed acknowledgement and show the unbooked gas and resulting ETH house difference in the
+signed final reconciliation. Resume on a future exchange release requires proof that each
+payment and actual fee is booked exactly once, final evidence for every affected nonce, a clean
+reconciliation and both keys. Enable multi-nonce cancels only after the amendment is agreed
+and the pinned exchange release proves the applicable outcome routes.
 
 **Interface.** Keep the shared read boundary small: checked base-unit amounts, chain and token
 identity, block hash with height, per-address holdings at the cut. Widen for Ethereum without
@@ -281,21 +291,34 @@ V13.4. Use V15's US$100 stop and under-US$90 threshold with 1m's fresh-price rul
 V2.6. Use the existing funding-stop flag for address display (V15.3). A bad source or failed
 reconciliation also invokes the applicable rail pause.
 
-V17 and 1zzh D9 govern closing. Use the ordinary withdrawal path while open. Before the final
-snapshot, persist an irreversible send prohibition for the launch hash in the durable G7
-closing control. Keep that control available to replacement hosts independently of journal
-snapshots so restoring an older journal cannot clear the prohibition. Daemon startup, lease
-takeover and the laptop session gate must read it. Recheck it at each send boundary.
-An unavailable or unverified control refuses sending. Once marked, refuse authorization,
-device calls, preparation and broadcast, including cancels and retries. Quiesce in-flight
-writer and broadcast calls, then refresh the view at W. Require V17.2's closing conditions,
-final evidence on both chains and both operators' signatures on the inventory digest.
-Include acknowledged attempts by authorized BTC txid or Ethereum sender and nonce, amounts
-and identifiers, and the owner and exchange account groups from V13. Wait when a cut cannot
-be proved. After an interruption,
-resume closing under the same prohibition. Complete V17.4 by making the journal volume read-only
-and listing the launch hash as closed in the runbook. The owner's later Suite use follows V17.5
-and V21.3. G4 needs no custody or journal machinery.
+V17 and 1zzh D9 govern closing. Use the ordinary withdrawal path and release any unattempted
+request the owner chooses to cancel before fencing. Persist irreversible send and write fences
+for the launch hash in the durable G7 closing control, available to replacement hosts
+independently of journal snapshots. Daemon startup, lease takeover and the laptop session gate
+must verify the current control before serving. Recheck it at each send boundary. Once marked,
+refuse authorization, device calls, preparation and broadcast, including cancels and retries.
+
+The closing control needs an exchange writer fence for obligation-changing writes. Today's
+`rail_closing` leaves withdrawal requests open (1zzh V17.4; checkout
+`ledgers.rs:9753-9754`). Serialize the fence with writer commits across all rails. Refuse any
+new request or hold, and any write that changes balances, suspense, debt or withdrawal or
+attempt dispositions, even if it was queued before the fence. A repeat may return an existing
+result without writing. Drain admitted work by resolving all outstanding request and writer
+calls against the journal, including lost replies, and quiesce in-flight broadcasts. Only then
+fix W at the verified journal position. Permit only closing evidence and rail pauses after W.
+
+Require V17.2's closing conditions and V17.3's final evidence on both chains at their cuts.
+Include each request or hold committed before the fence that remains open at W, acknowledged
+attempts by authorized BTC txid or Ethereum sender and nonce, amounts and identifiers, and the
+owner and exchange account groups from V13. Wait when a cut cannot be proved. Before asking for
+either signature, keep the snapshot and cuts bound to the launch hash and W in the durable
+closing evidence. Both operators sign the inventory digest for that snapshot and those cuts.
+On restart or takeover, verify both fences before any admission or send, and replay through W
+once it has been fixed. An unavailable or unverified control, or a journal that cannot verify
+the fixed W and its inventory, leaves closing waiting with obligation writes and sends blocked.
+Complete V17.4 by making the journal volume read-only and listing the launch hash as closed
+in the runbook. The owner's later Suite use follows V17.5 and V21.3. G4 needs no custody or
+journal machinery.
 
 ## 3. The hidden work
 
@@ -323,11 +346,12 @@ real-funding approval stay with plan S14 and S15.
 | --- | --- |
 | S1b, launch | V18's approved profile, launch renderer and check. Offline or test-chain-only work can start against today's exchange. No money launch until S1b. |
 | S1c, signing recovery | G6 and V19.2. Need the complete body on authorization and watch, including node-read Bitcoin values and fees, a journal timestamp for each authorization, and all live attempts before preparation. Watch also needs each unprepared send or bump's persisted writer high-water time, tied to its journal position and generation (1zs section 2.4; checkout `ledgers.rs:1987-1999`, `:4177-4193`). Use verified replay to supply it if the exchange read does not. Require the writer and replay to check the new body and the same transaction at preparation, including V19.1's BTC shape. Pin that release before integrating a signing session. |
-| Ethereum reopening | Agree the V11/V12 cancel-only rule in section 2 before implementing. The watch or verified replay must supply the full nonce history and every live attempt, including revived attempts. Prove the reopened execution and resolution, cancel, and existing outcome routes on the pinned exchange (1c:186, 1zzc sections 4–5). |
+| Ethereum reopening | Agree the V11/V12 cancel-only rule in section 2 before implementing. The watch or verified replay must supply the full nonce history and every live attempt, including revived attempts. Prove the reopened execution and resolution, cancel, and existing outcome routes on the pinned exchange (1c:186, 1zzc sections 4–5). The mixed-payment case uses V17 manual closing until the exchange proves it can book both outcomes. |
 | Journal and address reads (old H10) | Need explicit manual rehearsal classification and journaled house/deposit bindings with account and position. Today's journal and watch response shapes are in section 1. Keep the legacy guard from section 2 before this change lands. Prove `a_four_key_rehearsal_launch_is_refused` against the kept writer, the rehearsal twin of checkout `crates/fbx-server/src/ledgers/tests/deposit_day.rs:641`. Refuse missing data on the money path. |
 | Operator binding check (old H11) | Require the operator tool to check the fixed paths using independently imported ceremony xpubs before the two-key binding is signed. The existing signed routes are in section 1. Offline derivation can start before that tool. |
 | Verified-run and outcomes | Plan section 4 assigns the host verifier to S3. Use the existing listener gate in fixture work. Pin a release exposing the recovery calls before testing R1x, and account for V2.8 and V12.7 before funding (S12, issues #518 and #521). |
 | Positioned reconciliation view | Need a trustworthy W across the owed accounts, binding, cursor and watch reads, and the per-account and house/fee breakdown required for the closing evidence. Today's asset cut and watch are separate reads (section 1 and checkout `crates/fbx-server/src/ledgers.rs:7015-7023`). Use position-consistent journal replay or have the exchange expose reads explicitly tied to W. Repeated unpositioned reads do not establish W. Require aligned W also before sharing a cut between ETH gas and USDT. |
+| Final closing write fence | Extend the G7 host control to fence financial writes at the exchange writer before custody fixes W. Today's request entry point is checkout `crates/fbx-server/src/writer.rs:2266-2278` and the request and hold are written together at `crates/fbx-server/src/book.rs:1473-1495`. Prove queued and new requests are refused at the writer across restart and takeover, and that the positioned closing view can still be read with both fences active. The existing closing route alone cannot supply this proof (1zzh V17.4). |
 
 Paths below are relative to custody. In the table, `api`, `node`, `ethereum`, `service`,
 `manual` and `drill` mean `crates/fbx-custody-<name>/`. New files are marked as such. Land
@@ -374,13 +398,13 @@ and the emulator for signing. Physical display evidence remains a separate owner
 | S9d (A), USDT manual replacement and expiry cancel | S8c, S9c for shared command and fee-exception gates | S1c for live unsigned terms and time; agree the V11/V12 amendment before integration | `ethereum/src/providers.rs:177`, `q/18:manual/src/session.rs:40`; `ethereum/src/house_plan.rs` from S8a, `manual/src/replacement.rs` and `manual/tests/replacement.rs` from S9c | `only_an_owner_command_reuses_the_live_house_nonce`, `a_cancel_with_the_wrong_house_data_is_refused`, `a_higher_fee_cancel_one_wei_over_excess_is_refused` |
 | S9e (A), BTC final outcomes and recovery | S6c, S6f, S9c | S1c watch and time. Pin the checkout R1x route | New `manual/tests/money_recovery.rs`, starting from `node/src/write.rs:727,1769`, `service/src/pass.rs:1349`, `service/tests/recovery.rs:347`, `service/tests/withdrawals.rs:738`, `q/18:manual/tests/session.rs:1285-1299` | `bitcoin_restarts_from_authorization_and_pays_once_or_is_fenced`, `a_mined_unprepared_bitcoin_attempt_is_recorded_with_its_outcome`, `a_missing_clock_or_stale_checkpoint_cannot_extend_the_device_window` (include a rail read crossing the deadline), `a_clock_rollback_cannot_make_an_expired_bitcoin_send_or_bump_signable`, `a_bitcoin_recovery_cancel_finalizes_after_its_own_age_passes_writer_expiry` |
 | S9f (A), USDT final outcomes and recovery | S8c, S9a, S9d, S9e for shared restart cases | S1c watch and time; checkout recovery and failed execution routes pinned | `ethereum/src/providers.rs:177`, `service/src/lib.rs:1626`, `service/src/pass.rs:1349`; `manual/tests/money_recovery.rs` from S9e | `usdt_restarts_from_authorization_and_pays_once_or_is_fenced`, `a_final_revert_consumes_the_nonce_and_books_only_gas`, `an_uncertain_receipt_keeps_the_hold`, `a_clock_rollback_cannot_make_an_expired_usdt_send_or_bump_signable`, `a_usdt_recovery_cancel_finalizes_after_its_own_age_passes_writer_expiry`; run the S9e device-window proof on USDT too |
-| S9g (A), no second payment nonce and multi-nonce recovery | S9b, S9d, S9f | Agreed V11/V12 amendment and pinned reopening and outcome routes | `service/src/lib.rs:1626`, `ethereum/src/providers.rs:177,330`, `manual/src/replacement.rs` and `manual/tests/replacement.rs` from S9c | `a_reverted_usdt_withdrawal_cannot_authorize_or_sign_at_a_fresh_nonce`, `reopening_nonce_10_with_nonce_11_live_requires_a_final_outcome_at_each_nonce` (seed the older history, refuse send, bump and early resume, take a house cancel at each nonce, and keep both under watch if an already signed payment wins) |
+| S9g (A), no second payment nonce and multi-nonce recovery | S9b, S9d, S9f | Agreed V11/V12 amendment and pinned reopening and outcome routes | `service/src/lib.rs:1626`, `ethereum/src/providers.rs:177,330`, `manual/src/replacement.rs` and `manual/tests/replacement.rs` from S9c | `a_reverted_usdt_withdrawal_cannot_authorize_or_sign_at_a_fresh_nonce`, `reopening_nonce_10_with_nonce_11_live_requires_a_final_outcome_at_each_nonce` (seed the older history, refuse send, bump and early resume, take a house cancel at each nonce), `unbooked_cancel_gas_blocks_resume_after_a_later_payment` (finalize the cancel at 10 then the already signed payment at 11, keep both rails paused and carry both receipts and the actual unbooked fee into the closing evidence; prove the signed inventory in S10f) |
 | S10a (A), one W and finalized H, BTC reconciliation | S6c, S9e | Positioned reconciliation view; current cut/reconcile for fixture work | `service/src/lib.rs:2089,2168`, `service/src/pass.rs:474,568`, `service/tests/reconciliation.rs:261,446` | `mixed_journal_positions_cannot_reconcile`, `a_bitcoin_in_flight_payment_creates_no_difference`, `a_bitcoin_shortage_or_surplus_pauses_and_pages` |
 | S10b (A), USDT and gas at the same cut | S10a, S9f | Positioned reconciliation view, with the current reconciliation entries for actual gas (1zzh V13) | `service/src/lib.rs:2098,2168`, `service/src/pass.rs:667`, `ethereum/src/providers.rs:330`, `service/tests/reconciliation.rs:261` | `unrecorded_final_gas_counts_once_at_the_token_cut`, `a_usdt_or_gas_difference_pauses_and_pages`, `a_busy_rail_with_two_live_withdrawals_is_detected` |
 | S10c (A), manual reversal and resume checks | S9b, S9g, S10b | Existing remove, reopen and two-key resume routes; verify mainnet behavior at the integration gate (1zzh section 7) | `service/src/lib.rs:2010`, `service/src/pass.rs:835`, `service/tests/deposits.rs:519`; new `manual/src/reversal.rs` and `manual/tests/reversal.rs` | `a_still_canonical_credit_or_one_signature_cannot_reverse`, `a_lost_completion_restores_the_hold`, `a_clean_cut_and_two_keys_are_required_to_resume` |
 | S10d (A), priced funding stop | S10b | Checkout funding stop, rail state and BTC reference price routes; S2 owns launch preflight | `service/src/lib.rs:2168`, `service/src/pass.rs:334`; new `manual/src/funding_stop.rs` and `manual/tests/funding_stop.rs` | `unpriced_or_over_stop_holdings_stop_funding`, `only_fresh_prices_below_the_resume_threshold_clear_the_funding_stop` |
 | S10e (A), restore inventory and closing evidence | S10b, S10c; S9e and S9f for attempts | Positioned view, S1b, S1c; existing closing route plus G7 runbook control | `service/src/pass.rs:474`, `service/tests/recovery.rs:347`, `q/18:manual/src/main.rs:40`; new `manual/src/closing.rs` and `manual/tests/closing.rs` | `restore_accounts_for_every_exposed_address_and_live_attempt`, `closing_waits_for_both_cuts_and_lists_acknowledged_items` |
-| S10f (A), durable closing prohibition | S10e | Existing closing route and G7 control; confirm on the real host image | `manual/src/daemon.rs` from S6a, `q/18:manual/src/session.rs:40`, `service/src/lib.rs:2354,2556`; `manual/src/closing.rs` and `manual/tests/closing.rs` from S10e | `a_replacement_daemon_refuses_sends_after_final_inventory_signing_with_a_writable_journal` (crash before recording the closed hash, then refuse send, cancel and retry on lease takeover), `custody_sends_nothing_after_closing_even_on_restart` |
+| S10f (A), durable closing fences | S10e, S9g for mixed outcomes | Existing closing route and final closing write fence above; confirm on the real host image | `manual/src/daemon.rs` from S6a, `q/18:manual/src/session.rs:40`, `service/src/lib.rs:2354,2556`; `manual/src/closing.rs` and `manual/tests/closing.rs` from S10e | `a_concurrent_withdrawal_cannot_escape_the_signed_inventory` (refuse a queued request at the fence, lose the reply to one committed before it and find its request and hold at W; retry and submit a fresh request after signing and across writer and custody lease takeover while the volume is still writable; verify the same inventory and no later obligation writes), `a_replacement_daemon_refuses_sends_after_final_inventory_signing_with_a_writable_journal` (crash before recording the closed hash and verify the fences also survive restoring a snapshot older than W), `custody_sends_nothing_after_closing_even_on_restart`, `manual_closing_lists_the_unbooked_cancel_gas_and_house_difference` |
 
 ## 5. Gates on the complete journey
 
@@ -395,11 +419,13 @@ expiry. On each chain, authorize that cancel, crash before its first device call
 prepare and broadcast it through the usual gates, finalize it, reconcile and resume with both
 keys. Also persist a writer timestamp beyond send or bump expiry, roll back the clock, and
 prove a fresh verifier timestamp cannot re-enable signing. For closing cover an unattempted
-request, a blocked live withdrawal, an interruption after signing the final inventory,
-both customer obligations and exchange accounts, and a late arrival after the final cut.
+request, a blocked live withdrawal, both customer obligations and exchange accounts, and a
+late arrival after the final cut. Rehearse the mixed-nonce receipt and gas evidence through
+the signed manual closing inventory.
 
 On the real host image, prove legacy journal replay, refusal of an upgrade adding a mainnet
-rail, lease takeover and restart across the closing interruption (V18, S6a, S10f). The
+rail, clock rollback, lease takeover, and the interrupted closing race with concurrent requests
+before the fence and after the inventory is signed (V18, S6a, S9e, S9f, S10f). The
 two-chain dress rehearsal uses testnet4 and Sepolia, the exact release and the money custody
 path. Prove replacement relay, agreement at the finalized cut on both providers, the physical
 device screens and all six Suite recovery sends (V6, V8, V10, V12, V21). The independent
@@ -469,5 +495,6 @@ failure run and positive screen evidence for each signer.
 | 4 | Use the existing lease room check, bound startup and incomplete monitoring, require the explicit preparation gate for all sends and resumed broadcasts, and prove the writer witness checks on the kept release. |
 | Money v0 amendment | Replaces the old address allocator and account-1 paths (V21), the old partial authorization and resume planner (V19), the old funding and operation scope (V4, V5, V15–V17), and automatic outcome reversal (V6, V7). Section 4 supersedes the old H1–H11 and 19–24 build schedule. |
 | Cross-family review | Restores cancel recovery without an age limit, requires writer high-water time, specifies the V11/V12 amendment for reopened Ethereum nonces, recovers pending BTC inputs from reservations, and persists the send prohibition before the final inventory. |
+| Cross-family follow-up | Fences obligation writes before fixing the closing position and tests the race across takeover. Mixed Ethereum outcomes with unbooked gas keep both rails paused and use V17 manual closing. |
 
 The full round-by-round answers are in draft 5 at `82436a7`, section 10.
