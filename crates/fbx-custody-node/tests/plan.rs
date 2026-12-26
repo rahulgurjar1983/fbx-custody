@@ -4,8 +4,8 @@
 use std::collections::BTreeSet;
 
 use fbx_custody_api::{
-    Address, AttemptKind, BlockRef, Broadcast, Custody, CustodyWrite, Outpoint, Signed, Spender,
-    Status, Terms,
+    Address, Amount, AttemptKind, BlockRef, Broadcast, Custody, CustodyWrite, Outpoint, Signed,
+    Spender, Status, Terms,
 };
 use fbx_custody_node::BitcoinNode;
 use serde_json::{Value, json};
@@ -79,7 +79,7 @@ fn inputs(chain: &Chain, hex: &str) -> Vec<Outpoint> {
 
 async fn planned(chain: &Chain, custody: &BitcoinNode) -> Terms {
     custody
-        .plan("w1", 1, &payee(chain), PAID, &[])
+        .plan("w1", 1, &payee(chain), PAID.into(), &[])
         .await
         .expect("terms are planned")
 }
@@ -89,7 +89,7 @@ async fn plan_signs_nothing_and_locks_its_coins() {
     let (chain, proxy, custody) = funded(&[COIN, COIN, COIN]).await;
     let to = payee(&chain);
     let terms = custody
-        .plan("w1", 1, &to, PAID, &[])
+        .plan("w1", 1, &to, PAID.into(), &[])
         .await
         .expect("terms are planned");
     assert_eq!(
@@ -100,7 +100,7 @@ async fn plan_signs_nothing_and_locks_its_coins() {
             &terms.to,
             terms.amount
         ),
-        ("w1", 1, AttemptKind::Send, &to, PAID)
+        ("w1", 1, AttemptKind::Send, &to, Amount::from(PAID))
     );
     let reserved = coins(&terms);
     assert!(!reserved.is_empty(), "the terms reserve coins");
@@ -127,7 +127,7 @@ async fn plan_signs_nothing_and_locks_its_coins() {
     }
     assert!(chain.mempool().is_empty());
     let other = custody
-        .plan("w2", 1, &payee(&chain), PAID, &reserved)
+        .plan("w2", 1, &payee(&chain), PAID.into(), &reserved)
         .await
         .expect("a second plan beside the first's coins");
     assert!(
@@ -326,7 +326,7 @@ async fn plan_cancel_takes_every_live_coin_and_signs_nothing() {
     let (chain, proxy, custody) = funded(&[COIN, COIN, COIN]).await;
     let one = planned(&chain, &custody).await;
     let two = custody
-        .plan("w1", 2, &payee(&chain), PAID, &coins(&one))
+        .plan("w1", 2, &payee(&chain), PAID.into(), &coins(&one))
         .await
         .expect("a second send beside the first's coins");
     let cancel = custody
@@ -342,7 +342,7 @@ async fn plan_cancel_takes_every_live_coin_and_signs_nothing() {
             &cancel.to,
             cancel.amount
         ),
-        ("w1", 3, AttemptKind::Cancel, &house, 0)
+        ("w1", 3, AttemptKind::Cancel, &house, Amount::ZERO)
     );
     let mut both: Vec<Outpoint> = coins(&one).into_iter().chain(coins(&two)).collect();
     both.sort();
@@ -360,7 +360,7 @@ async fn plan_cancel_takes_every_live_coin_and_signs_nothing() {
         );
     }
     let other = custody
-        .plan("w2", 1, &payee(&chain), PAID, &both)
+        .plan("w2", 1, &payee(&chain), PAID.into(), &both)
         .await
         .expect("another withdrawal's send");
     assert!(
@@ -467,20 +467,23 @@ async fn pays_is_one_exact_output() {
         txid: signed.txid.clone(),
         block: block.clone(),
     };
-    assert_eq!(custody.pays(&spender, &terms.to, PAID).await, Ok(true));
     assert_eq!(
-        custody.pays(&spender, &terms.to, PAID + 1).await,
+        custody.pays(&spender, &terms.to, PAID.into()).await,
+        Ok(true)
+    );
+    assert_eq!(
+        custody.pays(&spender, &terms.to, (PAID + 1).into()).await,
         Ok(false),
         "another amount is not paid"
     );
     assert_eq!(
-        custody.pays(&spender, &terms.to, PAID - 1).await,
+        custody.pays(&spender, &terms.to, (PAID - 1).into()).await,
         Ok(false),
         "less is not paid"
     );
     let house = custody.house().await.expect("the house");
     assert_eq!(
-        custody.pays(&spender, &house, PAID).await,
+        custody.pays(&spender, &house, PAID.into()).await,
         Ok(false),
         "another address is not paid"
     );
@@ -492,7 +495,10 @@ async fn pays_is_one_exact_output() {
         },
     };
     assert!(
-        custody.pays(&elsewhere, &terms.to, PAID).await.is_err(),
+        custody
+            .pays(&elsewhere, &terms.to, PAID.into())
+            .await
+            .is_err(),
         "a spender not in its named block is an error, never false"
     );
 }
@@ -522,7 +528,7 @@ async fn plan_bump_keeps_every_coin_and_signs_nothing() {
             &bump.to,
             bump.amount
         ),
-        ("w1", 2, AttemptKind::Bump, &terms.to, PAID)
+        ("w1", 2, AttemptKind::Bump, &terms.to, Amount::from(PAID))
     );
     assert_eq!(coins(&bump), coins(&terms), "the bump keeps every coin");
     let after = [
@@ -593,7 +599,10 @@ async fn payment_is_the_output_beside_the_change() {
     let terms = planned(&chain, &custody).await;
     let signed = custody.sign(&terms, &[], u64::MAX).await.expect("signed");
     assert!(signed.change.is_some(), "the send has change");
-    assert_eq!(custody.payment(&signed), Ok((terms.to.clone(), PAID)));
+    assert_eq!(
+        custody.payment(&signed),
+        Ok((terms.to.clone(), Amount::from(PAID)))
+    );
     let cancel = custody
         .plan_cancel(std::slice::from_ref(&terms), 2)
         .await

@@ -13,7 +13,8 @@ use std::fmt;
 use std::time::Duration;
 
 use fbx_custody_api::{
-    Address, AttemptKind, Broadcast, CustodyError, CustodyWrite, Outpoint, Signed, Status, Terms,
+    Address, Amount, AttemptKind, Broadcast, CustodyError, CustodyWrite, Outpoint, Signed, Status,
+    Terms,
 };
 use fbx_custody_node::{BitcoinNode, Planned};
 use fbx_custody_service::{
@@ -112,7 +113,7 @@ impl Node for BitcoinNode {
         amount: u64,
         live: &[Outpoint],
     ) -> Result<Terms, CustodyError> {
-        CustodyWrite::plan(self, withdrawal, attempt, to, amount, live).await
+        CustodyWrite::plan(self, withdrawal, attempt, to, Amount::from(amount), live).await
     }
 
     async fn planned(&self, terms: &Terms, fee_cap: u64) -> Result<Planned, CustodyError> {

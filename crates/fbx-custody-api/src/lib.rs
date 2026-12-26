@@ -361,7 +361,7 @@ pub trait Custody {
 
     /// Everything the rail's keys control, unconfirmed, immature and locked coins included, in
     /// base units.
-    fn holdings(&self) -> impl Future<Output = Result<u64, CustodyError>> + Send;
+    fn holdings(&self) -> impl Future<Output = Result<Amount, CustodyError>> + Send;
 
     /// The node's best block and its header time.
     fn tip(&self) -> impl Future<Output = Result<Tip, CustodyError>> + Send;
@@ -447,7 +447,7 @@ pub struct Terms {
     /// The address it pays: the withdrawal's destination, or the house for a cancel.
     pub to: Address,
     /// What it pays `to`, in base units; 0 for a cancel.
-    pub amount: u64,
+    pub amount: Amount,
     /// The coins it may spend and no others.
     pub reserved: Reserved,
 }
@@ -564,13 +564,14 @@ pub enum Status {
 /// passes the journal's signed attempts back to it.
 pub trait CustodyWrite: Custody {
     /// Builds and signs one sending attempt without broadcasting it. `live` is every coin the
-    /// journal's live attempts spend; the backend's coin locks become exactly that first.
+    /// journal's live attempts spend; the backend's coin locks become exactly that first. An
+    /// amount the network cannot pay is [`CustodyError::Amount`] before any wallet call.
     fn prepare(
         &self,
         withdrawal: &str,
         attempt: u32,
         to: &Address,
-        amount: u64,
+        amount: Amount,
         live: &[Outpoint],
     ) -> impl Future<Output = Result<Signed, CustodyError>> + Send;
 
@@ -591,13 +592,14 @@ pub trait CustodyWrite: Custody {
     ) -> impl Future<Output = Result<Signed, CustodyError>> + Send;
 
     /// Chooses and locks the coins of one sending attempt and signs nothing. `live` is every coin
-    /// the journal's live attempts spend; the backend's coin locks become exactly that first.
+    /// the journal's live attempts spend; the backend's coin locks become exactly that first. An
+    /// amount the network cannot pay is [`CustodyError::Amount`] before any wallet call.
     fn plan(
         &self,
         withdrawal: &str,
         attempt: u32,
         to: &Address,
-        amount: u64,
+        amount: Amount,
         live: &[Outpoint],
     ) -> impl Future<Output = Result<Terms, CustodyError>> + Send;
 
@@ -627,7 +629,7 @@ pub trait CustodyWrite: Custody {
     ///
     /// [`CustodyError::Decode`] for a cancel, bytes that are no transaction of the network, or
     /// outputs other than one payment beside the named change.
-    fn payment(&self, signed: &Signed) -> Result<(Address, u64), CustodyError>;
+    fn payment(&self, signed: &Signed) -> Result<(Address, Amount), CustodyError>;
 
     /// Signs exactly `terms`: its coins and no other, `to` paid exactly `amount`, any other output
     /// to the house, and a fee at most `fee_cap` and above each of `replaces` by the BIP 125
@@ -718,12 +720,13 @@ pub trait CustodyWrite: Custody {
 
     /// Whether the final transaction `spender` pays `to` exactly `amount` in one of its outputs:
     /// on a test journal a stranger's spend that does has paid the withdrawal (spec 3a-3 section
-    /// 6d, "Spenders first"). A spender not in the block it names is an error, never false.
+    /// 6d, "Spenders first"). A spender not in the block it names is an error, never false, and
+    /// an amount the network cannot pay is [`CustodyError::Amount`] before any read.
     fn pays(
         &self,
         spender: &Spender,
         to: &Address,
-        amount: u64,
+        amount: Amount,
     ) -> impl Future<Output = Result<bool, CustodyError>> + Send;
 
     /// Every final transaction that spends one of the reserved coins, or a coin they came from.

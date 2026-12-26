@@ -229,14 +229,17 @@ async fn an_input_without_an_address_is_an_error() {
 async fn holdings_count_every_coin_the_keys_control() {
     let chain = Chain::start();
     let custody = chain.backend().await;
-    assert_eq!(custody.holdings().await.expect("holdings"), 0);
+    assert_eq!(u128::from(custody.holdings().await.expect("holdings")), 0);
     let to = custody.address(account(1)).await.expect("an address");
     chain.fund(to.as_str(), &[COIN]);
-    assert_eq!(custody.holdings().await.expect("holdings"), COIN);
+    assert_eq!(
+        u128::from(custody.holdings().await.expect("holdings")),
+        u128::from(COIN)
+    );
     chain.pay(to.as_str(), 200_000);
     assert_eq!(
-        custody.holdings().await.expect("holdings"),
-        COIN + 200_000,
+        u128::from(custody.holdings().await.expect("holdings")),
+        u128::from(COIN + 200_000),
         "an unconfirmed receive counts"
     );
     let block = chain.mine_with_coinbase_to(to.as_str());
@@ -254,26 +257,26 @@ async fn holdings_count_every_coin_the_keys_control() {
     .to_sat();
     let before = COIN + 200_000 + subsidy;
     assert_eq!(
-        custody.holdings().await.expect("holdings"),
-        before,
+        u128::from(custody.holdings().await.expect("holdings")),
+        u128::from(before),
         "an immature coinbase counts"
     );
     let payee = Address::new(chain.miner_address().to_string());
     let sent = custody
-        .prepare("w1", 1, &payee, 300_000, &[])
+        .prepare("w1", 1, &payee, 300_000u64.into(), &[])
         .await
         .expect("an attempt");
     assert!(!chain.locked().is_empty());
     assert_eq!(
-        custody.holdings().await.expect("holdings"),
-        before,
+        u128::from(custody.holdings().await.expect("holdings")),
+        u128::from(before),
         "locked coins count"
     );
     custody.broadcast(&sent).await.expect("sent");
     chain.settle();
     assert_eq!(
-        custody.holdings().await.expect("holdings"),
-        before - 300_000 - sent.fee,
+        u128::from(custody.holdings().await.expect("holdings")),
+        u128::from(before - 300_000 - sent.fee),
         "unconfirmed change counts"
     );
 }

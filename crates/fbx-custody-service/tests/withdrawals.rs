@@ -995,7 +995,13 @@ async fn journal_cells(
         let id = user.withdraw_with(&to, AMOUNT, n).await;
         service.renew().await;
         let terms = backend
-            .plan(&id.to_string(), 1, &Address::new(to.clone()), AMOUNT, &live)
+            .plan(
+                &id.to_string(),
+                1,
+                &Address::new(to.clone()),
+                AMOUNT.into(),
+                &live,
+            )
             .await
             .expect("the cell's terms");
         let signed = backend
@@ -1611,7 +1617,7 @@ async fn spenders_are_classified_before_any_plan() {
             &other.to_string(),
             1,
             &Address::new(to.clone()),
-            AMOUNT,
+            AMOUNT.into(),
             &[],
         )
         .await
