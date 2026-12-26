@@ -40,9 +40,10 @@ cli -version | head -n 1
 
 say "HWI enumerate, xpub, descriptors"
 "$hwi" --version
-"$hwi" --emulators enumerate | tee "$d/enumerate.json"
-fp="$("$hwi" --emulators enumerate | jget 0 fingerprint)"
+is_ledger "$model" || "$hwi" --emulators enumerate | tee "$d/enumerate.json"
 descs="$(hwi_auto getdescriptors --account 0)"
+fp="$(echo "$descs" | sed -nE 's/.*wpkh\(\[([0-9a-f]{8})\/.*/\1/p' | head -n 1)"
+echo "master fingerprint from the descriptors: $fp"
 echo "$descs" | tee "$d/descriptors.json"
 recv="$(echo "$descs" | "$py" -I -c 'import json,sys; print([x for x in json.load(sys.stdin)["receive"] if x.startswith("wpkh(")][0])')"
 chg="$(echo "$descs" | "$py" -I -c 'import json,sys; print([x for x in json.load(sys.stdin)["internal"] if x.startswith("wpkh(")][0])')"
@@ -226,7 +227,7 @@ emu_start "$model" "$d/profile"
 presser_start "$model" "$d/screens-after-kill.jsonl"
 s="$(hwi_ext signtx "$p")"
 presser_stop
-echo "after restart (same profile): signed $(echo "$s" | jget signed); seed kept: $("$hwi" --emulators enumerate | jget 0 fingerprint)"
+echo "after restart (same profile): signed $(echo "$s" | jget signed); seed kept: $(hwi_auto getdescriptors --account 0 | sed -nE 's/.*wpkh\(\[([0-9a-f]{8})\/.*/\1/p' | head -n 1)"
 
 if [ -n "${SPIKE_LONG_WAIT:-}" ]; then
   say "a confirmation left on the screen for $SPIKE_LONG_WAIT s"

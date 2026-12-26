@@ -50,10 +50,8 @@ check_and_send() {
   echo "raw ($name) ${raw:0:24}... length $(( (${#raw} - 2) / 2 )) bytes"
   cast decode-transaction "$raw" | tee "$d/decoded-$name.json" | "$py" -I -c 'import json,sys; d=json.load(sys.stdin); print("decoded:", {k:d.get(k) for k in ("type","chainId","nonce","to","value","input","gas","maxFeePerGas","maxPriorityFeePerGas","signer","from")})' || echo "decode failed"
   if [ "$send" = yes ]; then
-    hash="$(cast publish --rpc-url "$rpc" "$raw" | "$py" -I -c 'import json,sys
-t=sys.stdin.read().strip()
-try: print(json.loads(t)["transactionHash"])
-except Exception: print(t.strip("\""))')"
+    hash="$(cast keccak "$raw")"
+    cast publish --rpc-url "$rpc" "$raw" >"$d/publish-$name.out" 2>&1 || echo "publish failed: $(tail -c 300 "$d/publish-$name.out")"
     echo "RECEIPT $name $hash status $(cast receipt --rpc-url "$rpc" "$hash" status)"
   fi
 }

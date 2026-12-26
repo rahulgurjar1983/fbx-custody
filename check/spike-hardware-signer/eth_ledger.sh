@@ -52,10 +52,8 @@ le_sign() {
   [ "$rc" = 0 ] || return 1
   cast decode-transaction "$raw" | "$py" -I -c 'import json,sys; d=json.load(sys.stdin); print("decoded:", {k:d.get(k) for k in ("type","chainId","nonce","to","value","input","gas","signer","from")})' || true
   if [ "$send" = yes ]; then
-    hash="$(cast publish --rpc-url "$rpc" "$raw" | tr -d '"' | "$py" -I -c 'import json,sys
-t=sys.stdin.read().strip()
-try: print(json.loads(t)["transactionHash"])
-except Exception: print(t)')"
+    hash="$(cast keccak "$raw")"
+    cast publish --rpc-url "$rpc" "$raw" >"$d/publish-$name.out" 2>&1 || echo "publish failed: $(tail -c 300 "$d/publish-$name.out")"
     echo "RECEIPT $name $hash status $(cast receipt --rpc-url "$rpc" "$hash" status)"
   fi
 }
@@ -74,10 +72,21 @@ cast send --private-key "$anvil_key0" --rpc-url "$rpc" "$addr1" --value 1ether >
 path_saved="$path0"; path0="44'/60'/1'/0/0"
 le_sign eth-31337-account1 yes --chain-id 31337 --nonce "$(cast nonce "$addr1" --rpc-url "$rpc")" --to "$dest" --value 10000000000000000 "${common[@]}" || echo "CASE FAILED"
 path0="$path_saved"
-for c in eth-31337 erc20-31337 usdt-1 unknown-token-1 eth-sepolia eth-31337-account1; do
+for c in eth-31337 erc20-31337 usdt-1 unknown-token-1 eth-31337-account1; do
   echo "screens for $c:"
   "$py" -I "$here/screens.py" "$d/screens-$c.jsonl" || true
 done
+say "enable blind signing in the app's Settings (Speculos button presses), then retry the token transactions"
+"$py" -I "$here/ledger_settings.py" || echo "SETTINGS FAILED"
+le_sign erc20-31337-blind yes --chain-id 31337 --nonce "$(nonce)" --to "$token" --data "$transfer" --gas 100000 --max-fee 3000000000 --priority-fee 1000000000 || echo "CASE FAILED"
+echo "dest tUSDT balance $(cast call "$token" 'balanceOf(address)(uint256)' "$dest" --rpc-url "$rpc")"
+le_sign usdt-1-blind no --chain-id 1 --nonce 0 --to 0xdAC17F958D2ee523a2206206994597C13D831ec7 --data "$transfer" --gas 100000 --max-fee 3000000000 --priority-fee 1000000000 || echo "CASE FAILED"
+le_sign unknown-token-1-blind no --chain-id 1 --nonce 0 --to "$token" --data "$transfer" --gas 100000 --max-fee 3000000000 --priority-fee 1000000000 || echo "CASE FAILED"
+for c in erc20-31337-blind usdt-1-blind unknown-token-1-blind; do
+  echo "screens for $c:"
+  "$py" -I "$here/screens.py" "$d/screens-$c.jsonl" || true
+done
+"$py" -I "$here/screens.py" "$d/screens-usdt-1-blind.jsonl" --expect USDT || true
 say "Sepolia plain send (sign only)"
 le_sign eth-sepolia no --chain-id 11155111 --nonce 0 --to "$dest" --value 10000000000000000 "${common[@]}" || echo "CASE FAILED"
 

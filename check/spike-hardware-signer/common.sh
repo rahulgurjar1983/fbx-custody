@@ -41,8 +41,8 @@ emu_start() {
   mkdir -p "$prof"
   local t0
   t0="$(now_ms)"
-  (cd "$prof" && env TREZOR_PROFILE_DIR="$prof" TREZOR_PROFILE="$prof" TREZOR_UDP_PORT=21324 SDL_VIDEODRIVER=dummy \
-    TREZOR_DISABLE_FADE=1 TREZOR_DISABLE_ANIMATION=1 exec "${!exe_var}" -O0 -X heapsize=20M -m main >>"$prof/trezor.log" 2>&1) &
+  (cd "$prof" && exec env TREZOR_PROFILE_DIR="$prof" TREZOR_PROFILE="$prof" TREZOR_UDP_PORT=21324 SDL_VIDEODRIVER=dummy \
+    TREZOR_DISABLE_FADE=1 TREZOR_DISABLE_ANIMATION=1 "${!exe_var}" -O0 -X heapsize=20M -m main >>"$prof/trezor.log" 2>&1) &
   EMU_PID=$!
   "$py" -I "$here/load_seed.py" | tee -a "$out/emulator-start.jsonl"
   echo "EMULATOR $model pid $EMU_PID up and seeded in $(( $(now_ms) - t0 )) ms"
