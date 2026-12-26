@@ -15,6 +15,7 @@ mod chain;
 #[path = "../../fbx-custody-service/tests/pilot/mod.rs"]
 mod pilot;
 
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::{Answerer, Authority, Pki, Server, owner_file, poll, roots};
@@ -26,6 +27,7 @@ use fbx_custody_service::{Exchange, Fenced, Holder, Lease, TICK, TestClock};
 use pilot::{Fixture, Operators, time_ago};
 use rcgen::ExtendedKeyUsagePurpose;
 use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const BACKUP: &str = "fbx-custody-backup";
 const RAILS: [&str; 3] = [
@@ -51,10 +53,15 @@ fn rails() -> Vec<String> {
     RAILS.map(str::to_owned).to_vec()
 }
 
+/// The time since the Unix epoch in whole seconds, as the sources date their candles, so that a
+/// candle's age at it is exact.
 fn unix_now() -> Duration {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("after 1970")
+    Duration::from_secs(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("after 1970")
+            .as_secs(),
+    )
 }
 
 fn holdings(sat: u128, micro_usdt: u128, wei: u128) -> Holdings {
@@ -158,6 +165,64 @@ impl Market {
     }
 }
 
+/// The exchange's feed: a TLS server the exchange trusts through `FBX_FEED_CA`, answering each
+/// request with a level-1 book at [`BTC_REFERENCE`] dated at the request, since the exchange
+/// takes only a book under 10 s old.
+struct Book {
+    port: u16,
+}
+
+impl Book {
+    async fn start(pki: &Pki) -> Self {
+        let (cert, key) = pki.server.der();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .expect("a server config");
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a port");
+        let port = listener.local_addr().expect("an address").port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let mut request = Vec::new();
+                    let mut buffer = [0u8; 4096];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match tls.read(&mut buffer).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(&buffer[..n]),
+                        }
+                    }
+                    let body = json!({
+                        "asks": [[BTC_REFERENCE, "1", 1]],
+                        "auction_mode": false,
+                        "bids": [[BTC_REFERENCE, "1", 1]],
+                        "time": time_ago(Duration::ZERO),
+                    })
+                    .to_string();
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = tls.write_all(answer.as_bytes()).await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+        Self { port }
+    }
+}
+
 /// Waits up to 30 s for the custody listener's `journal` answer, or names the exchange's own
 /// words if it exits, as a replay that refuses a record does.
 async fn serving(server: &mut Server, client: &Exchange) {
@@ -192,7 +257,7 @@ struct World {
     holder: Holder,
     lease: Lease<TestClock>,
     prices: Prices,
-    _feed: Answerer,
+    _feed: Book,
     _dir: tempfile::TempDir,
 }
 
@@ -210,13 +275,7 @@ impl World {
         let feed_ca = owner_file(dir.path(), "feed-ca.pem", &pki.server_ca.pem)
             .display()
             .to_string();
-        let body = json!({
-            "asks": [[BTC_REFERENCE, "1", 1]],
-            "auction_mode": false,
-            "bids": [[BTC_REFERENCE, "1", 1]],
-            "time": time_ago(Duration::ZERO),
-        });
-        let book = Answerer::start(&pki, body.to_string()).await;
+        let book = Book::start(&pki).await;
         let feed_url = format!(
             "https://localhost:{}/products/BTC-USDT/book?level=1",
             book.port
