@@ -13,7 +13,7 @@ def main() -> int:
     ctx.get_seedless_session()
     f = ctx.client.refresh_features()
     print(json.dumps({
-        "model": f.internal_model.name,
+        "model": f.internal_model,
         "version": f"{f.major_version}.{f.minor_version}.{f.patch_version}",
         "fw_vendor": f.fw_vendor,
         "initialized": f.initialized,
