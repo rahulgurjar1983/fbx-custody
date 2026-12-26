@@ -18,6 +18,12 @@ with no `setup-*` or cache action, its own Cargo and rustup homes under
   exit 0, no finding.
 - Verify: `eval "$(check/anvil.sh)"`, then `check/token_artifact.sh` and
   `cargo test -p fbx-custody-ethereum`.
+- Two test tokens live in `contracts/`, each with its checked-in artifact that
+  `check/token_artifact.sh` rebuilds and compares (`check/token_artifact.sh write` rewrites them):
+  `TestUsdt.sol`, the capped public mint, and `UsdtShapedToken.sol`, shaped like mainnet Tether
+  (spec 3b, "Build or buy"): `transfer`, `transferFrom` and `approve` return nothing, and the owner
+  can switch on a capped fee, a pause, a blacklist and a deprecation. `tests/usdt_shaped_token.rs`
+  proves each behaviour against anvil.
 - The service's image (`Dockerfile`, spec 3a-3 deployment need B3, row 49) builds on
   fbx-exchange's digest-pinned Rust and Debian bases, copies only the binary into the run stage
   and runs as `65532:65532`; it takes every setting and secret at `docker run`. `check/ci_jobs.py`
