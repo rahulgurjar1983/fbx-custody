@@ -322,7 +322,7 @@ async fn freshness_is_checked_on_every_finality_read() {
 #[tokio::test]
 async fn a_malformed_hash_is_refused_without_pausing_the_rail() {
     let (_node, _proxy, pair) = setup().await;
-    let cut = pair.final_height().await.unwrap();
+    let cut: fbx_custody_api::BlockRef = pair.final_height().await.unwrap();
     assert!(matches!(
         pair.in_chain(9999, "0xnot-a-hash").await,
         Err(PairError::Invalid { .. })

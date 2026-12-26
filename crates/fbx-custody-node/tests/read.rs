@@ -3,13 +3,20 @@
 use std::str::FromStr;
 
 use bitcoin::{Amount, BlockHash};
-use fbx_custody_api::{Cursor, Custody, CustodyError, Deposit, Network};
+use fbx_custody_api::{BlockRef, Cursor, Custody, CustodyError, Deposit, Network};
 use fbx_custody_node::{BitcoinNode, Journal, POOL_IDLE, chain_network};
 use serde_json::{Value, json};
 
 mod common;
 use common::proxy::{Proxy, Step};
 use common::{Chain, account};
+
+fn at(chain: &Chain, height: u64) -> BlockRef {
+    BlockRef {
+        hash: chain.block_at(height),
+        height,
+    }
+}
 
 fn amounts(deposits: &[Deposit]) -> Vec<(String, u128, u32)> {
     deposits
@@ -89,10 +96,9 @@ async fn deposit_waits_for_finality() {
     assert_eq!(custody.pending().await.expect("pending"), Vec::new());
     let (again, _) = custody.deposits(Some(&next)).await.expect("the feed reads");
     assert_eq!(again, Vec::new(), "a deposit is reported once");
-    assert_eq!(
-        custody.final_height().await.expect("a height"),
-        chain.tip() - 5
-    );
+    let cut = custody.final_height().await.expect("a final cut");
+    assert_eq!(cut.height, chain.tip() - 5);
+    assert_eq!(cut.hash, chain.block_at(cut.height));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -216,15 +222,30 @@ async fn balance_counts_only_blocks_up_to_its_height() {
     chain.pay(to.as_str(), 250_000);
     chain.mine(1);
     assert_eq!(
-        u128::from(custody.balance(funded - 1).await.expect("a balance")),
+        u128::from(
+            custody
+                .balance(&at(&chain, funded - 1))
+                .await
+                .expect("a balance")
+        ),
         0
     );
     assert_eq!(
-        u128::from(custody.balance(funded).await.expect("a balance")),
+        u128::from(
+            custody
+                .balance(&at(&chain, funded))
+                .await
+                .expect("a balance")
+        ),
         1_000_000
     );
     assert_eq!(
-        u128::from(custody.balance(funded + 1).await.expect("a balance")),
+        u128::from(
+            custody
+                .balance(&at(&chain, funded + 1))
+                .await
+                .expect("a balance")
+        ),
         1_250_000
     );
     assert_eq!(chain.block_at(funded).len(), 64);
@@ -249,11 +270,21 @@ async fn balance_counts_only_blocks_up_to_its_height() {
     chain.mine(1);
     let paid_at = chain.tip();
     assert_eq!(
-        u128::from(custody.balance(paid_at - 1).await.expect("a balance")),
+        u128::from(
+            custody
+                .balance(&at(&chain, paid_at - 1))
+                .await
+                .expect("a balance")
+        ),
         1_250_000
     );
     assert_eq!(
-        u128::from(custody.balance(paid_at).await.expect("a balance")),
+        u128::from(
+            custody
+                .balance(&at(&chain, paid_at))
+                .await
+                .expect("a balance")
+        ),
         1_250_000 - 300_000 - u128::from(fee),
         "a send and its fee, the fee counted once"
     );
@@ -282,7 +313,13 @@ async fn a_chain_shorter_than_finality_has_no_final_deposits_yet() {
     let custody = chain.backend().await;
     let (none, cursor) = custody.deposits(None).await.expect("a short chain reads");
     assert_eq!(none, Vec::new());
-    assert_eq!(custody.final_height().await.expect("a height"), 0);
+    assert_eq!(
+        custody.final_height().await.expect("a final cut"),
+        BlockRef {
+            hash: chain.block_at(0),
+            height: 0
+        }
+    );
     chain.mine(101);
     let to = custody.address(account(1)).await.expect("an address");
     let txid = chain.pay(to.as_str(), 10_000);
