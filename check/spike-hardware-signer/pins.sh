@@ -1,0 +1,12 @@
+trezor_fw_version=2.13.2
+trezor_models="T2T1 T3T1"
+trezor_emu_base=https://data.trezor.io/dev/firmware/releases/emulators-new
+trezor_emu_sha256_T2T1=unpinned
+trezor_emu_sha256_T3T1=unpinned
+trezor_defs_url=https://data.trezor.io/firmware/definitions/definitions.tar.xz
+trezor_defs_sha256=unpinned
+uv_version=0.13.5
+uv_sha256=f68d291c75783122dad58ab77def0e13f3233f358731db5d6d7e8715603b928f
+python_version=3.12
+debian_image=debian:trixie-slim@sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea
+debian_snapshot=20261201T000000Z
