@@ -133,6 +133,7 @@ The shared `Network` enum gains `EthereumSepolia` (name `ethereum-sepolia`) and 
 | Local chain for tests | anvil, Hardhat network, `geth --dev` | Anvil: one hash-checked static binary with `evm_snapshot`, `evm_revert` and `evm_mine` for every reorganisation case. Hardhat needs a Node.js toolchain; `geth --dev` has no snapshot and revert. |
 | Provider fault proxy | Toxiproxy, Trail of Bits Etheno, the `web3_test_proxy_client` crate, a test-only Rust proxy | A test-only Rust proxy in the Ethereum crate's `tests/support`: the tests delay or drop one JSON-RPC method's answer, or rewrite it by method or block tag (another hash, an old or future timestamp). Toxiproxy injects only transport faults (latency, resets), not answer rewrites; Etheno is a Python differential-testing server, a second runtime in a Rust test run; `web3_test_proxy_client` injects random errors, not chosen answers. Searched 2026-11-16. |
 | Test token | OpenZeppelin `ERC20Capped`, a contract with no imports | `contracts/TestUsdt.sol`, about 50 lines with no imports: OpenZeppelin would add a vendored library tree and its own pin for the same mint cap. The pinned solc reproduces the checked-in artifact either way. |
+| A token shaped like mainnet Tether (H4) | Vendoring Tether's verified `TetherToken` source, OpenZeppelin mocks, a hand-written contract | `contracts/UsdtShapedToken.sol`, hand-written with no imports. Neither the repository nor the specs hold Tether's source; getting it needs a fetch, and the builder had no network. That source is Solidity 0.4.17 and carries no licence header (general knowledge, not fetched), so it would need a second compiler pin and a licence decision. OpenZeppelin has no Tether mock. The contract reproduces, from general knowledge of Tether's contract: `transfer`, `transferFrom` and `approve` return nothing; six decimals; the standard `Transfer` event; a fee in basis points below 20 with a cap below 50 whole tokens, paid to the owner in its own `Transfer` log before the main one; `pause`; a blacklist on the sender only, with `destroyBlackFunds` that zeroes a balance with no `Transfer` log; `deprecate` that forwards `transfer`, `transferFrom`, `approve`, `balanceOf`, `allowance` and `totalSupply` to the upgraded address's legacy calls and reverts when that address has no code; `issue` and `redeem` with no `Transfer` log. Not reproduced: the short-calldata guard and the non-zero `approve` guard's message. `TestUsdt.sol` stays: `mint_stops_at_the_cap` and the public mint use it. |
 
 ## Tests first
 
@@ -148,6 +149,19 @@ Write these tests before their implementation. Each must fail without the behavi
 | A failed receipt is not credited and the cursor never skips an incomplete block | `failed_or_incomplete_receipts_do_not_advance_the_cursor` |
 | A replaced cursor scans from its ancestor; removal precedes re-credit | `reorg_removes_and_recredits_deposit` |
 | A deep replaced block is detected and an unknown block errors | `in_chain_detects_a_deep_reorg` |
+| H4: `transfer` and `transferFrom` return no value; the transfer is still read from its receipt and log | `a_no_return_transfer_is_read_as_a_transfer` |
+| H4: a caller that decodes a `bool` from `transferFrom` reverts against the token and passes against `TestUsdt` | `a_caller_expecting_a_bool_reverts_against_it` |
+| H4: six decimals; the `Transfer` log has the standard topics and data, also through `eth_getLogs` | `a_transfer_log_has_the_standard_shape_and_six_decimals` |
+| H4: a new token reads fee, cap, pause, deprecation and blacklist all off | `a_fresh_token_reads_every_control_off` |
+| H4: with a fee, the destination receives less than was sent and its log says how much | `a_fee_on_transfer_credits_what_arrived` |
+| H4: the fee stops at its cap; a rate of 20 or a cap of 50 is refused | `a_transfer_fee_stops_at_its_cap` |
+| H4: a paused token reverts with status 0, uses gas and the nonce, and moves no token | `a_paused_token_reverts_with_gas_used` |
+| H4: a blacklisted sender reverts; a blacklisted recipient still receives | `a_blacklisted_sender_reverts` |
+| H4: `destroyBlackFunds` zeroes a blacklisted balance with no `Transfer` log | `a_blacklisted_address_funds_can_be_destroyed` |
+| H4: `deprecated()` and `upgradedAddress()` show a deprecation | `a_deprecated_token_is_detected` |
+| H4: a deprecated token forwards: the `Transfer` log comes from the upgraded address | `a_deprecated_token_forwards_to_its_upgrade` |
+| H4: a token deprecated to an address with no code reverts transfers and reads | `a_deprecated_token_without_an_upgrade_reverts` |
+| H4: only the owner switches the controls | `only_the_owner_switches_the_controls` |
 | House funding, internal sweeps and foreign tokens get distinct dispositions | `internal_transfers_are_not_funding` |
 | Only plain top-level transfers from active owner inventory addresses fund the ETH house; other ETH stays in holdings | `eth_funding_requires_owner_top_level_transfer` |
 | Concurrent transfers are covered by each controlled address's block-level log sum | `block_balance_matches_transfer_log_sum` |
