@@ -74,6 +74,7 @@ impl BitcoinNode {
         if terms.kind != AttemptKind::Send {
             return Err(plan_refused("only a send is planned for a device"));
         }
+        let amount = u64::try_from(terms.amount)?;
         let coins = terms.reserved.coins()?;
         if coins.is_empty() {
             return Err(plan_refused("the terms reserve no coin"));
@@ -96,7 +97,7 @@ impl BitcoinNode {
                 "walletcreatefundedpsbt",
                 json!([
                     outpoints(coins),
-                    [{terms.to.as_str(): btc(terms.amount)}],
+                    [{terms.to.as_str(): btc(amount)}],
                     0,
                     options
                 ]),

@@ -218,7 +218,7 @@ async fn the_wallet_locks_after_one_signature() {
         .pilot("one-signature", Journal::Test, "not the passphrase")
         .await
         .expect("the passphrase is not read at connect");
-    let refused = wrong.prepare("w0", 1, &payee, 200_000, &[]).await;
+    let refused = wrong.prepare("w0", 1, &payee, 200_000u64.into(), &[]).await;
     assert!(
         matches!(
             &refused,
@@ -236,7 +236,7 @@ async fn the_wallet_locks_after_one_signature() {
         "a refused signing frees its coins"
     );
     let sent = custody
-        .prepare("w1", 1, &payee, 200_000, &[])
+        .prepare("w1", 1, &payee, 200_000u64.into(), &[])
         .await
         .expect("the send is signed");
     assert_eq!(
@@ -288,11 +288,11 @@ async fn two_backends_on_one_wallet_never_overlap() {
             .expect("another backend on the same wallet, by another URL"),
     );
     let a = first
-        .prepare("a", 1, &payee, MANY_INPUTS, &[])
+        .prepare("a", 1, &payee, MANY_INPUTS.into(), &[])
         .await
         .expect("an attempt");
     let b = first
-        .prepare("b", 1, &payee, MANY_INPUTS, &a.inputs)
+        .prepare("b", 1, &payee, MANY_INPUTS.into(), &a.inputs)
         .await
         .expect("an attempt over other coins");
     assert!(a.inputs.iter().all(|coin| !b.inputs.contains(coin)));
@@ -338,7 +338,7 @@ async fn an_abandoned_signing_call_still_locks_the_wallet() {
     for ms in (0..=60).step_by(3) {
         let _abandoned = tokio::time::timeout(
             Duration::from_millis(ms),
-            custody.prepare("w1", 1, &payee, MANY_INPUTS, &[]),
+            custody.prepare("w1", 1, &payee, MANY_INPUTS.into(), &[]),
         )
         .await;
         assert!(
@@ -359,7 +359,11 @@ async fn an_abandoned_signing_call_still_locks_the_wallet() {
     let caller = {
         let through = Arc::clone(&through);
         let payee = payee.clone();
-        tokio::spawn(async move { through.prepare("w2", 1, &payee, MANY_INPUTS, &[]).await })
+        tokio::spawn(async move {
+            through
+                .prepare("w2", 1, &payee, MANY_INPUTS.into(), &[])
+                .await
+        })
     };
     proxy.reached("walletprocesspsbt", Step::Arrived, 1).await;
     assert!(
@@ -419,7 +423,7 @@ async fn a_failed_unlock_holds_the_wallet_until_its_timeout() {
     let failing = {
         let wrong = Arc::clone(&wrong);
         let payee = payee.clone();
-        tokio::spawn(async move { wrong.prepare("w0", 1, &payee, SMALL, &[]).await })
+        tokio::spawn(async move { wrong.prepare("w0", 1, &payee, SMALL.into(), &[]).await })
     };
     let refused_at = proxy
         .reached("walletpassphrase", Step::Answered, 1)
@@ -428,7 +432,7 @@ async fn a_failed_unlock_holds_the_wallet_until_its_timeout() {
     let next = {
         let good = Arc::clone(&good);
         let payee = payee.clone();
-        tokio::spawn(async move { good.prepare("w1", 1, &payee, MANY_INPUTS, &[]).await })
+        tokio::spawn(async move { good.prepare("w1", 1, &payee, MANY_INPUTS.into(), &[]).await })
     };
     proxy
         .reached("walletcreatefundedpsbt", Step::Answered, 2)
@@ -471,13 +475,13 @@ async fn a_lock_not_confirmed_quarantines_the_wallet() {
         .await
         .expect("a backend through the node RPC proxy");
     proxy.drop_unanswered("walletlock");
-    let first = through.prepare("w1", 1, &payee, SMALL, &[]).await;
+    let first = through.prepare("w1", 1, &payee, SMALL.into(), &[]).await;
     assert!(
         matches!(&first, Err(CustodyError::Quarantined(_))),
         "{first:?}"
     );
     assert_eq!(proxy.count("walletlock", Step::Dropped), 1);
-    let again = through.prepare("w2", 1, &payee, SMALL, &[]).await;
+    let again = through.prepare("w2", 1, &payee, SMALL.into(), &[]).await;
     assert!(
         matches!(&again, Err(CustodyError::Quarantined(_))),
         "{again:?}"
@@ -494,7 +498,7 @@ async fn a_lock_not_confirmed_quarantines_the_wallet() {
     );
     proxy.forward("walletlock");
     through
-        .prepare("w3", 1, &payee, SMALL, &[])
+        .prepare("w3", 1, &payee, SMALL.into(), &[])
         .await
         .expect("it signs once a lock is confirmed");
     assert_eq!(proxy.count("walletpassphrase", Step::Arrived), 2);
@@ -578,7 +582,7 @@ async fn a_test_backend_waits_for_the_pilots_opening() {
     let one = {
         let pilot = Arc::clone(&pilot);
         let payee = payee.clone();
-        tokio::spawn(async move { pilot.prepare("a", 1, &payee, MANY_INPUTS, &[]).await })
+        tokio::spawn(async move { pilot.prepare("a", 1, &payee, MANY_INPUTS.into(), &[]).await })
     };
     proxy
         .reached("walletprocesspsbt", Step::Arrived, signs + 1)
@@ -592,7 +596,7 @@ async fn a_test_backend_waits_for_the_pilots_opening() {
     let two = {
         let plain = Arc::clone(&plain);
         let payee = payee.clone();
-        tokio::spawn(async move { plain.prepare("b", 1, &payee, MANY_INPUTS, &[]).await })
+        tokio::spawn(async move { plain.prepare("b", 1, &payee, MANY_INPUTS.into(), &[]).await })
     };
     waiting(&pilot, 1).await;
     proxy.release("walletprocesspsbt");
@@ -621,7 +625,7 @@ async fn an_abandoned_test_signing_call_keeps_the_exclusion() {
     proxy.hold("walletprocesspsbt");
     let abandoned = {
         let plain = Arc::clone(&plain);
-        tokio::spawn(async move { plain.prepare("a", 1, &payee, MANY_INPUTS, &[]).await })
+        tokio::spawn(async move { plain.prepare("a", 1, &payee, MANY_INPUTS.into(), &[]).await })
     };
     proxy
         .reached("walletprocesspsbt", Step::Arrived, signs + 1)
@@ -658,7 +662,7 @@ async fn a_quarantine_outlives_every_backend() {
         .await
         .expect("a backend on node A through the node RPC proxy");
     proxy.drop_unanswered("walletlock");
-    let first = through.prepare("w1", 1, &payee, SMALL, &[]).await;
+    let first = through.prepare("w1", 1, &payee, SMALL.into(), &[]).await;
     assert!(
         matches!(&first, Err(CustodyError::Quarantined(_))),
         "{first:?}"
@@ -666,7 +670,7 @@ async fn a_quarantine_outlives_every_backend() {
     drop(through);
     drop(direct);
     let (fresh, payee) = pilot_with_coins(&on_b, "outlives").await;
-    let refused = fresh.prepare("w2", 1, &payee, SMALL, &[]).await;
+    let refused = fresh.prepare("w2", 1, &payee, SMALL.into(), &[]).await;
     assert!(
         matches!(&refused, Err(CustodyError::Quarantined(_))),
         "node A's quarantine outlives every backend on it: {refused:?}"
@@ -675,7 +679,7 @@ async fn a_quarantine_outlives_every_backend() {
     assert_eq!(on_b.unlocked_until("outlives"), Some(0));
     proxy.forward("walletlock");
     fresh
-        .prepare("w3", 1, &payee, SMALL, &[])
+        .prepare("w3", 1, &payee, SMALL.into(), &[])
         .await
         .expect("it signs once node A's lock is confirmed through node A");
     assert_eq!(proxy.count("walletlock", Step::Answered), 2);
@@ -694,7 +698,7 @@ async fn a_panic_in_the_opening_quarantines_the_wallet() {
         .expect("a backend through the node RPC proxy");
     let locks = proxy.count("walletlock", Step::Arrived);
     through.panic_in_next_opening_for_test();
-    let first = through.prepare("w1", 1, &payee, SMALL, &[]).await;
+    let first = through.prepare("w1", 1, &payee, SMALL.into(), &[]).await;
     assert!(
         matches!(&first, Err(CustodyError::Quarantined(_))),
         "{first:?}"
@@ -710,7 +714,7 @@ async fn a_panic_in_the_opening_quarantines_the_wallet() {
         "the task died before it could lock"
     );
     proxy.drop_unanswered("walletlock");
-    let again = through.prepare("w2", 1, &payee, SMALL, &[]).await;
+    let again = through.prepare("w2", 1, &payee, SMALL.into(), &[]).await;
     assert!(
         matches!(&again, Err(CustodyError::Quarantined(_))),
         "{again:?}"
@@ -722,7 +726,7 @@ async fn a_panic_in_the_opening_quarantines_the_wallet() {
     );
     proxy.forward("walletlock");
     through
-        .prepare("w3", 1, &payee, SMALL, &[])
+        .prepare("w3", 1, &payee, SMALL.into(), &[])
         .await
         .expect("it signs once a lock is confirmed");
     assert_eq!(proxy.count("walletpassphrase", Step::Arrived), 2);

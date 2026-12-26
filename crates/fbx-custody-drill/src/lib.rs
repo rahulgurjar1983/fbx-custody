@@ -780,7 +780,7 @@ impl Drill {
         let address = Address::new(to.to_owned());
         let s = self
             .node
-            .prepare(withdrawal, 1, &address, satoshis, &live)
+            .prepare(withdrawal, 1, &address, satoshis.into(), &live)
             .await
             .map_err(backend)?;
         let kept = stored(&s);

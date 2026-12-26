@@ -1182,7 +1182,7 @@ impl Custody for BitcoinNode {
         }
         Err(moved("origin"))
     }
-    async fn holdings(&self) -> Result<u64, CustodyError> {
+    async fn holdings(&self) -> Result<Amount, CustodyError> {
         let balances: Balances = self.call("getbalances", json!([]), true).await?;
         let mut total = 0u64;
         for part in [
@@ -1197,7 +1197,7 @@ impl Custody for BitcoinNode {
                     detail: "the wallet's holdings do not fit".to_owned(),
                 })?;
         }
-        Ok(total)
+        Ok(Amount::from(total))
     }
 
     async fn tip(&self) -> Result<Tip, CustodyError> {
