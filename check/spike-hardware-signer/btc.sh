@@ -5,7 +5,6 @@ reps="${SPIKE_REPS:-20}"
 d="$out/btc-$model"
 rm -rf "$d"
 mkdir -p "$d/node"
-dev=udp:127.0.0.1:21324
 cli_exe="$(dirname "$BITCOIND_EXE")/bitcoin-cli"
 cli() { "$cli_exe" -regtest -datadir="$d/node" -rpcwait -rpcwaittimeout=60 "$@"; }
 house() { cli -rpcwallet=house "$@"; }
@@ -13,8 +12,17 @@ miner() { cli -rpcwallet=miner "$@"; }
 jget() { "$py" -I -c 'import json,sys; v=json.load(sys.stdin)
 for k in sys.argv[1:]: v=v[int(k)] if k.lstrip("-").isdigit() else v[k]
 print(v if not isinstance(v,(dict,list)) else json.dumps(v))' "$@"; }
-hwi_auto() { "$hwi" --emulators -t trezor -d "$dev" --chain regtest "$@"; }
-hwi_ext() { "$py" -I "$here/hwi_external_press.py" --emulators -t trezor -d "$dev" --chain regtest "$@"; }
+if is_ledger "$model"; then
+  HWI_AUTO=("$hwi" --emulators -t ledger -d tcp:127.0.0.1:9999 --chain regtest)
+  HWI_EXT=("${HWI_AUTO[@]}")
+  auto_needs_presser=1
+else
+  HWI_AUTO=("$hwi" --emulators -t trezor -d udp:127.0.0.1:21324 --chain regtest)
+  HWI_EXT=("$py" -I "$here/hwi_external_press.py" --emulators -t trezor -d udp:127.0.0.1:21324 --chain regtest)
+  auto_needs_presser=0
+fi
+hwi_auto() { "${HWI_AUTO[@]}" "$@"; }
+hwi_ext() { "${HWI_EXT[@]}" "$@"; }
 summary() {
   cli decodepsbt "$1" | "$py" -I -c 'import json,sys; d=json.load(sys.stdin)
 ins=[f"{i[\"txid\"][:8]}:{i[\"vout\"]}" for i in d["tx"]["vin"]]
@@ -127,8 +135,9 @@ repl="$(cli sendrawtransaction "$FINAL_HEX")"
 cli generatetoaddress 1 "$maddr" >/dev/null
 echo "BUMP replacement $repl confirmations $(house gettransaction "$repl" | jget confirmations); original $(house gettransaction "$orig" | jget walletconflicts)"
 
-say "reliability: $reps x HWI signtx as shipped (HWI's own debuglink auto-press)"
+say "reliability: $reps x HWI signtx as shipped (HWI's own debuglink auto-press on Trezor; Speculos REST presses on Ledger)"
 pass=0; times=""
+[ "$auto_needs_presser" = 1 ] && presser_start "$model" "$d/screens-reliability-auto.jsonl"
 for i in $(seq 1 "$reps"); do
   p="$(fund 0.01 "$house_chg" 2)"
   t0="$(now_ms)"
@@ -139,6 +148,7 @@ for i in $(seq 1 "$reps"); do
     echo "RUN $i FAILED: $(tail -n 3 "$d/auto-$i.err")"
   fi
 done
+presser_stop
 echo "RELIABILITY hwi-auto $model passes $pass of $reps; ms:$times"
 
 say "reliability: $reps x HWI signtx with presses from a separate debuglink client (as a person would press)"
@@ -147,7 +157,7 @@ presser_start "$model" "$d/screens-reliability.jsonl"
 for i in $(seq 1 "$reps"); do
   p="$(fund 0.01 "$house_chg" 2)"
   t0="$(now_ms)"
-  if s="$(timeout 120 "$py" -I "$here/hwi_external_press.py" --emulators -t trezor -d "$dev" --chain regtest signtx "$p" 2>"$d/ext-$i.err")" \
+  if s="$(timeout 120 "${HWI_EXT[@]}" signtx "$p" 2>"$d/ext-$i.err")" \
     && h="$(cli finalizepsbt "$(echo "$s" | jget psbt)" | jget hex)" && [ "$(cli testmempoolaccept "[\"$h\"]" | jget 0 allowed)" = True ]; then
     pass=$((pass + 1)); times="$times $(( $(now_ms) - t0 ))"
   else

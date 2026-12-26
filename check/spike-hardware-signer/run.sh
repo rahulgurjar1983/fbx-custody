@@ -8,27 +8,49 @@ mkdir -p "$SPIKE_WORK"
 base="$(. "$here/pins.sh" && echo "$debian_image")"
 had_base=0
 docker image inspect "$base" >/dev/null 2>&1 && had_base=1
-echo "base image present before this run: $had_base"
+lbuilder="$(. "$here/pins.sh" && echo "$ledger_builder_image")"
+lspec="$(. "$here/pins.sh" && echo "$speculos_image")"
+had_builder=0
+docker image inspect "$lbuilder" >/dev/null 2>&1 && had_builder=1
+had_spec=0
+docker image inspect "$lspec" >/dev/null 2>&1 && had_spec=1
+echo "images present before this run: base $had_base, ledger builder $had_builder, speculos $had_spec"
+trezor_steps=()
+ledger_steps=()
+for s in "$@"; do
+  case "$s" in *:nanox | *:nanosp | *:flex | *:stax) ledger_steps+=("$s") ;; *) trezor_steps+=("$s") ;; esac
+done
+[ "${#ledger_steps[@]}" = 0 ] || export SPIKE_LEDGER=1
 t0="$(date +%s)"
 "$here/fetch.sh"
 echo "FETCH took $(( $(date +%s) - t0 )) s; download dir $(du -sh "$SPIKE_WORK/dl" | cut -f1), tools $(du -sh "$SPIKE_WORK/tools" | cut -f1), venv $(du -sh "$SPIKE_WORK/venv" | cut -f1), cache $(du -sh "$SPIKE_WORK/cache" | cut -f1)"
 . "$SPIKE_WORK/env.sh"
 name="fbx-h3-spike-$$"
 cleanup() {
-  docker rm -f "$name" >/dev/null 2>&1 || true
+  docker rm -f "$name" "$name-l" >/dev/null 2>&1 || true
   if [ "${SPIKE_KEEP_IMAGE:-0}" != 1 ]; then
     docker image rm "$SPIKE_IMAGE" >/dev/null 2>&1 || true
     [ "$had_base" = 1 ] || docker image rm "$base" >/dev/null 2>&1 || true
+    [ "$had_builder" = 1 ] || docker image rm "$lbuilder" >/dev/null 2>&1 || true
+    [ "$had_spec" = 1 ] || docker image rm "$lspec" >/dev/null 2>&1 || true
     echo "removed images: $(docker images --format '{{.Repository}}:{{.Tag}}' | grep -c fbx-h3-spike || true) fbx-h3-spike images left"
   fi
 }
 trap cleanup EXIT
 set +e
-docker run --rm --name "$name" --network none --user "$(id -u):$(id -g)" --cpus 4 --memory 4g \
-  -e SPIKE_WORK -e SPIKE_OUT -e SPIKE_REPS -e SPIKE_LONG_WAIT \
-  -v "$SPIKE_WORK:$SPIKE_WORK" -v "$repo:$repo:ro" -w "$repo" "$SPIKE_IMAGE" \
-  bash "$here/inside.sh" "$@"
-rc=$?
+rc=0
+if [ "${#trezor_steps[@]}" -gt 0 ]; then
+  docker run --rm --name "$name" --network none --user "$(id -u):$(id -g)" --cpus 4 --memory 4g \
+    -e SPIKE_WORK -e SPIKE_OUT -e SPIKE_REPS -e SPIKE_LONG_WAIT \
+    -v "$SPIKE_WORK:$SPIKE_WORK" -v "$repo:$repo:ro" -w "$repo" "$SPIKE_IMAGE" \
+    bash "$here/inside.sh" "${trezor_steps[@]}" || rc=1
+fi
+if [ "${#ledger_steps[@]}" -gt 0 ]; then
+  docker run --rm --name "$name-l" --network none --user "$(id -u):$(id -g)" --cpus 4 --memory 4g --entrypoint bash \
+    -e SPIKE_WORK -e SPIKE_OUT -e SPIKE_REPS -e SPECULOS_PY=python3 \
+    -v "$SPIKE_WORK:$SPIKE_WORK" -v "$repo:$repo:ro" -w "$repo" "$SPECULOS_IMAGE" \
+    "$here/inside.sh" "${ledger_steps[@]}" || rc=1
+fi
 set -e
 echo "RUN exit $rc, total $(( $(date +%s) - t0 )) s"
 exit "$rc"

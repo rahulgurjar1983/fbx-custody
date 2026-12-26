@@ -16,8 +16,28 @@ say() { echo "== $*"; }
 
 now_ms() { date +%s%3N; }
 
+is_ledger() { case "$1" in nanox | nanosp | flex | stax) return 0 ;; esac; return 1; }
+
+speculos_start() {
+  local model="$1" prof="$2" app="$3" t0
+  mkdir -p "$prof"
+  t0="$(now_ms)"
+  (cd "$prof" && exec "$SPECULOS_PY" -m speculos --model "$model" --display headless --api-port 5000 --apdu-port 9999 "$app" >>"$prof/speculos.log" 2>&1) &
+  EMU_PID=$!
+  for _ in $(seq 1 300); do
+    "$py" -I -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:5000/events", timeout=1)' 2>/dev/null && break
+    kill -0 "$EMU_PID" 2>/dev/null || { echo "speculos died: $(tail -n 20 "$prof/speculos.log")"; return 1; }
+    sleep 0.2
+  done
+  echo "EMULATOR speculos $model $(basename "$app") pid $EMU_PID API up in $(( $(now_ms) - t0 )) ms"
+}
+
 emu_start() {
   local model="$1" prof="$2" exe_var="SPIKE_EMU_$1"
+  if is_ledger "$model"; then
+    speculos_start "$model" "$prof" "${3:-$SPIKE_LEDGER_BTC_APP}"
+    return
+  fi
   mkdir -p "$prof"
   local t0
   t0="$(now_ms)"
@@ -38,6 +58,11 @@ emu_stop() {
 
 presser_start() {
   local model="$1" log="$2" mode="${3:-confirm}"
+  if is_ledger "$model"; then
+    "$py" -I "$here/ledger_presser.py" --log "$log" --mode "$mode" &
+    PRESSER_PID=$!
+    return
+  fi
   "$py" -I "$here/presser.py" --model "$model" --version "$trezor_fw_version" --log "$log" --mode "$mode" &
   PRESSER_PID=$!
 }
