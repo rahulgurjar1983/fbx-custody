@@ -71,22 +71,29 @@ for credit, reconciliation and recovery.
 
 | Boundary | What runs and what it reads |
 | --- | --- |
-| Daemon before authorization | Under the current lease, read the journal launch, rail state, request or command, verified position and current watch, including authorizations with no preparation. Serialize the admission and authorization per rail, including across retries. Reread watch after an uncertain writer reply before retrying. Refuse a second withdrawal while any attempt of the first is live (V20). Read the agreed finalized cut and enforce V5.3 and the fee headroom below. On BTC, select and check the house outpoints as described below. On Ethereum, read the house USDT balance, house ETH reserve and nonce from both providers, using the same cut for the balances. An unexplained nonce or disagreement stops planning. On BTC, a spend of a house or deposit output by a transaction the journal does not hold is an unexplained spend: check every such output on every planning pass and before the two-key resume, including a spender in the mempool or at any depth below finality. One stops planning and the feed on that rail and pages; the only exit is closing under 1zzh V17. This covers a restore that lost an attempt, including one already broadcast or under six confirmations, and the owner spending from the house in his own wallet while the journal is open, and it applies even when the spend conflicts with a live attempt's reserved inputs; the failure rule below applies only to an attempt the journal holds. A short house leaves the request waiting for liquidity and pages the agent. |
+| Daemon before authorization | Under the current lease, read the journal launch, rail state, request or command, verified position and current watch, including authorizations with no preparation. Serialize the admission and authorization per rail, including across retries. Reread watch after an uncertain writer reply before retrying. Refuse a second withdrawal while any attempt of the first is live (V20). Read the agreed finalized cut and enforce V5.3 and the fee headroom below. On BTC, spend every house output unspent at the finalized cut and check them as described below; there is no coin selection. On Ethereum, read the house USDT balance, house ETH reserve and nonce from both providers at the same finalized cut, using the house account's nonce at the finalized cut and never a pending or locally counted nonce. An unexplained nonce or disagreement stops planning; an unexplained nonce stops the rail and pages, with closing under 1zzh V17 as the only exit. On BTC, a spend of a house or deposit output by a transaction the journal does not hold is an unexplained spend: check every such output on every planning pass and before the two-key resume, including a spender in the mempool or at any depth below finality. One stops planning and the feed on that rail and pages; the only exit is closing under 1zzh V17. This covers a restore that lost an attempt, including one already broadcast or under six confirmations, and the owner spending from the house in his own wallet while the journal is open, and it applies even when the spend conflicts with a live attempt's reserved inputs; the failure rule below applies only to an attempt the journal holds. A short house leaves the request waiting for liquidity and pages the agent. |
 | Journal before the device | Build and decode the whole unsigned transaction before asking for `attempt_authorized`. Submit the complete BTC non-witness serialization in order, the fee, and the node-read value of each input, or the complete unsigned EIP-1559 transaction, house sender and maximum fee for USDT (V19.1, G6). Record the BTC txid fixed by those bytes. Read the authorization back and wait for a fresh verified run covering it in the current generation (V2.12, V10, V19). |
 | Laptop before the device | Read that journal authorization, the current live attempts and the verified position through the listener. Require the intended launch, current session and matching whole unsigned transaction. Independently fetch each Bitcoin prevout directly from the configured Bitcoin node host over an authenticated read-only path that bypasses the daemon. Trust that host for chain facts. Verify the parent txid, value and script and recompute the fee from the inputs and outputs. Compare with the journal and the PSBT. Require every input and every change output to pay the laptop's derived house script. For USDT check the complete type-2 envelope and require the derived house sender. Refuse a second live withdrawal on the rail; this read goes through the daemon, not independently of it, a known limit covered by reconciliation (S10a and S10b). Check the destination against the owner's laptop-local list (one per asset, written from his wallet, V11). The cancel exception uses the laptop's derived house address on either chain. |
 | Laptop and daemon after the device | Laptop finalizes Bitcoin locally and checks the result before it hands bytes to the daemon. The daemon independently decodes and checks those bytes against the journaled authorization, node-read values and its public keys before posting `withdrawal_prepared`. The verified-run gate checks that the preparation is covered. Recheck the current lease and rail immediately before preparation and broadcast, and broadcast only the exact journaled bytes. The laptop has no broadcast path (V10, V19 and 1zzh D4). |
 
-The writer's checks are the floor (V5.1, V10, V12.2). G2 is handled by the daemon's input
-selection, the laptop's independent check, and reconciliation of inputs and house balances.
+The writer's checks are the floor (V5.1, V10, V12.2). G2 is handled by the daemon's plan over
+every house output unspent at the cut, the laptop's independent check, and reconciliation of
+inputs and house balances.
 G3 is handled by the daemon's finalized house balance and reserve check before every
 authorization. The laptop verifies the signed terms and fee bounds. Only the V19.7 exception
 requires the laptop also to check finalized excess fee-coin balance and the evidence with both
 operator signatures. There is no writer-side balance field to substitute for these reads.
 
-**Bitcoin.** For a new send, first check every house and deposit output for an unknown spender at
-mempool and shallow depths; an unknown spender stops planning as above. Then find candidates in
-the watch-only wallet's `listunspent` view for the derived house and exclude live journal
-reservations only, never a spender the journal does not hold. For a bump
+**Bitcoin.** Every new send plan spends every house output unspent at the finalized cut it is
+planned at; there is no coin selection. For a new send, first check every house and deposit
+output for an unknown spender at mempool and shallow depths; an unknown spender stops planning
+as above. Then take every house output unspent at the agreed finalized cut from the watch-only
+wallet's `listunspent` view and spend all of them; V20 already refuses a new withdrawal while
+any attempt is live, so no live reservation is excluded. Because a lost attempt's inputs remain
+unspent at the later cut when it is not mined, the next plan shares an input with it and at most
+one can be mined. House funding that finalizes between two plans makes the later plan a superset,
+and the shared input remains because the earlier plan's inputs are still unspent at the later
+cut. A replacement (fee bump) spends the same inputs as the attempt it replaces. For a bump
 or cancel, recover the original candidates from the journaled outpoint reservations and query
 Core's chain-only UTXO view (`gettxout` with `include_mempool=false`), as in
 `crates/fbx-custody-node/src/write.rs:1441-1457`, `:1469-1477`. The original can still be in
@@ -94,7 +101,8 @@ Core's mempool. Check mempool spenders separately and allow conflicts only with 
 being replaced. An input already spent on chain is unavailable. In both cases check the
 parent, value, house script and canonical inclusion at or before the agreed finalized cut.
 Recheck the cut and V12 conflicts before authorizing.
-Build the unsigned transaction and PSBT with exactly the selected inputs. Keep hot-wallet funding
+Build the unsigned transaction and PSBT with exactly the plan's inputs. A send still pays the
+destination its amount and change to the house's fixed index-0 address. Keep hot-wallet funding
 and signing exclusive to the test service. The PSBT carries the authorized transaction and the
 checked parents and house key origins from the public derivation. Check version, lock time,
 sequences, exact input and output order, empty scriptSigs, and `SIGHASH_ALL` as in V19.1 and
@@ -104,7 +112,10 @@ the checked prevout, require strict DER and low S, then compare the stripped sig
 txid with the journaled unsigned transaction. Refuse wrong, extra or reordered outputs and
 fees outside V5 and V12. Core's signing and finalizing RPCs are outside the manual path.
 
-**Ethereum.** Use the pinned network and contract. Compare chain id, nonce, both gas prices,
+**Ethereum.** Every USDT and ETH payment uses the house account's nonce at the finalized cut,
+never a pending or locally counted nonce; a lost attempt at that nonce makes the next plan reuse
+it, so at most one can be mined, and a mined lost attempt leaves an unexplained nonce that stops
+the rail and pages. Use the pinned network and contract. Compare chain id, nonce, both gas prices,
 gas limit, recipient, value, calldata and empty access list. Require the V10.2 send or cancel
 shape and recover the derived house sender from the signature. Check the effective fee bound
 with checked arithmetic. Use the actual receipt gas for outcomes, including failed
@@ -114,9 +125,13 @@ executions. The gas rail supplies the fee coin only.
 rounded down in integer units (USDT `maxFeePerGas` at most `floor(4/5 F)`, 1zzh D3; BTC at most
 4,000 sat of the 5,000 sat launch cap from `FBX_BITCOIN_FEE_CAP`,
 `crates/fbx-custody-service/src/lib.rs:340`); exactly the ceiling is allowed and one unit above is
-refused. On Bitcoin the daemon also computes one bump and one cancel from the plan's actual inputs
-and size (no input bound today, `crates/fbx-custody-node/src/write.rs:850-887`) and refuses a send
-if either would pass the cap. With N inputs to a P2TR destination a send is 68N + 85 vB, a cancel
+refused. The setting is required and accepts any whole number above 0
+(`specs/003a-3-custody-service.md:68`); the 5,000 sat launch value is proposed and owner-decided,
+not fixed in the repository. On Bitcoin the daemon also computes one bump and one cancel from the
+plan's actual inputs and size (no input bound today, `crates/fbx-custody-node/src/write.rs:850-887`)
+and refuses a send if either would pass the cap. Because a plan spends every house output unspent
+at the cut and drops none, N is that count and cannot be reduced to fit. With N inputs to a P2TR
+destination a send is 68N + 85 vB, a cancel
 68N + 42 vB and the code's bump model 68N + 73 vB (it adds one 31-byte output; its 3 sat/vB fee
 still passes the 1 sat/vB BIP 125 minimum for a P2TR output); at `FEE_RATE` 2 the send pays about twice
 its size, a cancel charges the replaced fees' sum plus 3 × its size (`write.rs:1176-1193`,
@@ -125,30 +140,33 @@ non-final, non-dead attempt, so a cancel after a bump sums both fees. At this ra
 binds before the 80 percent ceiling, which a fixed-rate plan cannot reach: a send paying 4,000 sat
 is about 2,000 vB (28 inputs) and its cancel about 9,800 sat, so it is refused, and at the launch
 cap the model's largest plan is 13 inputs (send 1,938, cancel 4,716, bump 4,809 sat; 14 inputs give
-cancel 5,056 and bump 5,149). A bump is authorized only when the cancel that would replace it and
+cancel 5,056 and bump 5,149), so a house with 14 or more unspent outputs at the cut gives a plan
+refused at the cap. A bump is authorized only when the cancel that would replace it and
 every live attempt it replaces stays at or under the cap. A later cancel after a bump adds the bump
 at 3 sat/vB of its size (`write.rs:1123-1129`) and sums both attempts: at 13 inputs 1,938 + 4,809
 + 3 × 926 = 9,525 sat, over the cap, and it fits only up to 6 inputs (680N + 685 sat; 7 inputs
-give 5,445), so at the launch cap and `FEE_RATE` 2 a bump above 6 inputs is refused. On Ethereum a
+give 5,445), so at the launch cap and `FEE_RATE` 2 a bump above 6 inputs is refused and a house
+with 7 or more unspent outputs at the cut gives a plan that cannot be bumped. On Ethereum a
 bump is authorized only with max fee and priority fee at or under `floor(F/1.1)`, so its later
 cancel's 10 percent rise still fits at or under F; a bump above that is refused. The replacement or
 cancel must also meet the relay rules: on Ethereum a 10 percent rise in both max fee and priority
 fee (geth's default, an assumption to prove in the rehearsal because this repository does not pin
 it; 0.8 F → 0.88 F → 0.968 F ≤ F); on Bitcoin BIP 125's replaced fee plus 1 sat/vB of the new size
 (`write.rs:975-985`; spec 3a-3 line 1088; the node's incremental relay fee, default 1 sat/vB, is
-configurable and an assumption to prove in the rehearsal). A send or bump authorized under these
-bounds has room for its replacement or cancel within the cap; if a stall still needs a fee above
-the cap, the only exit is the V19.7 higher-fee cancel exception (whole cancel fee checked against
-excess above the reserve at the finalized cut, both operator signatures), and otherwise the rail
-stays paused and pages. The bounds use the plan's actual fee and sizes, so they carry over when
-the planner moves to market fee rates; the 13-input and 6-input figures are the fixed-rate cases
-at the launch cap.
+configurable and an assumption to prove in the rehearsal). A send authorized under these bounds
+has room for its cancel within the cap, and a bump has room for its later cancel when authorized;
+if a stall still needs a fee above the cap, the only exit is the V19.7 higher-fee cancel exception
+(whole cancel fee checked against excess above the reserve at the finalized cut, both operator
+signatures), and otherwise the rail stays paused and pages. The bounds use the plan's actual fee
+and sizes, so they carry over when the planner moves to market fee rates; the 13-input and
+6-input figures are the counts of unspent house outputs at the launch cap and `FEE_RATE` 2.
 
 **Manual replacement.** Both daemon and laptop enforce V11 and V12. A command from the owner
 is required. Fence a Bitcoin replacement with overlapping inputs for every earlier
-authorization under V12.2. An ordinary Ethereum replacement uses the house nonce shared by
-every live attempt of that withdrawal. Apply the reopening rule below for multiple live
-nonces. For the expired unprepared cancel, use V19.4's same reserved resource and V12.2's
+authorization under V12.2; a bump spends the same inputs as the attempt it replaces and a cancel
+the inputs of the live attempts. An ordinary Ethereum replacement uses the house nonce at the
+finalized cut shared by every live attempt of that withdrawal. Apply the reopening rule below for
+multiple live nonces. For the expired unprepared cancel, use V19.4's same reserved resource and V12.2's
 evidence and expiry exception. Bitcoin cancel outputs all pay the derived house. Ethereum
 cancel is the zero-value, empty-data house self-send. Watch all attempts and keep the hold
 until finalized evidence decides the
@@ -157,10 +175,16 @@ above the reserve at the finalized cut. Refuse one wei or one sat short. There i
 replacement or extra closing reserve.
 
 **One payment resource and Ethereum reopening.** A withdrawal has exactly one payment nonce on
-USDT or one set of inputs on BTC for its whole life. A finalized reverted USDT send, or a finalized
-conflicting spend the journal holds that does not pay the withdrawal, fails that withdrawal and
-returns its hold; the owner then makes a new withdrawal request, which gets its own authorization
-and nonce. A finalized paying send or bump completes the withdrawal as today
+USDT and ETH or one set of inputs on BTC for its whole life. On BTC that set is every house output
+unspent at the finalized cut when the send is planned; a bump spends the same inputs and a cancel
+the inputs of the live attempts. On USDT and ETH the nonce is the house account's nonce at the
+finalized cut, never a pending or locally counted nonce. The one-live-withdrawal-per-rail rule
+(V20) still refuses a second live withdrawal before planning; with these rules a second plan would
+also share an input or nonce with the live attempt, so at most one could be mined. A finalized
+reverted USDT send, or a finalized conflicting spend the journal holds that does not pay the
+withdrawal, fails that withdrawal and returns its hold; the owner then makes a new withdrawal
+request, which gets its own authorization and the house nonce at the finalized cut. A finalized
+paying send or bump completes the withdrawal as today
 (`crates/fbx-custody-service/src/pass.rs:1191-1200`), including when replaying an earlier
 send-and-bump journal. A spend of a house or deposit output by a transaction the journal does not
 hold is an unexplained spend and takes the rail-stop route above, whether in the mempool, at a
@@ -176,7 +200,8 @@ owner and record it in V11/V12 and V19.4 before implementing Ethereum replacemen
 V19.4 is being amended to the same words in exchange slice s1r6.
 
 For a restored or reopened withdrawal with multiple live nonces, keep the rail paused and
-admit only owner-commanded house cancels, one per live nonce, in ascending nonce order.
+admit only owner-commanded house cancels, one per live nonce, in ascending nonce order, each at
+the house account's nonce at the finalized cut.
 Each conflicts with every live attempt at its nonce. Finalize or account for the current
 nonce before proceeding to the next, following 1zs section 2.4 and 1zzc sections 4–5. This is
 the cancel-only exception to V11.5 and V12.2 that the amendment must state. Keep watching
@@ -263,21 +288,29 @@ may be reused from the service, but money-path decisions use these gates.
 **Restore.** Follow V14's backup and pause order. Rebuild the address inventory from the
 journal, watched descriptor ranges and both Ethereum indexes at the cut, with history since
 launch. Rebuild attempt state from authorizations, preparations and finalized spend/nonce
-evidence. Use a fresh laptop client and lease on the daemon. Before the two-key resume, the
-daemon proves the restored snapshot is the newest backup in V14's backup sequence; a check that
-cannot prove it refuses resume, leaves the rail paused and pages, and the operator restores the
-newest backup or closes under V17. The node's local mempool cannot stand in for that proof: a
-replacement node starts with an empty mempool and peers do not resend what they already hold. The
-check still reads every house and deposit output for a transaction the journal does not hold at
-mempool and shallow depths as well as finalized; one stops the rail and pages, with closing under
-V17 as the only exit. A lagging backup that lost a broadcast attempt shows as such an unexplained
-spend even while the attempt is only in the mempool or under six confirmations, and the restored
-journal shows its withdrawal open with no attempt. The same applies when the owner spends from the
-house in his own wallet while the journal is open. Reconcile at the same position and cut, after
-the checks pass and before the two-key resume. Exercise the four V19.6 crash
-boundaries on both chains, including expiry before the first device call and a second crash after
-authorizing the recovery cancel but before signing it. The recovery device signs from the seed
-and passphrase in the rehearsal. See gates 11 and 12 and the V19 row of 1zzh section 5.
+evidence. Use a fresh laptop client and lease on the daemon. Do not rely on backup newness: the
+exchange restores PostgreSQL from pgBackRest with continuous WAL (exchange plan 1zp,
+`archive_timeout=60`), so even the newest backup can lose the last unarchived stretch of the
+journal, including an authorization already signed and broadcast. Instead the planning rules make
+a lost attempt harmless by construction: on Bitcoin every new send plan spends every house output
+unspent at the finalized cut it is planned at, so a lost attempt shares an input with every later
+plan and at most one can be mined; a bump spends the same inputs, and house funding that finalizes
+between two plans makes the later plan a superset while the earlier inputs remain unspent at the
+later cut. On USDT and ETH every payment uses the house account's nonce at the finalized cut,
+never a pending or locally counted nonce, so a lost attempt's nonce is reused and at most one can
+be mined. Before the two-key resume, read every house and deposit output for a transaction the
+journal does not hold at mempool and shallow depths as well as finalized; one stops the rail and
+pages, with closing under V17 as the only exit. A lagging backup that lost a broadcast attempt
+shows as such an unexplained spend even while the attempt is only in the mempool or under six
+confirmations, and the restored journal shows its withdrawal open with no attempt; when the lost
+attempt is mined the rail stops on both chains, and with an empty mempool on a replacement node the
+next plan conflicts with it on Bitcoin or reuses its nonce on Ethereum, so only one can be mined.
+The same applies when the owner spends from the house in his own wallet while the journal is open.
+Reconcile at the same position and cut, after the checks pass and before the two-key resume.
+Exercise the four V19.6 crash boundaries on both chains, including expiry before the first device
+call and a second crash after authorizing the recovery cancel but before signing it. The recovery
+device signs from the seed and passphrase in the rehearsal. See gates 11 and 12 and the V19 row
+of 1zzh section 5.
 
 ### D9 to D12 and D16. Chain evidence and the listener
 
@@ -382,7 +415,9 @@ once it has been fixed. A restore from a snapshot older than the fence, or taken
 and W, rebuilds the admitted set from the writer's durable record (the recorded fence position and
 admitted set in the closing control) rather than the snapshot alone.
 An unavailable or unverified control, or a journal that cannot verify
-the fixed W and its inventory, leaves closing waiting with obligation writes and sends blocked.
+the fixed W and its inventory, leaves closing waiting with obligation writes and sends blocked;
+that wait ends by the owner's signed acknowledgement listing each open item, the same exit
+1zzh V17.2 closing gives.
 Complete V17.4 by making the journal volume read-only and listing the launch hash as closed
 in the runbook. The owner's later Suite use follows V17.5 and V21.3. G4 needs no custody or
 journal machinery.
@@ -413,7 +448,7 @@ real-funding approval stay with plan S14 and S15.
 | --- | --- |
 | S1b, launch | V18's approved profile, launch renderer and check. Offline or test-chain-only work can start against today's exchange. No money launch until S1b. |
 | S1c, signing recovery | G6 and V19.2. Need the complete body on authorization and watch, including node-read Bitcoin values and fees, a journal timestamp for each authorization, and all live attempts before preparation. Watch also needs each unprepared send or bump's persisted writer high-water time, tied to its journal position and generation (1zs section 2.4; checkout `ledgers.rs:1987-1999`, `:4177-4193`). Use verified replay to supply it if the exchange read does not. The reconciliation record, written by the exchange writer on every pass that reaches it including while a rail is paused, persists the writer's time for expiry (today `Written` carries only position and first; `crates/fbx-custody-service/src/lib.rs:819-824`). Require the writer and replay to check the new body and the same transaction at preparation, including V19.1's BTC shape. Pin that release before integrating a signing session. |
-| Ethereum reopening and V19.4 | Agreement with the exchange owner recorded in V11/V12 and V19.4 before implementing Ethereum replacement and reopening. V19.4 is amended to one payment nonce (USDT) or one set of inputs (BTC) for the withdrawal's whole life, with a finalized revert or a journal-held conflicting spend that does not pay the withdrawal failing it and returning its hold, and a new request getting its own authorization and nonce (exchange slice s1r6); a conflicting spend or nonce the journal does not hold is unexplained and stops planning on that rail. The watch or verified replay must supply the full nonce history and every live attempt, including revived attempts. Prove the reopened execution and resolution, cancel, and existing outcome routes on the pinned exchange (1c:186, 1zzc sections 4–5). The mixed-payment case uses V17 manual closing until the exchange proves it can book both outcomes. |
+| Ethereum reopening and V19.4 | Agreement with the exchange owner recorded in V11/V12 and V19.4 before implementing Ethereum replacement and reopening. V19.4 is amended to one payment nonce (USDT and ETH, the house account's nonce at the finalized cut, never a pending or locally counted nonce) or one set of inputs (BTC, every house output unspent at the finalized cut when the send is planned) for the withdrawal's whole life, with a finalized revert or a journal-held conflicting spend that does not pay the withdrawal failing it and returning its hold, and a new request getting its own authorization and the finalized-cut nonce (exchange slice s1r6); a conflicting spend or nonce the journal does not hold is unexplained and stops planning on that rail. The watch or verified replay must supply the full nonce history and every live attempt, including revived attempts. Prove the reopened execution and resolution, cancel, and existing outcome routes on the pinned exchange (1c:186, 1zzc sections 4–5). The mixed-payment case uses V17 manual closing until the exchange proves it can book both outcomes. |
 | Journal and address reads (old H10) | Need explicit manual rehearsal classification and journaled house/deposit bindings with account and position. Today's journal and watch response shapes are in section 1. Keep the legacy guard from section 2 before this change lands. Prove `a_four_key_rehearsal_launch_is_refused` against the kept writer, the rehearsal twin of checkout `crates/fbx-server/src/ledgers/tests/deposit_day.rs:641`. Refuse missing data on the money path. |
 | Operator binding check (old H11) | Require the operator tool to check the fixed paths using independently imported ceremony xpubs before the two-key binding is signed. The existing signed routes are in section 1. Offline derivation can start before that tool. |
 | Verified-run and outcomes | Plan section 4 assigns the host verifier to S3. Use the existing listener gate in fixture work. Pin a release exposing the recovery calls before testing R1x, and account for V2.8 and V12.7 before funding (S12, issues #518 and #521). |
@@ -454,20 +489,20 @@ and the emulator for signing. Physical display evidence remains a separate owner
 | S6a (A), daemon lease and laptop session transport | S5c, S6-18, S6a0 | Today for transport and lease. Explicit V18 profile and journal read for money launch in S6f1 | `q/18:manual/src/main.rs:40`, `q/18:manual/src/session.rs:40`, `q/18:manual/Cargo.toml:15-23`, `node/Cargo.toml:12-16`, `service/Cargo.toml:12-22`, `service/src/lib.rs:2354,2556`, `service/src/main.rs:25,85`, `service/tests/pilot_wallet.rs:343`, `check/test_hooks.py:12`; new `manual/src/daemon.rs` | `a_lost_lease_discards_a_laptops_reply`, `a_blocked_device_cannot_keep_a_dead_monitor_alive`, `the_money_release_cannot_open_or_sign_with_the_hot_wallet` |
 | S6b (A), public BTC wallet and bindings | S5b, S6a for binding | Today for import; journal/address read and operator check for binding | `node/src/lib.rs:603,621,637,874`, `node/src/write.rs:1733`, `service/src/lib.rs:1586`, `service/tests/deposits.rs:267`; new `node/src/watch_only.rs` | `the_backend_refuses_a_wallet_with_private_keys`, `a_wrong_wallet_network_descriptor_origin_or_range_is_refused_before_work`, `restore_derives_the_same_two_bitcoin_addresses`, `a_binding_waits_for_the_verified_run` |
 | S6c (A), six-confirmation BTC feed and house receipts | S6b | Today for chain proof and current credit/cursor route; binding read for money integration | `node/src/lib.rs:1027,1112`, `service/src/pass.rs:1002`, `service/tests/deposits.rs:351,403` | `a_bitcoin_credit_waits_for_six_confirmations_and_an_agreeing_explorer`, `a_final_bitcoin_house_receipt_is_house_funded`, `an_unexplained_bitcoin_spend_stops_the_feed_and_pages` |
-| S6d (A), BTC liquidity and unsigned plan | S6b, S6c | Today for planner; S1c at the authorization boundary in S6f1 | `node/src/write.rs:434-439,804-813,850-887,912`, `node/tests/plan.rs:85,185`; new `node/src/write/house_plan.rs` | `a_bitcoin_plan_is_built_from_a_funded_watch_only_wallet`, `a_deposit_output_cannot_fund_a_withdrawal`, `a_bitcoin_plan_waits_until_the_house_covers_amount_and_fee_at_the_cut`, `an_unexplained_bitcoin_spend_stops_planning`, `an_unexplained_bitcoin_mempool_spend_stops_planning`, `an_unexplained_bitcoin_one_confirmation_spend_stops_planning` |
+| S6d (A), BTC liquidity and unsigned plan | S6b, S6c | Today for planner; S1c at the authorization boundary in S6f1 | `node/src/write.rs:434-439,804-813,850-887,912`, `node/tests/plan.rs:85,185`; new `node/src/write/house_plan.rs` | `a_bitcoin_plan_is_built_from_a_funded_watch_only_wallet`, `a_bitcoin_plan_spends_every_house_output_unspent_at_the_cut`, `a_later_bitcoin_plan_after_house_funding_is_a_superset`, `a_deposit_output_cannot_fund_a_withdrawal`, `a_bitcoin_plan_waits_until_the_house_covers_amount_and_fee_at_the_cut`, `an_unexplained_bitcoin_spend_stops_planning`, `an_unexplained_bitcoin_mempool_spend_stops_planning`, `an_unexplained_bitcoin_one_confirmation_spend_stops_planning` |
 | S6e0 (A), pin the emulator and run its proof in CI | S6-18, H3 spike | Today | Bring the Trezor pins and setup into CI from `q/h3-device-spike:check/spike-hardware-signer/pins.sh:1-12`, `q/h3-device-spike:check/spike-hardware-signer/run.sh:35-45` and its hash-locked requirements. Wire the probe and the downstream device test run at `.github/workflows/ci.yml:77-104` | `the_pinned_trezor_emulator_reports_the_expected_model`, `a_missing_emulator_fails_the_device_gate` |
 | S6e1 (A), laptop authenticated read-only path to the Bitcoin node | S6a, S6b | Today | `q/18:manual/src/session.rs:40`, `q/18:manual/Cargo.toml:15-23`; new `manual/src/node.rs` and `manual/tests/node_path.rs` | `the_laptop_reads_bitcoin_prevouts_from_the_node_without_the_daemon`, `the_laptop_refuses_a_node_path_that_is_not_authenticated_read_only` |
 | S6e (A), laptop BTC check and HWI | S6d, S6e0, S6e1 | Today for emulator and transaction checks | `node/src/write.rs:318,912`, `node/src/lib.rs:527`, `q/18:manual/src/session.rs:40`, `q/18:manual/Cargo.toml:15-23`; new `manual/src/laptop.rs`, `manual/src/laptop/hwi.rs` and `manual/tests/device.rs` | `a_forged_psbt_prevout_is_refused` (daemon offers matching forged data and the node supplies the real prevout), `the_laptop_refuses_bitcoin_tampering_and_an_unlisted_destination`, `the_client_refuses_a_host_passphrase`, `hwi_returns_the_exact_transaction_and_shows_the_payment` |
 | S6f0 (A), refuse sweep and top-up on a money journal | S6a | Manual journal read (old H10) | `service/src/lib.rs:1626,2556`, `service/src/pass.rs:2324`, `node/src/write.rs:1672`, `q/18:manual/src/session.rs:40`; new `manual/tests/money_withdrawals.rs` | `a_sweep_or_top_up_on_the_money_journal_is_refused_by_the_daemon` (submit both legacy requests on an open money journal and assert rejection before any write or device call) |
-| S6f1 (A), BTC authorization before the device | S6a, S6d, S6e, S6f0 | S1c and manual journal read; S1b for money profile proof | `service/src/lib.rs:1626,2556`, `service/src/pass.rs:2324`, `q/18:manual/src/session.rs:40`; `manual/tests/money_withdrawals.rs` from S6f0 | `the_device_waits_for_the_complete_verified_authorization`, `a_bitcoin_send_over_eighty_percent_of_the_cap_is_not_authorized` (the fee check allows 4,000 sat and refuses 4,001; a plan at the largest size whose bump and cancel fit the cap is authorized and the next input is refused — 13 inputs at the launch cap and `FEE_RATE` 2; also refuse a plan whose bump or cancel would pass the cap), `a_bitcoin_withdrawal_cannot_authorize_a_second_set_of_inputs` (one set of inputs for the withdrawal's whole life) |
+| S6f1 (A), BTC authorization before the device | S6a, S6d, S6e, S6f0 | S1c and manual journal read; S1b for money profile proof | `service/src/lib.rs:1626,2556`, `service/src/pass.rs:2324`, `q/18:manual/src/session.rs:40`; `manual/tests/money_withdrawals.rs` from S6f0 | `the_device_waits_for_the_complete_verified_authorization`, `a_bitcoin_send_over_eighty_percent_of_the_cap_is_not_authorized` (the 4,000/4,001 sat fee check is a control for the 80 percent ceiling arithmetic; a house with 13 unspent outputs — the largest plan whose bump and cancel fit the cap at the launch cap and `FEE_RATE` 2 — is authorized, and a house with 14 unspent outputs is refused; also refuse a plan whose bump or cancel would pass the cap), `a_bitcoin_withdrawal_cannot_authorize_a_second_set_of_inputs` (one set of inputs for the withdrawal's whole life) |
 | S6f2 (A), BTC preparation and broadcast gate | S6f1 | S1c and manual journal read; S1b for money profile proof | `node/src/write.rs:1672`, `service/src/pass.rs:2324`, `q/18:manual/src/session.rs:40`; `manual/tests/money_withdrawals.rs` from S6f1 | `broadcast_waits_for_the_verified_preparation` |
 | S6f3 (A), one live BTC withdrawal and no duplicate from two daemons | S6f2 | S1c and manual journal read; S1b for money profile proof | `service/src/lib.rs:1626,2556`, `service/src/pass.rs:2324`, `q/18:manual/src/session.rs:40`; `manual/tests/money_withdrawals.rs` from S6f1 | `a_second_live_bitcoin_withdrawal_is_refused_on_both_sides`, `two_daemons_cannot_duplicate_a_bitcoin_withdrawal` |
 | S7a (A), Ethereum xpub and fixed bindings | S5b, S6a for binding | Today for public import; journal/address read and operator check for binding | `ethereum/src/lib.rs:324,363`, `ethereum/Cargo.toml:12`, `ethereum/tests/derivation_uses_supplied_index.rs:6`, `service/src/lib.rs:1586`, `Cargo.lock` | `the_ethereum_listener_derives_only_the_two_ceremony_addresses`, `the_money_release_links_no_mnemonic_parser`, `only_usdt_binds_the_ethereum_deposit` |
 | S7b (A), pinned paired reads | S5b | Today; network/contract pins follow V18 for money | `ethereum/src/providers.rs:101,191,229,330,362`, `ethereum/tests/providers.rs:67` | `two_agreeing_providers_on_the_wrong_chain_are_refused`, `the_finalized_cut_requires_both_sources`, `every_genesis_pin_matches_its_independent_source` |
 | S7c (A), finalized Ethereum deposit feed and house funding | S7a, S7b, S9a | Today for feed integration with credit/cursor; binding read for money | `ethereum/src/providers.rs:177,330`, `service/src/pass.rs:1002`, `service/tests/deposits.rs:403`; new `ethereum/src/deposits.rs` | `a_usdt_credit_waits_for_finality_and_receipt_evidence`, `house_usdt_and_direct_eth_funding_are_house_receipts`, `a_lost_cursor_reply_does_not_duplicate_a_credit`, `differing_deposit_logs_from_the_two_providers_pause` |
-| S8a (A), unsigned USDT plan and gas reserve | S5b, S7a, S7b | Today for codec and planner | `ethereum/src/lib.rs:174,283`, `ethereum/Cargo.toml:12`, `Cargo.lock`; new `ethereum/src/transaction.rs` and `ethereum/src/house_plan.rs` | `type_two_bytes_match_anvils_decoder`, `usdt_waits_until_the_finalized_house_covers_tokens_and_gas_reserve` |
+| S8a (A), unsigned USDT plan and gas reserve | S5b, S7a, S7b | Today for codec and planner | `ethereum/src/lib.rs:174,283`, `ethereum/Cargo.toml:12`, `Cargo.lock`; new `ethereum/src/transaction.rs` and `ethereum/src/house_plan.rs` | `type_two_bytes_match_anvils_decoder`, `usdt_waits_until_the_finalized_house_covers_tokens_and_gas_reserve`, `an_ethereum_plan_uses_the_house_nonce_at_the_finalized_cut` (never a pending or locally counted nonce) |
 | S8b (A), laptop USDT check and device client | S8a, S6e | Today for emulator and signature checks | New `manual/src/laptop/trezor.rs` alongside `q/18:manual/src/session.rs:40`, `manual/tests/device.rs` from S6e and S8a's codec | `the_laptop_refuses_tampered_usdt_fields_or_a_wrong_sender`, `the_emulator_shows_the_usdt_recipient_amount_and_fee`, plus `the_client_refuses_a_host_passphrase` through the USDT entry point |
-| S8c (A), USDT authorization, preparation and broadcast with one payment nonce | S6f3, S7c, S8b | S1c (watch carrying the withdrawal's full attempt history, including dead attempts) and S1b for mainnet | `q/18:manual/src/session.rs:40`, `service/src/lib.rs:1626,2556`, `ethereum/src/providers.rs:177`; `manual/tests/money_withdrawals.rs` from S6f1 | `a_usdt_send_broadcasts_only_the_backed_up_bytes`, `a_usdt_withdrawal_with_declared_dead_attempts_cannot_authorize_or_sign_at_a_fresh_nonce` (one payment nonce for the withdrawal's whole life: refuse from the full authorization history including attempts declared dead by conflict or operator resolution; a new request has its own authorization and nonce; the finalized-revert failure and hold return are proved in S9f), `a_usdt_send_over_eighty_percent_of_max_fee_is_not_authorized` (at `floor(4/5 F)` authorized, one wei above refused), `two_daemons_cannot_duplicate_a_usdt_withdrawal`, `the_laptop_refuses_a_second_live_usdt_withdrawal` |
+| S8c (A), USDT authorization, preparation and broadcast with one payment nonce | S6f3, S7c, S8b | S1c (watch carrying the withdrawal's full attempt history, including dead attempts) and S1b for mainnet | `q/18:manual/src/session.rs:40`, `service/src/lib.rs:1626,2556`, `ethereum/src/providers.rs:177`; `manual/tests/money_withdrawals.rs` from S6f1 | `a_usdt_send_broadcasts_only_the_backed_up_bytes`, `a_usdt_withdrawal_with_declared_dead_attempts_cannot_authorize_or_sign_at_a_fresh_nonce` (one payment nonce for the withdrawal's whole life, the house nonce at the finalized cut: refuse a pending or locally counted or fresh nonce from the full authorization history including attempts declared dead by conflict or operator resolution; a new request has its own authorization and the house nonce at the finalized cut; the finalized-revert failure and hold return are proved in S9f), `a_usdt_send_over_eighty_percent_of_max_fee_is_not_authorized` (at `floor(4/5 F)` authorized, one wei above refused), `two_daemons_cannot_duplicate_a_usdt_withdrawal`, `the_laptop_refuses_a_second_live_usdt_withdrawal` |
 | S9a (A), receipt evidence shared by feed and outcomes | S7b, H4 fixture | Today | `ethereum/src/providers.rs:177,330`, `ethereum/src/lib.rs:292`, `q/h4-token:contracts/UsdtShapedToken.sol:12,58,121`; new `ethereum/src/receipt_evidence.rs` and `ethereum/tests/receipt_evidence.rs` | `both_receipts_and_block_balances_must_agree`, `fee_paused_and_unexplained_balance_changes_cannot_count` |
 | S9b (A), counted ancestry and pause | S6c, S7c | Checkout watch, cursors and rail pause; S1c and a positioned view where needed for complete outcome ancestry | `service/src/lib.rs:1626,1959`, `service/src/pass.rs:835,1002`, `ethereum/src/providers.rs:341`, `service/tests/deposits.rs:519` | `a_changed_counted_hash_pauses_without_reversal`, `a_provider_failure_pauses_and_leaves_the_cursor` |
 | S9c (A), BTC manual replacement and expiry cancel | S6f2, S6f3 | S1c for live unsigned terms and time | `node/src/write.rs:1425,1445,1469,1474,1769`, `node/tests/plan.rs:260,322`, `q/18:manual/src/session.rs:40`; new `manual/src/replacement.rs` and `manual/tests/replacement.rs` | `a_bitcoin_replacement_conflicts_with_every_live_attempt`, `a_replacement_waits_for_the_original_in_the_verified_run`, `both_attempts_are_watched_until_one_is_final`, `two_replacements_race_exactly_one_finalizes_and_the_others_are_fenced`, `a_cancel_to_the_laptop_derived_house_address_is_accepted`, `an_expired_unprepared_bitcoin_attempt_is_fenced_by_a_final_house_cancel`, `a_bitcoin_bump_and_a_house_cancel_each_replace_an_original_in_cores_mempool` (separate runs, prove the original is present before planning and relaying, and the replacement displaces it and reaches finality), `a_higher_fee_cancel_one_sat_over_excess_is_refused` (the V19.7 exception: exact excess allowed; one sat short, above the cap ceiling and missing second signature refused), `a_bitcoin_bump_whose_later_cancel_would_pass_the_cap_is_refused` (a bump at 7 or more inputs would leave its cancel above the 5,000 sat cap and is refused; at 6 inputs the cancel after the bump is 4,765 sat and the bump is authorized) |
@@ -484,7 +519,7 @@ and the emulator for signing. Physical display evidence remains a separate owner
 | S10b (A), USDT and gas at the same cut | S10a, S9f | Positioned reconciliation view, with the current reconciliation entries for actual gas (1zzh V13) | `service/src/lib.rs:2098,2168`, `service/src/pass.rs:667`, `ethereum/src/providers.rs:330`, `service/tests/reconciliation.rs:261` | `unrecorded_final_gas_counts_once_at_the_token_cut`, `a_usdt_or_gas_difference_pauses_and_pages`, `a_busy_rail_with_two_live_withdrawals_is_detected` |
 | S10c (A), manual reversal and resume checks | S9b | Existing remove, reopen and two-key resume routes; verify mainnet behavior at the integration gate (1zzh section 7) | `service/src/lib.rs:2010`, `service/src/pass.rs:835`, `service/tests/deposits.rs:519`; new `manual/src/reversal.rs` and `manual/tests/reversal.rs` | `a_still_canonical_credit_or_one_signature_cannot_reverse`, `a_lost_completion_restores_the_hold`, `a_clean_cut_and_two_keys_are_required_to_resume` |
 | S10d (A), priced funding stop | — | Checkout funding stop, rail state and BTC reference price routes; S2 owns launch preflight | `service/src/lib.rs:2168`, `service/src/pass.rs:334`; new `manual/src/funding_stop.rs` and `manual/tests/funding_stop.rs` | `unpriced_or_over_stop_holdings_stop_funding`, `only_fresh_prices_below_the_resume_threshold_clear_the_funding_stop` |
-| S10e (A), restore inventory and closing evidence | S10b, S10c; S9e1 to S9e5 and S9f for attempts | Positioned view, S1b, S1c; existing closing route plus G7 runbook control | `service/src/pass.rs:474`, `service/tests/recovery.rs:347`, `q/18:manual/src/main.rs:40`; new `manual/src/closing.rs` and `manual/tests/closing.rs` | `restore_accounts_for_every_exposed_address_and_live_attempt` (including blocking resume on an unknown house or deposit spend in the mempool or at one confirmation, and refusing resume from a stale snapshot on a replacement node with an empty mempool), `closing_waits_for_both_cuts_and_lists_acknowledged_items` |
+| S10e (A), restore inventory and closing evidence | S10b, S10c; S9e1 to S9e5 and S9f for attempts | Positioned view, S1b, S1c; existing closing route plus G7 runbook control | `service/src/pass.rs:474`, `service/tests/recovery.rs:347`, `q/18:manual/src/main.rs:40`; new `manual/src/closing.rs` and `manual/tests/closing.rs` | `restore_accounts_for_every_exposed_address_and_live_attempt` (including blocking resume on an unknown house or deposit spend in the mempool or at one confirmation), `a_lost_bitcoin_attempt_and_the_next_plan_conflict_so_only_one_is_mined` and `a_lost_ethereum_attempt_and_the_next_plan_reuse_the_same_nonce_so_only_one_is_mined` (after a restore that lost an authorized and broadcast attempt with an empty mempool on the node, the next plan conflicts with the lost transaction on Bitcoin and reuses its nonce on Ethereum, proven on regtest and anvil by showing only one of the two can be mined), `a_mined_lost_attempt_stops_the_rail` (when the lost attempt is mined, the rail stops on both chains), `closing_waits_for_both_cuts_and_lists_acknowledged_items` |
 | S10f1 (A), closing write fence and concurrent request race | S10e | Existing closing route and final closing write fence above; confirm on the real host image | `manual/src/daemon.rs` from S6a, `q/18:manual/src/session.rs:40`, `service/src/lib.rs:2354,2556`; `manual/src/closing.rs` and `manual/tests/closing.rs` from S10e | `a_concurrent_withdrawal_cannot_escape_the_signed_inventory` (refuse a queued request at the fence, lose the reply to one committed before it and find its request and hold at W; retry and submit a fresh request after signing and across writer and custody lease takeover while the volume is still writable; verify the same inventory and no later obligation writes) |
 | S10f2 (A), durable closing fences across restart, takeover and restore | S10f1 | Existing closing route and final closing write fence above; confirm on the real host image | `manual/src/daemon.rs` from S6a, `q/18:manual/src/session.rs:40`, `service/src/lib.rs:2354,2556`; `manual/src/closing.rs` and `manual/tests/closing.rs` from S10e | `a_replacement_daemon_refuses_sends_after_final_inventory_signing_with_a_writable_journal` (crash before recording the closed hash and verify the fences also survive restoring a snapshot older than W, including one taken between the fence and W and using the writer's durably recorded last admitted position and admitted set) |
 | S10f3 (A), no send after closing on restart | S10f1 | Existing closing route and final closing write fence above; confirm on the real host image | `manual/src/daemon.rs` from S6a, `q/18:manual/src/session.rs:40`, `service/src/lib.rs:2354,2556`; `manual/src/closing.rs` and `manual/tests/closing.rs` from S10e | `custody_sends_nothing_after_closing_even_on_restart` |
@@ -542,11 +577,14 @@ On the real host image, prove legacy journal replay, refusal of an upgrade addin
 rail, clock rollback, lease takeover, and the interrupted closing race with concurrent requests
 before the fence and after the inventory is signed (V18, S6a, S9e1 to S9e5, S9f, S10f1 to S10f4).
 The two-chain dress rehearsal uses testnet4 and Sepolia, the exact release and the money custody
-path. Prove replacement relay at each rail's send headroom ceiling (Ethereum 0.8 F; Bitcoin the
-largest plan whose bump and cancel fit the cap), the V19.7 higher-fee cancel when the stall needs a
-fee above the cap, agreement at the finalized cut on both providers, the physical device screens
-and all six Suite recovery sends (V6, V8, V10, V12, V21). The independent verification, zero-funded
-clean period and explicit per-transfer go remain V2's funding gates.
+path. Prove replacement relay at each rail's send headroom ceiling (Ethereum 0.8 F; Bitcoin a
+6-input, two-output send plan — the house holds exactly six unspent outputs at the cut, spent to
+the destination and house change, with its bump on the same six inputs and two outputs — at the
+launch cap and `FEE_RATE` 2, the largest whose bump and later cancel fit the cap), the V19.7
+higher-fee cancel when the stall needs a fee above the cap, agreement at the finalized cut on both
+providers, the physical device screens and all six Suite recovery sends (V6, V8, V10, V12, V21).
+The independent verification, zero-funded clean period and explicit per-transfer go remain V2's
+funding gates.
 
 ## 6. Build or buy
 
@@ -618,5 +656,6 @@ signer.
 | Whole-document review and follow-up | One payment resource with journal-held conflicts failing and paying sends or bumps completing; unexplained house spends stop the rail; fee headroom checked from the plan with V19.7 exits; exchange writer time and closing admitted set; S6f0 before S6f1, S6f3 before S9c, S8c enforcing the rule without waiting on the amendment, and duplicate proofs removed. |
 | Cross-family review of draft 8 | Check unknown house and deposit spends at mempool and shallow depths on every planning pass and before resume; refuse a bump whose later cancel would pass the cap on both chains; state the fee arithmetic from the plan's actual fee and sizes, with the 80 percent BTC ceiling tested as a fee bound; prove the mempool and one-confirmation cases and both bump refusals. |
 | Cross-family review of draft 8, round 2 | Require the daemon to prove the restored snapshot is the newest backup in V14's sequence before the two-key resume, since a replacement node's empty mempool hides a lost attempt; prove a stale-snapshot restore on a node with an empty mempool in S10e. |
+| Cross-family review of draft 8, round 3 | Drop the unprovable backup-newness proof and make a lost attempt harmless by construction: every new send spends all unspent house outputs at the finalized cut on Bitcoin and every Ethereum payment uses the house nonce at the finalized cut. Give the closing wait V17.2's signed-acknowledgement exit, label the 4,000/4,001 sat check as a control, name `FBX_BITCOIN_FEE_CAP` and that 5,000 sat is proposed, and state the bump-relay rehearsal's 6-input, two-output plan. |
 
 The full round-by-round answers are in draft 5 at `82436a7`, section 10.
