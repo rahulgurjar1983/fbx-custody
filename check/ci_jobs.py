@@ -9,7 +9,14 @@ except ImportError:
     sys.exit("FAIL: PyYAML is required (pip install PyYAML==6.0.3)")
 
 ROOT = Path(__file__).resolve().parent.parent
-FLEET = ["self-hosted", "dl380"]
+RUNNER = "ubuntu-24.04"
+ALLOWED_ACTIONS = {
+    "actions/checkout",
+    "actions/cache",
+    "Swatinem/rust-cache",
+    "dtolnay/rust-toolchain",
+    "taiki-e/install-action",
+}
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"@sha256:[0-9a-f]{64}")
 SECRET = re.compile(r"\bsecrets\s*[.[]", re.IGNORECASE)
@@ -45,13 +52,10 @@ def step_problems(steps, where):
                 found.append(f"{where}: {uses} is not pinned to an image digest")
             continue
         action, _, ref = uses.partition("@")
-        name = action.lower()
-        if name.rsplit("/", 1)[-1].startswith("setup-"):
-            found.append(f"{where}: {action} is a setup action, which may refuse a runner that is not a GitHub image")
-        if "cache" in name:
-            found.append(f"{where}: {action} keeps state in a cache this repo does not use")
+        if action not in ALLOWED_ACTIONS:
+            found.append(f"{where}: {action} is not on the allow-list of actions this repo uses")
         if not SHA.fullmatch(ref):
-            found.append(f"{where}: {action} is pinned to {ref!r}, not a full commit SHA")
+            found.append(f"{where}: {action} is pinned to {ref!r}, not a full 40-hex commit SHA")
     return found
 
 
@@ -156,8 +160,8 @@ def workflow_problems(workflow, name):
     found = []
     for job_id, job in jobs.items():
         where = f"{name} job {job_id}"
-        if job.get("runs-on") != FLEET:
-            found.append(f"{where}: runs on {job.get('runs-on')!r}, not {FLEET!r}")
+        if job.get("runs-on") != RUNNER:
+            found.append(f"{where}: runs on {job.get('runs-on')!r}, not {RUNNER!r}")
         container = job.get("container")
         if container is not None:
             found += image_problems(container.get("image") if isinstance(container, dict) else container, f"{where} container")
@@ -270,8 +274,8 @@ def main():
     if fails:
         sys.exit(f"{len(fails)} failed")
     print(
-        f"PASS: every job in {len(workflows)} workflow file(s) runs on the fleet, and no step there or in "
-        f"{len(actions)} local action(s) uses a setup or cache action or an unpinned action, and every step, service and job image is pinned, and a secret is only in the env of a step that runs {FETCH_ONLY!r} alone, and {len(dockerfiles)} Dockerfile(s) pin every base image by digest, end as a user other than root and name no secret"
+        f"PASS: every job in {len(workflows)} workflow file(s) runs on {RUNNER}, and every step there or in "
+        f"{len(actions)} local action(s) uses an action on the allow-list pinned by a full commit SHA, and every step, service and job image is pinned, and a secret is only in the env of a step that runs {FETCH_ONLY!r} alone, and {len(dockerfiles)} Dockerfile(s) pin every base image by digest, end as a user other than root and name no secret"
     )
 
 

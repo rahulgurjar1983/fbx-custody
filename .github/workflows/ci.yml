@@ -14,13 +14,13 @@ concurrency:
 
 jobs:
   check:
-    runs-on: [self-hosted, dl380]
-    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
     env:
       UV_VERSION: 0.13.5
       UV_SHA256: f68d291c75783122dad58ab77def0e13f3233f358731db5d6d7e8715603b928f
       PYTHON_VERSION: 3.14.9
-      TEMPDIR_ROOT: /dev/shm/fbx-custody-ci
+      FBX_CI_TOOLS: /home/runner/.cache/fbx-custody-ci
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -32,14 +32,6 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: check/ci_changes.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD"
-      - name: this repo's own Rust, Cargo and tool homes on the box (spec 1)
-        run: |
-          echo "CARGO_HOME=$HOME/.cache/fbx-custody-ci/cargo" >> "$GITHUB_ENV"
-          echo "RUSTUP_HOME=$HOME/.cache/fbx-custody-ci/rustup" >> "$GITHUB_ENV"
-          echo "$HOME/.cache/fbx-custody-ci/cargo/bin" >> "$GITHUB_PATH"
-          echo "XDG_CACHE_HOME=$HOME/.cache/fbx-custody-ci/xdg" >> "$GITHUB_ENV"
-      - name: stop what an earlier cancelled run left (spec 1)
-        run: check/ci_cleanup.sh
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.96.0
@@ -47,11 +39,30 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: nightly-2026-08-04
+      - name: restore the pinned tool downloads (spec 1)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            /home/runner/.cache/fbx-custody-ci/downloads
+            /home/runner/.cache/fbx-custody-ci/python
+            /home/runner/.cache/fbx/bitcoin-30.2
+            /home/runner/.cache/fbx/foundry-1.9.0
+          key: fbx-custody-ci-tools-${{ hashFiles('check/ci_tools.sh', 'check/ci-requirements.txt', 'check/bitcoind.sh', 'check/anvil.sh') }}
       - name: uv, Python, PyYAML and shellcheck-py, pinned and hash-checked (spec 1)
         run: check/ci_tools.sh
         env:
           FBX_CI_TARGET: ${{ github.event_name == 'push' && 'main' || 'pr' }}
-      - name: every job runs on the fleet with no setup or cache action (spec 1)
+      - name: the tests make their regtest nodes under the runner's temporary folder
+        run: |
+          mkdir -p "$RUNNER_TEMP/fbx-custody-ci"
+          echo "TEMPDIR_ROOT=$RUNNER_TEMP/fbx-custody-ci" >> "$GITHUB_ENV"
+      - name: cargo builds into the workspace target so the cargo cache holds it
+        run: echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target" >> "$GITHUB_ENV"
+      - name: cargo cache keyed on Cargo.lock and the toolchain
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: check
+      - name: every job runs on ubuntu-24.04 with every action on the allow-list pinned by SHA (spec 1)
         run: |
           python3 check/ci_jobs.py
           python3 check/ci_jobs_selftest.py
@@ -140,6 +151,3 @@ jobs:
       - name: stop the exchange's PostgreSQL and MinIO, even when the run failed (spec 3a-3 slice 1)
         if: always()
         run: check/exchange.sh stop
-      - name: stop what this run started, even when it was cancelled (spec 1)
-        if: always()
-        run: check/ci_cleanup.sh

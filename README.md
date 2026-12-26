@@ -6,9 +6,10 @@ matters anywhere else.
 
 ## CI
 
-`check` runs on the self-hosted fleet (`[self-hosted, dl380]`, runner `fbx-custody-dl380-2`),
-with no `setup-*` or cache action, its own Cargo and rustup homes under
-`~/.cache/fbx-custody-ci`, and a cleanup of regtest nodes left by a cancelled run (spec 1).
+`check` runs on GitHub-hosted `ubuntu-24.04` runners. Every action is pinned to a full commit
+SHA and on `check/ci_jobs.py`'s allow-list; the pinned tool downloads (uv, Python, Bitcoin Core,
+Foundry and solc) are cached with `actions/cache`, and the Cargo target with
+`Swatinem/rust-cache` (spec 1).
 
 - Verify: `python3 check/ci_jobs.py && python3 check/ci_jobs_selftest.py` (needs PyYAML, which
   `check/ci_tools.sh` provides), then `check/ci_cleanup_selftest.sh && check/bitcoind_selftest.sh`:
@@ -33,8 +34,8 @@ with no `setup-*` or cache action, its own Cargo and rustup homes under
   `eval "$(check/bitcoind.sh)" && eval "$(check/exchange.sh)"`, then `check/image_run.sh` (it
   builds the image and runs it against a real regtest node and the test exchange; it needs Docker
   and fails without it): `PASS`, the image says `lease held` and completes a pass with no node page.
-- Tests make their regtest nodes under `TEMPDIR_ROOT` (default `/dev/shm`); CI sets it to
-  `/dev/shm/fbx-custody-ci`.
+- Tests make their regtest nodes under `TEMPDIR_ROOT` (default `/dev/shm`); CI sets it to a
+  folder under the runner's `$RUNNER_TEMP`.
 
 ## The node backend (specs 3a-1, 3a-2 and 3a-3 slice 5)
 
