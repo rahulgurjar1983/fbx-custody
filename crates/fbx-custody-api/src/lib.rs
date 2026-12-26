@@ -470,7 +470,7 @@ pub struct Signed {
     /// The coins it spends.
     pub inputs: Vec<Outpoint>,
     /// Its network fee, in base units: the inputs' total minus the outputs' total.
-    pub fee: u64,
+    pub fee: Amount,
     /// The output that carries change back to the house, if any; a bump takes its higher fee
     /// from this output only.
     pub change: Option<u32>,
@@ -550,7 +550,7 @@ pub enum Status {
         /// The block.
         block: BlockRef,
         /// The fee it paid, in base units.
-        network_fee: u64,
+        network_fee: Amount,
     },
     /// It can never confirm: a coin it spends, or a coin that coin came from, is spent by these
     /// final transactions.
@@ -633,12 +633,13 @@ pub trait CustodyWrite: Custody {
 
     /// Signs exactly `terms`: its coins and no other, `to` paid exactly `amount`, any other output
     /// to the house, and a fee at most `fee_cap` and above each of `replaces` by the BIP 125
-    /// minimum. Any term it cannot meet is an error before the wallet signs. Not broadcast.
+    /// minimum. Any term it cannot meet is an error before the wallet signs, and a fee cap or
+    /// amount the network cannot pay is [`CustodyError::Amount`] before any call. Not broadcast.
     fn sign(
         &self,
         terms: &Terms,
         replaces: &[Signed],
-        fee_cap: u64,
+        fee_cap: Amount,
     ) -> impl Future<Output = Result<Signed, CustodyError>> + Send;
 
     /// A journaled attempt as a [`Signed`]: its inputs and transaction id read from `tx`, the
@@ -646,14 +647,15 @@ pub trait CustodyWrite: Custody {
     ///
     /// # Errors
     ///
-    /// [`CustodyError::Decode`] when `tx` is not one transaction of the network.
+    /// [`CustodyError::Decode`] when `tx` is not one transaction of the network;
+    /// [`CustodyError::Amount`] when `network_fee` is a fee the network cannot pay.
     fn restore(
         &self,
         withdrawal: &str,
         attempt: u32,
         kind: AttemptKind,
         tx: &str,
-        network_fee: u64,
+        network_fee: Amount,
         change: Option<u32>,
     ) -> Result<Signed, CustodyError>;
 
@@ -673,8 +675,9 @@ pub trait CustodyWrite: Custody {
     ///
     /// # Errors
     ///
-    /// [`CustodyError::Decode`] when the fee does not fit.
-    fn cancel_reserve(&self, coins: usize, replaces: &[Signed]) -> Result<u64, CustodyError>;
+    /// [`CustodyError::Decode`] when the fee does not fit; [`CustodyError::Amount`] when a fee of
+    /// `replaces` is one the network cannot pay.
+    fn cancel_reserve(&self, coins: usize, replaces: &[Signed]) -> Result<Amount, CustodyError>;
 
     /// [`Self::sign`] for a send or bump, refusing before the wallet signs when the cancel that
     /// would replace `replaces` and it, over all their coins, needs a fee above `fee_cap`: the
@@ -689,7 +692,7 @@ pub trait CustodyWrite: Custody {
         &self,
         terms: &Terms,
         replaces: &[Signed],
-        fee_cap: u64,
+        fee_cap: Amount,
     ) -> impl Future<Output = Result<Signed, CustodyError>> + Send;
 
     /// The block height at which the transaction `txid` entered the node's mempool, or `None`

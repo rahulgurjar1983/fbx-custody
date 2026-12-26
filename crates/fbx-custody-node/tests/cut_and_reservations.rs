@@ -1,7 +1,8 @@
 //! The shared cut, reservation and amount types against the node backend on a real Bitcoin Core
 //! on regtest (spec 6 slice S5b): a final read names the block it used, a sender nonce
-//! reservation is never taken for Bitcoin coins, and an amount no Bitcoin output can carry is
-//! refused before the wallet.
+//! reservation is never taken for Bitcoin coins, an amount no Bitcoin output can carry is
+//! refused before the wallet, and a fee no Bitcoin transaction can pay is refused before
+//! signing or on restore.
 
 use std::fmt::Debug;
 
@@ -134,12 +135,15 @@ async fn a_sender_nonce_reservation_cannot_be_used_as_bitcoin_outpoints() {
         .iter()
         .map(|method| proxy.count(method, Step::Arrived))
         .collect();
-    refused_as_a_reservation("sign a send", &custody.sign(&send, &[], CAP).await);
-    refused_as_a_reservation("sign a bump", &custody.sign(&bump, &[], CAP).await);
-    refused_as_a_reservation("sign a cancel", &custody.sign(&cancel, &[], CAP).await);
+    refused_as_a_reservation("sign a send", &custody.sign(&send, &[], CAP.into()).await);
+    refused_as_a_reservation("sign a bump", &custody.sign(&bump, &[], CAP.into()).await);
+    refused_as_a_reservation(
+        "sign a cancel",
+        &custody.sign(&cancel, &[], CAP.into()).await,
+    );
     refused_as_a_reservation(
         "sign_reserving",
-        &custody.sign_reserving(&send, &[], CAP).await,
+        &custody.sign_reserving(&send, &[], CAP.into()).await,
     );
     refused_as_a_reservation("plan_bump", &custody.plan_bump(&send, 2).await);
     refused_as_a_reservation(
@@ -190,6 +194,12 @@ async fn a_bitcoin_amount_above_u64_is_refused_before_the_wallet() {
         kind: AttemptKind::Bump,
         ..send.clone()
     };
+    let cancel = Terms {
+        attempt: 2,
+        kind: AttemptKind::Cancel,
+        to: custody.house().await.expect("the house"),
+        ..send.clone()
+    };
     let spender = Spender {
         txid: "00".repeat(32),
         block: custody.final_height().await.expect("the final cut"),
@@ -199,15 +209,29 @@ async fn a_bitcoin_amount_above_u64_is_refused_before_the_wallet() {
         .map(|method| proxy.count(method, Step::Arrived))
         .collect();
     let paying_before = proxy.count("getrawtransaction", Step::Arrived);
+    let events = proxy.events().len();
     refused_as_an_amount("plan", &custody.plan("w1", 1, &payee, above, &[]).await);
     refused_as_an_amount(
         "prepare",
         &custody.prepare("w1", 1, &payee, above, &[]).await,
     );
-    refused_as_an_amount("sign a send", &custody.sign(&send, &[], CAP).await);
-    refused_as_an_amount("sign a bump", &custody.sign(&bump, &[], CAP).await);
+    refused_as_an_amount("sign a send", &custody.sign(&send, &[], CAP.into()).await);
+    refused_as_an_amount("sign a bump", &custody.sign(&bump, &[], CAP.into()).await);
+    refused_as_an_amount(
+        "sign a cancel",
+        &custody.sign(&cancel, &[], CAP.into()).await,
+    );
+    refused_as_an_amount(
+        "sign_reserving",
+        &custody.sign_reserving(&send, &[], CAP.into()).await,
+    );
     refused_as_an_amount("planned", &custody.planned(&send, CAP).await);
     refused_as_an_amount("pays", &custody.pays(&spender, &payee, above).await);
+    assert_eq!(
+        proxy.events().len(),
+        events,
+        "an amount above u64 satoshis reaches the node not at all"
+    );
     let after: Vec<usize> = WALLET_CALLS
         .iter()
         .map(|method| proxy.count(method, Step::Arrived))
@@ -228,4 +252,103 @@ async fn a_bitcoin_amount_above_u64_is_refused_before_the_wallet() {
         .await
         .expect("an amount within u64 is planned");
     assert_eq!(terms.amount, Amount::from(20_000u64));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bitcoin_fee_cap_above_u64_is_refused_before_signing() {
+    let chain = Chain::start();
+    let proxy = Proxy::start(&chain.node.rpc_url()).await;
+    let custody = BitcoinNode::connect(chain.rpc_at(&proxy.url, &chain.wallet_name))
+        .await
+        .expect("a backend through the node RPC proxy");
+    let to = custody.address(account(1)).await.expect("an address");
+    chain.fund(to.as_str(), &[COIN, COIN]);
+    let payee = Address::new(chain.miner_address().to_string());
+    let above = Amount::new(u128::from(u64::MAX) + 1).expect("within the journal's bound");
+    let send = custody
+        .plan("w1", 1, &payee, PAID.into(), &[])
+        .await
+        .expect("the send's terms");
+    let bump = Terms {
+        attempt: 2,
+        kind: AttemptKind::Bump,
+        ..send.clone()
+    };
+    let cancel = custody
+        .plan_cancel(std::slice::from_ref(&send), 2)
+        .await
+        .expect("the cancel's terms");
+    let events = proxy.events().len();
+    refused_as_an_amount("sign a send", &custody.sign(&send, &[], above).await);
+    refused_as_an_amount("sign a bump", &custody.sign(&bump, &[], above).await);
+    refused_as_an_amount("sign a cancel", &custody.sign(&cancel, &[], above).await);
+    refused_as_an_amount(
+        "sign_reserving",
+        &custody.sign_reserving(&send, &[], above).await,
+    );
+    assert_eq!(
+        proxy.events().len(),
+        events,
+        "a fee cap above u64 satoshis reaches the node not at all"
+    );
+    assert_eq!(
+        proxy.count("walletprocesspsbt", Step::Arrived),
+        0,
+        "the wallet signs nothing"
+    );
+    assert!(chain.mempool().is_empty(), "nothing is sent");
+    let widest = custody
+        .sign(&send, &[], u64::MAX.into())
+        .await
+        .expect("a cap of u64::MAX satoshis signs");
+    let capped = custody
+        .sign(&send, &[], CAP.into())
+        .await
+        .expect("the launch cap signs the same send");
+    assert_eq!(capped.fee, widest.fee, "the cap's type changes no fee");
+    assert!(
+        capped.fee <= Amount::from(CAP),
+        "the fee {} is within the cap {CAP}",
+        capped.fee
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_journaled_network_fee_above_u64_is_refused_on_restore() {
+    let chain = Chain::start();
+    let custody = chain.backend().await;
+    let to = custody.address(account(1)).await.expect("an address");
+    chain.fund(to.as_str(), &[COIN]);
+    let payee = Address::new(chain.miner_address().to_string());
+    let terms = custody
+        .plan("w1", 1, &payee, PAID.into(), &[])
+        .await
+        .expect("the send's terms");
+    let signed = custody
+        .sign(&terms, &[], CAP.into())
+        .await
+        .expect("the send");
+    let restore = |network_fee: Amount| {
+        custody.restore(
+            &signed.withdrawal,
+            signed.attempt,
+            signed.kind,
+            &signed.tx,
+            network_fee,
+            signed.change,
+        )
+    };
+    let above = Amount::new(u128::from(u64::MAX) + 1).expect("within the journal's bound");
+    refused_as_an_amount("restore", &restore(above));
+    assert_eq!(
+        restore(signed.fee),
+        Ok(signed.clone()),
+        "the journal's own fee restores the signed attempt"
+    );
+    let widest = Amount::from(u64::MAX);
+    assert_eq!(
+        restore(widest).map(|kept| kept.fee),
+        Ok(widest),
+        "a fee of u64::MAX satoshis is kept as journaled"
+    );
 }

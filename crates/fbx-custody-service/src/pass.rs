@@ -224,7 +224,7 @@ pub struct Service<C, B> {
     gate: Gate,
     rails: Vec<Rail<B>>,
     watch_blocks: u64,
-    fee_cap: Option<u64>,
+    fee_cap: Option<Amount>,
     learned: HashMap<(u64, u32), Learned>,
     retries: HashMap<(u64, u32), Retry>,
     stuck: HashMap<(u64, u32), u64>,
@@ -269,8 +269,8 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
     /// The most one attempt may pay the network, in satoshis (`FBX_BITCOIN_FEE_CAP`). Without
     /// it the service signs nothing.
     #[must_use]
-    pub const fn fee_cap(mut self, cap: u64) -> Self {
-        self.fee_cap = Some(cap);
+    pub fn fee_cap(mut self, cap: u64) -> Self {
+        self.fee_cap = Some(Amount::from(cap));
         self
     }
 
@@ -602,7 +602,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Reconciler<'_, C, B> {
                             a.attempt,
                             a.kind,
                             &a.tx,
-                            a.network_fee,
+                            Amount::from(a.network_fee),
                             a.change,
                         )
                     })
@@ -698,15 +698,15 @@ impl<C: Clock, B: CustodyWrite + Sync> Reconciler<'_, C, B> {
                     if watched.failures.iter().any(|f| f.live) {
                         continue;
                     }
-                    one.fee
+                    u64::try_from(one.fee)
                 } else {
-                    match backend
-                        .payment(one)
-                        .and_then(|(_, paid)| u64::try_from(paid))
-                    {
-                        Ok(paid) => paid.saturating_add(one.fee),
-                        Err(e) => return Err(self.node_failed(&e)),
-                    }
+                    backend.payment(one).and_then(|(_, paid)| {
+                        Ok(u64::try_from(paid)?.saturating_add(u64::try_from(one.fee)?))
+                    })
+                };
+                let amount = match amount {
+                    Ok(amount) => amount,
+                    Err(e) => return Err(self.node_failed(&e)),
                 };
                 reading
                     .final_unjournaled_out
@@ -723,7 +723,7 @@ struct Run<'a, C, B> {
     gate: &'a mut Gate,
     rail: &'a Rail<B>,
     watch_blocks: u64,
-    fee_cap: Option<u64>,
+    fee_cap: Option<Amount>,
     learned: &'a mut HashMap<(u64, u32), Learned>,
     retries: &'a mut HashMap<(u64, u32), Retry>,
     stuck: &'a mut HashMap<(u64, u32), u64>,
@@ -1531,9 +1531,9 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         id: u64,
         planned: &Terms,
         replaces: &[Signed],
-        cap: u64,
+        cap: Amount,
     ) -> Result<Option<Signed>, End> {
-        let fees: Vec<u64> = replaces.iter().map(|r| r.fee).collect();
+        let fees: Vec<u128> = replaces.iter().map(|r| r.fee.get()).collect();
         let rail = self.rail;
         let backend = &rail.backend;
         self.room("sign", SIGN_LEFT)?;
@@ -1668,7 +1668,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         id: u64,
         signed: &Signed,
         replaces: &[Signed],
-        cap: u64,
+        cap: Amount,
     ) -> Result<bool, End> {
         if signed.kind == AttemptKind::Cancel {
             return Ok(true);
@@ -1702,7 +1702,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         id: u64,
         terms: &Terms,
         replaces: &[Signed],
-        cap: u64,
+        cap: Amount,
     ) -> Result<Option<Signed>, End> {
         let rail = self.rail;
         match tokio::time::timeout(
@@ -1818,7 +1818,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
                     attempt.attempt,
                     attempt.kind,
                     &attempt.tx,
-                    attempt.network_fee,
+                    Amount::from(attempt.network_fee),
                     attempt.change,
                 ) {
                     Ok(signed) => signed,
@@ -2596,7 +2596,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             attempt.attempt,
             attempt.kind,
             &attempt.tx,
-            attempt.network_fee,
+            Amount::from(attempt.network_fee),
             attempt.change,
         ) {
             Ok(signed) => Ok(signed),

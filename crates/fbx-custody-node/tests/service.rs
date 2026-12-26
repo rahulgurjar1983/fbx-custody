@@ -276,7 +276,7 @@ async fn holdings_count_every_coin_the_keys_control() {
     chain.settle();
     assert_eq!(
         u128::from(custody.holdings().await.expect("holdings")),
-        u128::from(before - 300_000 - sent.fee),
+        u128::from(before - 300_000) - sent.fee.get(),
         "unconfirmed change counts"
     );
 }
