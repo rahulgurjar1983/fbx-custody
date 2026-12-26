@@ -958,6 +958,19 @@ fn count_identical(deposits: &mut [Deposit]) {
     }
 }
 
+fn held_amount(total: i128, at: u64) -> Result<Amount, CustodyError> {
+    let value = u128::try_from(total).map_err(|e| CustodyError::Decode {
+        method: "listsinceblock",
+        detail: format!("the wallet's holdings at height {at} come to {total} satoshis: {e}"),
+    })?;
+    Amount::new(value).map_err(|_e| {
+        CustodyError::Amount(format!(
+            "the wallet's holdings at height {at} come to {total} satoshis, above the journal's amount bound {}",
+            Amount::MAX.get()
+        ))
+    })
+}
+
 impl BitcoinNode {
     /// The origin of `deposit`, read from its block while the node has that block in the chain.
     async fn origin_in(&self, deposit: &Deposit) -> Result<Vec<Address>, CustodyError> {
@@ -1135,14 +1148,7 @@ impl Custody for BitcoinNode {
                 _ => {}
             }
         }
-        let value = u128::try_from(total).map_err(|e| CustodyError::Decode {
-            method: "listsinceblock",
-            detail: format!("the wallet's holdings at height {at} come to {total} satoshis: {e}"),
-        })?;
-        Amount::new(value).map_err(|e| CustodyError::Decode {
-            method: "listsinceblock",
-            detail: format!("the wallet's holdings at height {at} come to {total} satoshis: {e}"),
-        })
+        held_amount(total, at)
     }
 
     async fn origin(&self, deposit: &Deposit) -> Result<Vec<Address>, CustodyError> {

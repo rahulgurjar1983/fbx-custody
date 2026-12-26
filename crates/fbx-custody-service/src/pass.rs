@@ -646,10 +646,9 @@ impl<C: Clock, B: CustodyWrite + Sync> Reconciler<'_, C, B> {
         reading.holdings = match reading.holdings.checked_add(read.held) {
             Some(total) => total,
             None => {
-                return Err(self.node_failed(&CustodyError::Decode {
-                    method: "balance",
-                    detail: "the asset's holdings do not fit".to_owned(),
-                }));
+                return Err(self.node_failed(&CustodyError::Amount(
+                    "the asset's holdings pass the journal's amount bound".to_owned(),
+                )));
             }
         };
         Ok(true)
