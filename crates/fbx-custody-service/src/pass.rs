@@ -587,7 +587,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Reconciler<'_, C, B> {
             let before = backend.tip().await?;
             let (batch, next) = backend.deposits(after.as_ref()).await?;
             let at = block_of(&next)?;
-            let held = backend.balance(at.height).await?;
+            let held = backend.balance(&at).await?;
             let mut finals = Vec::new();
             for watched in &watch.withdrawals {
                 if watched.attempts.is_empty() {
@@ -2545,7 +2545,18 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         if before != after {
             return Err(End::TipMoved(Step::Withdrawals));
         }
-        let Reserved::Outpoints(coins) = &terms.reserved;
+        let coins = match terms.reserved.coins() {
+            Ok(coins) => coins,
+            Err(e) => {
+                return Err(self.refuse(
+                    "reservation",
+                    format!(
+                        "withdrawal {id}: attempt {}: {e}; nothing is signed",
+                        terms.attempt
+                    ),
+                ));
+            }
+        };
         if let Some(shared) = coins.iter().find(|c| others.contains(*c)) {
             return Err(self.refuse(
                 "shared_coin",

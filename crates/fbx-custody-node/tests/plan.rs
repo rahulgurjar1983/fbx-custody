@@ -4,8 +4,8 @@
 use std::collections::BTreeSet;
 
 use fbx_custody_api::{
-    Address, AttemptKind, BlockRef, Broadcast, Custody, CustodyWrite, Outpoint, Reserved, Signed,
-    Spender, Status, Terms,
+    Address, AttemptKind, BlockRef, Broadcast, Custody, CustodyWrite, Outpoint, Signed, Spender,
+    Status, Terms,
 };
 use fbx_custody_node::BitcoinNode;
 use serde_json::{Value, json};
@@ -33,8 +33,11 @@ fn payee(chain: &Chain) -> Address {
 }
 
 fn coins(terms: &Terms) -> Vec<Outpoint> {
-    let Reserved::Outpoints(coins) = &terms.reserved;
-    coins.clone()
+    terms
+        .reserved
+        .coins()
+        .expect("a Bitcoin attempt reserves coins")
+        .to_vec()
 }
 
 fn decoded(chain: &Chain, hex: &str) -> Value {

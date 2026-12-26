@@ -45,6 +45,17 @@ Bitcoin and Ethereum network names.
 - Verify: `cargo test -p fbx-custody-api --locked`: `PASS`, with `tests/amounts.rs` and
   `tests/bitcoin_amounts.rs` both run.
 
+## The final cut and reservations (spec 6 slice S5b)
+
+A final read names its cut: `final_height` gives the final block's hash and height, and `balance`
+refuses a cut whose hash is not the canonical block at its height. An attempt reserves coins on
+Bitcoin or one sender's nonce on Ethereum. The Bitcoin backend refuses a nonce reservation before
+any wallet call.
+
+- Verify: `eval "$(check/bitcoind.sh)"`, then `cargo test -p fbx-custody-node --locked --test
+  cut_and_reservations > test.log 2>&1 && python3 check/test_inventory.py test.log --require
+  tests/cut_and_reservations.rs`: `PASS`.
+
 ## The node backend (specs 3a-1, 3a-2 and 3a-3 slice 5)
 
 `fbx-custody-node` keeps one Bitcoin rail's keys in a Bitcoin Core descriptor wallet. For a test
@@ -63,7 +74,8 @@ of the absolute replacement fee and the fee that puts its fee rate above every a
 
 - Verify: `eval "$(check/bitcoind.sh)"`, then `cargo test -p fbx-custody-node --locked > test.log
   2>&1 && python3 check/test_inventory.py test.log --require tests/read.rs tests/write.rs
-  tests/pilot.rs tests/service.rs tests/plan.rs tests/cancel.rs`: `PASS`.
+  tests/pilot.rs tests/service.rs tests/plan.rs tests/cancel.rs tests/cut_and_reservations.rs`:
+  `PASS`.
 
 ## The custody drill (spec 3a-D, certification only)
 

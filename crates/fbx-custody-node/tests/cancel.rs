@@ -50,8 +50,11 @@ fn payee(chain: &Chain) -> Address {
 }
 
 fn coins(terms: &Terms) -> Vec<Outpoint> {
-    let Reserved::Outpoints(coins) = &terms.reserved;
-    coins.clone()
+    terms
+        .reserved
+        .coins()
+        .expect("a Bitcoin attempt reserves coins")
+        .to_vec()
 }
 
 /// The custody wallet's unspent coin of exactly `sats`.

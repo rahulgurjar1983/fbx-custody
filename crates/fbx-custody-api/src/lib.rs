@@ -162,10 +162,10 @@ impl fmt::Display for Address {
     }
 }
 
-/// A block, by its hash (64 lower-case hex) and height.
+/// A block, by its hash and height: what a final read names as the cut it used (spec 6, D8).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BlockRef {
-    /// The block's hash.
+    /// The block's hash in lower-case hex: 64 digits on Bitcoin, `0x` and 64 on Ethereum.
     pub hash: String,
     /// Its height when it was read.
     pub height: u64,
@@ -281,6 +281,11 @@ pub enum CustodyError {
     Quarantined(String),
     /// An amount the journal cannot hold: above 2^126 base units, or outside a narrower range.
     Amount(String),
+    /// A cut whose hash is not the canonical block at its height, so nothing is read at it.
+    Cut(String),
+    /// A reservation of another rail's kind: a sender nonce where coins are spent, or coins
+    /// where a nonce is used.
+    Reservation(String),
 }
 
 impl fmt::Display for CustodyError {
@@ -304,6 +309,8 @@ impl fmt::Display for CustodyError {
             Self::Origin(detail) => write!(f, "the deposit's origin cannot be told: {detail}"),
             Self::Quarantined(detail) => write!(f, "the wallet is quarantined: {detail}"),
             Self::Amount(detail) => write!(f, "the amount is refused: {detail}"),
+            Self::Cut(detail) => write!(f, "the cut is refused: {detail}"),
+            Self::Reservation(detail) => write!(f, "the reservation is refused: {detail}"),
         }
     }
 }
@@ -337,11 +344,13 @@ pub trait Custody {
     /// Whether the block with this hash is still in the chain, at any depth.
     fn in_chain(&self, block: &str) -> impl Future<Output = Result<bool, CustodyError>> + Send;
 
-    /// The highest height whose blocks are final.
-    fn final_height(&self) -> impl Future<Output = Result<u64, CustodyError>> + Send;
+    /// The final cut: the highest height whose blocks are final and the canonical hash there.
+    fn final_height(&self) -> impl Future<Output = Result<BlockRef, CustodyError>> + Send;
 
-    /// The rail's holdings from blocks at or below `at` only, in base units.
-    fn balance(&self, at: u64) -> impl Future<Output = Result<Amount, CustodyError>> + Send;
+    /// The rail's holdings from blocks at or below the cut `at` only, in base units. A cut whose
+    /// hash is not the canonical block at its height, before or after the read, is
+    /// [`CustodyError::Cut`].
+    fn balance(&self, at: &BlockRef) -> impl Future<Output = Result<Amount, CustodyError>> + Send;
 
     /// The addresses a final deposit came from: every input's, sorted and each once. An input
     /// with no address is an error, never left out.
@@ -368,10 +377,20 @@ pub struct Outpoint {
 }
 
 /// What an attempt reserves so that no other attempt can confirm beside it.
+///
+/// Coins on Bitcoin, one sender's nonce on Ethereum (spec 6, D8). The order of the coins here is
+/// not the order of the transaction's inputs, which [`Signed::inputs`] keeps.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Reserved {
     /// The coins it spends, sorted and each once.
     Outpoints(Vec<Outpoint>),
+    /// The sender's account nonce it uses.
+    Nonce {
+        /// The sending address.
+        sender: Address,
+        /// Its account nonce.
+        nonce: u64,
+    },
 }
 
 impl Reserved {
@@ -381,6 +400,26 @@ impl Reserved {
         coins.sort();
         coins.dedup();
         Self::Outpoints(coins)
+    }
+
+    /// One sender's account nonce.
+    #[must_use]
+    pub const fn nonce(sender: Address, nonce: u64) -> Self {
+        Self::Nonce { sender, nonce }
+    }
+
+    /// The coins of a coin reservation.
+    ///
+    /// # Errors
+    ///
+    /// [`CustodyError::Reservation`] for a sender nonce, which is never taken for coins.
+    pub fn coins(&self) -> Result<&[Outpoint], CustodyError> {
+        match self {
+            Self::Outpoints(coins) => Ok(coins.as_slice()),
+            Self::Nonce { sender, nonce } => Err(CustodyError::Reservation(format!(
+                "nonce {nonce} of sender {sender} is not a set of coins"
+            ))),
+        }
     }
 }
 

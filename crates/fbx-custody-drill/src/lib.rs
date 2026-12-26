@@ -939,11 +939,8 @@ impl Drill {
         for snapshots in 1..=REPORT_TRIES {
             self.usable()?;
             let tips = self.raw.call(false, "getchaintips", json!([])).await?;
-            let height = self.node.final_height().await.map_err(backend)?;
-            let hash = self
-                .raw
-                .call(false, "getblockhash", json!([height]))
-                .await?;
+            let cut = self.node.final_height().await.map_err(backend)?;
+            let height = cut.height;
             let mut lines = Vec::new();
             let deposit_feed = self.refresh().await;
             if let Err(e) = &deposit_feed {
@@ -952,7 +949,7 @@ impl Drill {
             between();
             let (inn, displaced) = self.count_deposits(height, &mut lines).await?;
             let (out, fees, double_paid) = self.count_withdrawals(height, &mut lines).await?;
-            let held = self.node.balance(height).await.map_err(backend)?;
+            let held = self.node.balance(&cut).await.map_err(backend)?;
             let held = u64::try_from(held).map_err(backend)?;
             if self.raw.call(false, "getchaintips", json!([])).await? != tips {
                 continue;
@@ -964,7 +961,7 @@ impl Drill {
                 && double_paid.is_empty();
             lines.push(format!(
                 "snapshot: final height {height} block {}",
-                hash.as_str().unwrap_or_default()
+                cut.hash
             ));
             lines.push(format!(
                 "in {inn} - out {out} - fees {fees} = expected {expected}; held {held}"

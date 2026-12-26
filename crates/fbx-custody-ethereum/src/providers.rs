@@ -1,16 +1,8 @@
 use crate::Rpc;
+pub use fbx_custody_api::BlockRef;
 use serde_json::{Value, json};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-/// A canonical block identity.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BlockRef {
-    /// Block height.
-    pub height: u64,
-    /// Lowercase block hash.
-    pub hash: String,
-}
 
 /// How a provider reports finality.
 #[derive(Debug, Clone, Copy)]
