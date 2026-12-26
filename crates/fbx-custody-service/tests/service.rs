@@ -12,7 +12,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::Stdio;
 use std::time::Duration;
 
-use common::{Answerer, Authority, Pki, Proxy, REGTEST, Redirector, Server, owner_file, poll};
+use common::{
+    Answerer, Authority, Pki, Proxy, REGTEST, Redirector, Rewriter, Server, owner_file, poll,
+};
 use fbx_custody_service::{
     AssetLimits, Clock, Gate, Generation, HELD_LINE_EVERY, Holder, Journal, JournalRail, Lease,
     MarketLimits, Position, Renewal, SystemClock, TICK, TestClock, Verdict,
@@ -294,6 +296,376 @@ async fn a_bad_setting_exits_2_naming_it() {
             "{name}={value}: {stderr}"
         );
     }
+}
+
+fn old_test_limits() -> serde_json::Value {
+    serde_json::json!({
+        "BTC": {"ceiling": "2100000000000000", "day": "5000000", "exchange_day": null, "net": null},
+        "ETH": {"ceiling": "1000000000000000000000000000", "day": null, "exchange_day": null, "net": null},
+        "TRX": {"ceiling": "1000000000000000000", "day": null, "exchange_day": null, "net": null},
+        "USDT": {"ceiling": "1000000000000000000", "day": "5000000000", "exchange_day": null, "net": null},
+    })
+}
+
+fn old_pilot_limits() -> serde_json::Value {
+    serde_json::json!({
+        "BTC": {"ceiling": "2100000000000000", "day": "1800000", "deposit_day": "180000", "exchange_day": "1800000", "net": "90000"},
+        "ETH": {"ceiling": "1000000000000000000000000000", "day": null, "deposit_day": null, "exchange_day": null, "net": null},
+        "TRX": {"ceiling": "1000000000000000000", "day": null, "deposit_day": null, "exchange_day": null, "net": null},
+        "USDT": {"ceiling": "1000000000000000000", "day": "1000000000", "deposit_day": "100000000", "exchange_day": "1000000000", "net": "50000000"},
+    })
+}
+
+fn old_markets() -> serde_json::Value {
+    serde_json::json!({
+        "BTC-USDT": {"max_lots": 10_000, "max_open": 200, "max_price": 10_000_000_000_u64, "max_value": "1000000000000", "min_price": 1},
+    })
+}
+
+fn journal_body(
+    launch: &str,
+    mainnet: bool,
+    rail: &str,
+    limits: &serde_json::Value,
+    markets: &serde_json::Value,
+) -> serde_json::Value {
+    serde_json::json!({
+        "launch": launch,
+        "mainnet": mainnet,
+        "rails": [{"minimum": "10000", "rail": rail, "token": null}],
+        "limits": limits,
+        "markets": markets,
+    })
+}
+
+async fn counted_node() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let node = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let port = node.local_addr().expect("an address").port();
+    let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = std::sync::Arc::clone(&connections);
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((stream, _)) = node.accept().await {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            open.push(stream);
+        }
+    });
+    (port, connections)
+}
+
+#[tokio::test]
+async fn the_hot_service_refuses_a_manual_launch() {
+    let pki = Pki::new();
+    let launch = "ab".repeat(32);
+    let mut flagged = journal_body(
+        &launch,
+        false,
+        "BTC/bitcoin-regtest",
+        &old_test_limits(),
+        &old_markets(),
+    );
+    flagged["pilot_rules"] = serde_json::json!(true);
+    let mainnet = journal_body(
+        &launch,
+        true,
+        "BTC/bitcoin",
+        &serde_json::Value::Null,
+        &serde_json::Value::Null,
+    );
+    for (case, answer, rail, is_mainnet) in [
+        (
+            "explicit pilot_rules",
+            flagged,
+            "BTC/bitcoin-regtest",
+            false,
+        ),
+        ("mainnet journal", mainnet, "BTC/bitcoin", true),
+    ] {
+        let exchange = Answerer::start(&pki, answer.to_string()).await;
+        let (node_port, connections) = counted_node().await;
+        let mut service = Service::new(&pki, exchange.port);
+        service.set("FBX_CUSTODY_JOURNAL", &launch);
+        service.set("FBX_CUSTODY_RAILS", rail);
+        service.set(
+            "FBX_BITCOIN_RPC_URL",
+            &format!("http://127.0.0.1:{node_port}"),
+        );
+        if is_mainnet {
+            let passphrase = owner_file(
+                service.dir.path(),
+                "passphrase",
+                "the operator's passphrase\n",
+            );
+            service.set(
+                "FBX_BITCOIN_PASSPHRASE_FILE",
+                &passphrase.display().to_string(),
+            );
+            service.set(
+                "FBX_CUSTODY_EXPLORERS",
+                "https://one.example,https://two.example",
+            );
+            service.set(
+                "FBX_CUSTODY_PRICES",
+                "https://three.example,https://four.example",
+            );
+            service.set("FBX_CUSTODY_WATCH_BLOCKS", "144");
+        }
+        let (exit, stderr) = Service::run_for(&service.settings, Duration::from_secs(30)).await;
+        assert_eq!(exit, Some(2), "{case}: {stderr}");
+        assert!(
+            stderr.starts_with("fbx-custody-service: FBX_CUSTODY_JOURNAL: ")
+                && stderr.contains("manual"),
+            "{case}: the refusal names the manual launch: {stderr}"
+        );
+        if is_mainnet {
+            assert!(
+                stderr.contains("mainnet"),
+                "{case}: the refusal names the mainnet journal: {stderr}"
+            );
+        }
+        assert_eq!(
+            connections.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "{case}: the node is never reached"
+        );
+        let requests = exchange.requests();
+        assert!(
+            !requests.is_empty()
+                && requests
+                    .iter()
+                    .all(|r| r.starts_with("GET /internal/v1/journal")),
+            "{case}: the exchange is asked for the journal only: {requests:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_old_pilot_rules_journal_answer_without_the_flag_is_refused() {
+    let pki = Pki::new();
+    let launch = "ab".repeat(32);
+    let pilot = old_pilot_limits();
+    let single = serde_json::json!({
+        "BTC": {"ceiling": "2100000000000000", "day": "1800000", "deposit_day": "180000", "exchange_day": "1800000", "net": "90000"},
+        "ETH": {"ceiling": "1000000000000000000000000000", "day": null, "exchange_day": null, "net": null},
+        "TRX": {"ceiling": "1000000000000000000", "day": null, "exchange_day": null, "net": null},
+        "USDT": {"ceiling": "1000000000000000000", "day": "1000000000", "exchange_day": "1000000000", "net": "50000000"},
+    });
+    for (case, limits) in [("pilot limits", pilot), ("one deposit_day", single)] {
+        let answer = journal_body(
+            &launch,
+            false,
+            "BTC/bitcoin-regtest",
+            &limits,
+            &old_markets(),
+        );
+        let exchange = Answerer::start(&pki, answer.to_string()).await;
+        let (node_port, connections) = counted_node().await;
+        let mut service = Service::new(&pki, exchange.port);
+        service.set("FBX_CUSTODY_JOURNAL", &launch);
+        service.set(
+            "FBX_BITCOIN_RPC_URL",
+            &format!("http://127.0.0.1:{node_port}"),
+        );
+        let (exit, stderr) = Service::run_for(&service.settings, Duration::from_secs(30)).await;
+        assert_eq!(exit, Some(2), "{case}: {stderr}");
+        assert!(
+            stderr.starts_with("fbx-custody-service: FBX_CUSTODY_JOURNAL: ")
+                && stderr.contains("manual"),
+            "{case}: the refusal names the manual launch: {stderr}"
+        );
+        assert_eq!(
+            connections.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "{case}: the node is never reached"
+        );
+        let requests = exchange.requests();
+        assert!(
+            !requests.is_empty()
+                && requests
+                    .iter()
+                    .all(|r| r.starts_with("GET /internal/v1/journal")),
+            "{case}: the exchange is asked for the journal only: {requests:?}"
+        );
+    }
+}
+
+fn malformed_journal_cases(launch: &str) -> Vec<(&'static str, serde_json::Value)> {
+    let mut missing_key = old_test_limits();
+    missing_key.as_object_mut().expect("limits").remove("USDT");
+    let mut extra_key = old_test_limits();
+    extra_key["DOGE"] = serde_json::json!({
+        "ceiling": "2100000000000000", "day": null, "exchange_day": null, "net": null,
+    });
+    let mut wrong_keys = old_test_limits();
+    let btc = wrong_keys.as_object_mut().expect("limits").remove("BTC");
+    wrong_keys["DOGE"] = btc.expect("BTC limits");
+    let mut inconsistent = journal_body(
+        launch,
+        false,
+        "BTC/bitcoin-regtest",
+        &old_pilot_limits(),
+        &old_markets(),
+    );
+    inconsistent["pilot_rules"] = serde_json::json!(false);
+    let mut false_missing = journal_body(
+        launch,
+        false,
+        "BTC/bitcoin-regtest",
+        &missing_key,
+        &old_markets(),
+    );
+    false_missing["pilot_rules"] = serde_json::json!(false);
+    let flag = journal_body(
+        launch,
+        false,
+        "BTC/bitcoin-regtest",
+        &old_test_limits(),
+        &old_markets(),
+    );
+    vec![
+        ("string pilot_rules", {
+            let mut body = flag.clone();
+            body["pilot_rules"] = serde_json::json!("true");
+            body
+        }),
+        ("null pilot_rules", {
+            let mut body = flag.clone();
+            body["pilot_rules"] = serde_json::Value::Null;
+            body
+        }),
+        ("number pilot_rules", {
+            let mut body = flag;
+            body["pilot_rules"] = serde_json::json!(1);
+            body
+        }),
+        ("false pilot_rules with deposit_day", inconsistent),
+        ("false pilot_rules without four limits", false_missing),
+        (
+            "limits with three assets",
+            journal_body(
+                launch,
+                false,
+                "BTC/bitcoin-regtest",
+                &missing_key,
+                &old_markets(),
+            ),
+        ),
+        (
+            "limits with five assets",
+            journal_body(
+                launch,
+                false,
+                "BTC/bitcoin-regtest",
+                &extra_key,
+                &old_markets(),
+            ),
+        ),
+        (
+            "limits with the wrong four assets",
+            journal_body(
+                launch,
+                false,
+                "BTC/bitcoin-regtest",
+                &wrong_keys,
+                &old_markets(),
+            ),
+        ),
+        (
+            "empty limits and markets",
+            journal_body(
+                launch,
+                false,
+                "BTC/bitcoin-regtest",
+                &serde_json::json!({}),
+                &serde_json::json!({}),
+            ),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn a_malformed_journal_answer_is_refused() {
+    let pki = Pki::new();
+    let launch = "ab".repeat(32);
+    let mut runs = Vec::new();
+    for (why, body) in malformed_journal_cases(&launch) {
+        let exchange = Answerer::start(&pki, body.to_string()).await;
+        let journal = pki.client_of(exchange.port).journal(LEASE).await;
+        assert!(
+            matches!(journal, Err(fbx_custody_service::CallError::Decode(_))),
+            "{why}: the answer does not decode: {journal:?}"
+        );
+        let service = Service::new(&pki, exchange.port);
+        let launch = launch.clone();
+        runs.push(tokio::spawn(async move {
+            let Service {
+                dir: _dir,
+                mut settings,
+            } = service;
+            settings.retain(|(k, _)| k != "FBX_CUSTODY_JOURNAL");
+            settings.push(("FBX_CUSTODY_JOURNAL".to_owned(), launch));
+            let mut running = Service::spawn(&settings);
+            let said = running.during(TICK.saturating_mul(2)).await;
+            let stderr = running.stop().await;
+            (why, said, stderr)
+        }));
+    }
+    for run in runs {
+        let (why, said, stderr) = run.await.expect("a run");
+        assert_eq!(
+            said,
+            Vec::<String>::new(),
+            "{why}: the binary never reaches its lease loop; stderr: {stderr}"
+        );
+        assert!(
+            stderr.starts_with(
+                "fbx-custody-service: waiting for the exchange: the answer does not decode: "
+            ),
+            "{why}: the binary keeps waiting for a journal answer that decodes: {stderr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_old_test_rules_journal_answer_without_the_flag_still_starts() {
+    let pki = Pki::new();
+    let server = Server::start_with_rails(&pki, &[REGTEST]).await;
+    let journal = journal_of(&pki, &server).await;
+    assert!(!journal.mainnet, "a test-rules journal is not mainnet");
+    let raw = pki.read(server.custody_port, "/internal/v1/journal").await;
+    let limits = raw["limits"].as_object().expect("limits");
+    let mut assets: Vec<&str> = limits.keys().map(String::as_str).collect();
+    assets.sort_unstable();
+    assert_eq!(
+        assets,
+        ["BTC", "ETH", "TRX", "USDT"],
+        "the old test-rules answer names the four test assets: {raw}"
+    );
+    assert!(
+        limits.values().all(|asset| asset
+            .get("deposit_day")
+            .is_none_or(serde_json::Value::is_null)),
+        "the old test-rules answer names no deposit_day: {raw}"
+    );
+    let rewriter = Rewriter::start(&pki, server.custody_port).await;
+    rewriter.rewrite("/internal/v1/journal", |body| {
+        if let Some(object) = body.as_object_mut() {
+            object.remove("pilot_rules");
+        }
+    });
+    let chain = chain::Chain::bare();
+    let mut service = Service::new(&pki, rewriter.port);
+    service.set("FBX_CUSTODY_JOURNAL", &journal.launch);
+    service.node(&chain);
+    let mut running = Service::spawn(&service.settings);
+    let said = running.until("lease held", Duration::from_mins(1)).await;
+    assert_eq!(
+        said,
+        ["lease held"],
+        "the old test-rules answer without the flag still starts"
+    );
 }
 
 #[tokio::test]
