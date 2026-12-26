@@ -20,7 +20,6 @@ ledger_steps=()
 for s in "$@"; do
   case "$s" in *:nanox | *:nanosp | *:flex | *:stax) ledger_steps+=("$s") ;; *) trezor_steps+=("$s") ;; esac
 done
-[ "${#ledger_steps[@]}" = 0 ] || export SPIKE_LEDGER=1
 name="fbx-h3-spike-$$"
 cleanup() {
   docker rm -f "$name" "$name-l" >/dev/null 2>&1 || true
@@ -45,11 +44,14 @@ if [ "${#trezor_steps[@]}" -gt 0 ]; then
     -v "$SPIKE_WORK:$SPIKE_WORK" -v "$repo:$repo:ro" -w "$repo" "$SPIKE_IMAGE" \
     bash "$here/inside.sh" "${trezor_steps[@]}" || rc=1
 fi
-if [ "${#ledger_steps[@]}" -gt 0 ]; then
+if [ "${#ledger_steps[@]}" -gt 0 ] && { t1="$(date +%s)"; "$here/fetch_ledger.sh"; } && echo "LEDGER-FETCH took $(( $(date +%s) - t1 )) s" && . "$SPIKE_WORK/env.sh"; then
   docker run --rm --name "$name-l" --network none --user "$(id -u):$(id -g)" --cpus 4 --memory 4g --entrypoint bash \
     -e SPIKE_WORK -e SPIKE_OUT -e SPIKE_REPS -e SPECULOS_PY=python3 \
     -v "$SPIKE_WORK:$SPIKE_WORK" -v "$repo:$repo:ro" -w "$repo" "$SPECULOS_IMAGE" \
     "$here/inside.sh" "${ledger_steps[@]}" || rc=1
+elif [ "${#ledger_steps[@]}" -gt 0 ]; then
+  echo "LEDGER steps not run: fetch_ledger.sh failed"
+  rc=1
 fi
 set -e
 echo "RUN exit $rc, total $(( $(date +%s) - t0 )) s"
