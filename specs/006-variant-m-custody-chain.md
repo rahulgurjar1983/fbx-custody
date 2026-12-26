@@ -263,14 +263,18 @@ may be reused from the service, but money-path decisions use these gates.
 **Restore.** Follow V14's backup and pause order. Rebuild the address inventory from the
 journal, watched descriptor ranges and both Ethereum indexes at the cut, with history since
 launch. Rebuild attempt state from authorizations, preparations and finalized spend/nonce
-evidence. Use a fresh laptop client and lease on the daemon. Before the two-key resume, check
-every house and deposit output for a transaction the journal does not hold at mempool and shallow
-depths as well as finalized; one stops the rail and pages, with closing under V17 as the only
-exit. A lagging backup that lost a broadcast attempt shows as such an unexplained spend even while
-the attempt is only in the mempool or under six confirmations, and the restored journal shows its
-withdrawal open with no attempt. The same applies when the owner spends from the house in his own
-wallet while the journal is open. Reconcile at the same position and cut, after the check passes
-and before the two-key resume. Exercise the four V19.6 crash
+evidence. Use a fresh laptop client and lease on the daemon. Before the two-key resume, the
+daemon proves the restored snapshot is the newest backup in V14's backup sequence; a check that
+cannot prove it refuses resume, leaves the rail paused and pages, and the operator restores the
+newest backup or closes under V17. The node's local mempool cannot stand in for that proof: a
+replacement node starts with an empty mempool and peers do not resend what they already hold. The
+check still reads every house and deposit output for a transaction the journal does not hold at
+mempool and shallow depths as well as finalized; one stops the rail and pages, with closing under
+V17 as the only exit. A lagging backup that lost a broadcast attempt shows as such an unexplained
+spend even while the attempt is only in the mempool or under six confirmations, and the restored
+journal shows its withdrawal open with no attempt. The same applies when the owner spends from the
+house in his own wallet while the journal is open. Reconcile at the same position and cut, after
+the checks pass and before the two-key resume. Exercise the four V19.6 crash
 boundaries on both chains, including expiry before the first device call and a second crash after
 authorizing the recovery cancel but before signing it. The recovery device signs from the seed
 and passphrase in the rehearsal. See gates 11 and 12 and the V19 row of 1zzh section 5.
@@ -480,7 +484,7 @@ and the emulator for signing. Physical display evidence remains a separate owner
 | S10b (A), USDT and gas at the same cut | S10a, S9f | Positioned reconciliation view, with the current reconciliation entries for actual gas (1zzh V13) | `service/src/lib.rs:2098,2168`, `service/src/pass.rs:667`, `ethereum/src/providers.rs:330`, `service/tests/reconciliation.rs:261` | `unrecorded_final_gas_counts_once_at_the_token_cut`, `a_usdt_or_gas_difference_pauses_and_pages`, `a_busy_rail_with_two_live_withdrawals_is_detected` |
 | S10c (A), manual reversal and resume checks | S9b | Existing remove, reopen and two-key resume routes; verify mainnet behavior at the integration gate (1zzh section 7) | `service/src/lib.rs:2010`, `service/src/pass.rs:835`, `service/tests/deposits.rs:519`; new `manual/src/reversal.rs` and `manual/tests/reversal.rs` | `a_still_canonical_credit_or_one_signature_cannot_reverse`, `a_lost_completion_restores_the_hold`, `a_clean_cut_and_two_keys_are_required_to_resume` |
 | S10d (A), priced funding stop | — | Checkout funding stop, rail state and BTC reference price routes; S2 owns launch preflight | `service/src/lib.rs:2168`, `service/src/pass.rs:334`; new `manual/src/funding_stop.rs` and `manual/tests/funding_stop.rs` | `unpriced_or_over_stop_holdings_stop_funding`, `only_fresh_prices_below_the_resume_threshold_clear_the_funding_stop` |
-| S10e (A), restore inventory and closing evidence | S10b, S10c; S9e1 to S9e5 and S9f for attempts | Positioned view, S1b, S1c; existing closing route plus G7 runbook control | `service/src/pass.rs:474`, `service/tests/recovery.rs:347`, `q/18:manual/src/main.rs:40`; new `manual/src/closing.rs` and `manual/tests/closing.rs` | `restore_accounts_for_every_exposed_address_and_live_attempt` (including blocking resume on an unknown house or deposit spend in the mempool or at one confirmation), `closing_waits_for_both_cuts_and_lists_acknowledged_items` |
+| S10e (A), restore inventory and closing evidence | S10b, S10c; S9e1 to S9e5 and S9f for attempts | Positioned view, S1b, S1c; existing closing route plus G7 runbook control | `service/src/pass.rs:474`, `service/tests/recovery.rs:347`, `q/18:manual/src/main.rs:40`; new `manual/src/closing.rs` and `manual/tests/closing.rs` | `restore_accounts_for_every_exposed_address_and_live_attempt` (including blocking resume on an unknown house or deposit spend in the mempool or at one confirmation, and refusing resume from a stale snapshot on a replacement node with an empty mempool), `closing_waits_for_both_cuts_and_lists_acknowledged_items` |
 | S10f1 (A), closing write fence and concurrent request race | S10e | Existing closing route and final closing write fence above; confirm on the real host image | `manual/src/daemon.rs` from S6a, `q/18:manual/src/session.rs:40`, `service/src/lib.rs:2354,2556`; `manual/src/closing.rs` and `manual/tests/closing.rs` from S10e | `a_concurrent_withdrawal_cannot_escape_the_signed_inventory` (refuse a queued request at the fence, lose the reply to one committed before it and find its request and hold at W; retry and submit a fresh request after signing and across writer and custody lease takeover while the volume is still writable; verify the same inventory and no later obligation writes) |
 | S10f2 (A), durable closing fences across restart, takeover and restore | S10f1 | Existing closing route and final closing write fence above; confirm on the real host image | `manual/src/daemon.rs` from S6a, `q/18:manual/src/session.rs:40`, `service/src/lib.rs:2354,2556`; `manual/src/closing.rs` and `manual/tests/closing.rs` from S10e | `a_replacement_daemon_refuses_sends_after_final_inventory_signing_with_a_writable_journal` (crash before recording the closed hash and verify the fences also survive restoring a snapshot older than W, including one taken between the fence and W and using the writer's durably recorded last admitted position and admitted set) |
 | S10f3 (A), no send after closing on restart | S10f1 | Existing closing route and final closing write fence above; confirm on the real host image | `manual/src/daemon.rs` from S6a, `q/18:manual/src/session.rs:40`, `service/src/lib.rs:2354,2556`; `manual/src/closing.rs` and `manual/tests/closing.rs` from S10e | `custody_sends_nothing_after_closing_even_on_restart` |
@@ -613,5 +617,6 @@ signer.
 | Cross-family follow-up | Fences obligation writes before fixing the closing position and tests the race across takeover. Mixed Ethereum outcomes with unbooked gas keep both rails paused and use V17 manual closing. |
 | Whole-document review and follow-up | One payment resource with journal-held conflicts failing and paying sends or bumps completing; unexplained house spends stop the rail; fee headroom checked from the plan with V19.7 exits; exchange writer time and closing admitted set; S6f0 before S6f1, S6f3 before S9c, S8c enforcing the rule without waiting on the amendment, and duplicate proofs removed. |
 | Cross-family review of draft 8 | Check unknown house and deposit spends at mempool and shallow depths on every planning pass and before resume; refuse a bump whose later cancel would pass the cap on both chains; state the fee arithmetic from the plan's actual fee and sizes, with the 80 percent BTC ceiling tested as a fee bound; prove the mempool and one-confirmation cases and both bump refusals. |
+| Cross-family review of draft 8, round 2 | Require the daemon to prove the restored snapshot is the newest backup in V14's sequence before the two-key resume, since a replacement node's empty mempool hides a lost attempt; prove a stale-snapshot restore on a node with an empty mempool in S10e. |
 
 The full round-by-round answers are in draft 5 at `82436a7`, section 10.
