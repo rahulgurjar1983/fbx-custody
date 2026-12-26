@@ -4,6 +4,11 @@ Status: draft, 2026-11-13; revised 2026-11-16 to match slices 7a–7c as built. 
 
 ## What it adds
 
+**Money v0 scope.** Follow exchange `001zzh-money-v0.md` (V4, V5, V17, V19, V21) and
+custody spec 6 for addresses, withdrawals and closing. The sweep and top-up rules, records,
+slice 7h, proofs and rehearsal steps below describe deferred work under Money v0 section 3.
+This spec supplies provider and token details for the Money v0 build.
+
 A Rust Ethereum backend serves `USDT/ethereum-sepolia` and its `ETH/ethereum-sepolia` gas rail. Anvil replaces Sepolia in CI. The pilot adds `USDT/ethereum` and `ETH/ethereum`. Mainnet USDT is Tether at `0xdAC17F958D2ee523a2206206994597C13D831ec7`. Spec 1m pins its runtime code hash and measured block. The provider spike must reproduce that pin. A different address or hash is refused.
 
 Deploy our own six-decimal ERC-20 `tUSDT` on Sepolia and anvil. Its public mint has a fixed supply cap enforced by the contract. Record its deployment address, chain id, code hash, cap and deployment block in certification configuration. Do not call it Tether. Amounts are integer micro-USDT and wei. Use checked 256-bit arithmetic at the RPC boundary. Reject values the journal cannot represent; never truncate them.
@@ -54,7 +59,7 @@ For ETH funding, scan successful plain top-level transfers to the house from an 
 
 The house sends withdrawals. A sweep sends tokens from a deposit address to the house. Only final credited or suspense tokens may be swept. Sweep the available final token balance, excluding amounts already committed to live sweeps. A sweep changes no user balance. Wait for final sweep settlement before treating its tokens as house withdrawal liquidity. Do not sweep foreign tokens.
 
-A deposit address needs ETH for gas. Spec 1m wins: the top-up is `max(0, 1.5 × (gas limit × max fee per gas) − final ETH balance)`, rounded up to a whole wei. Spec 6, decision 5 fixes the gas limits, the fee ceilings and the reserve. The cap is plan 1zr's format constant, 10^16 wei, applied per sweep and per source address, not a launch setting. Wait for final top-up settlement before planning the sweep. Sweeps and top-ups are house operations: they hold no account balance. Their principal is internal and does not change the ETH house ledger; all actual gas is charged to the ETH house.
+A deposit address needs ETH for gas. Spec 1m wins: the top-up is `max(0, 1.5 × (gas limit × max fee per gas) − final ETH balance)`, rounded up to a whole wei. Set the gas limits, fee ceilings and reserve when this work is taken up. The cap in plan 1zr is 10^16 wei per sweep and per source address. Wait for final top-up settlement before planning the sweep. Sweeps and top-ups are house operations: they hold no account balance. Their principal is internal and does not change the ETH house ledger; all actual gas is charged to the ETH house.
 
 One live operation per sending address. A replacement or a cancel shares the operation and its nonce. House top-ups and withdrawals share this rule. Serialize under the lease. Derive the next nonce from journaled attempts and the agreed finalized account nonce. A gap, unexplained nonce use or pending external transaction pauses and pages. Never reuse a nonce because a mempool forgot it. Rebuild reservations from the journal. A new nonce is permitted only after the prior operation settles or every attempt is dead.
 
@@ -216,7 +221,7 @@ Each row names the Tests first tests it turns green. Dependencies include the pr
 
 ## For the owner before launch
 
-The two provider accounts exist on free plans (spike above); decide whether mainnet needs paid plans, since the spike did not measure monthly quotas, and review the spike. Confirm plan 1zr's top-up cap of 10^16 wei per sweep (its open question 3; spec 6, decision 5). Approve spec 1m and its pilot controls, seed backup and restore drill, provider limits, certification evidence and launch configuration before funding mainnet.
+The two provider accounts exist on free plans (spike above); decide whether mainnet needs paid plans, since the spike did not measure monthly quotas, and review the spike. Plan 1zr's top-up cap question stays with the deferred work in Money v0 section 3. Approve spec 1m and its pilot controls, seed backup and restore drill, provider limits, certification evidence and launch configuration before funding mainnet.
 
 ## Certification
 

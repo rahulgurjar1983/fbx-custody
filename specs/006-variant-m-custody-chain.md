@@ -29,6 +29,7 @@ that the fixture pin supports it.
 | The checkout has fenced authorization, pause, reconciliation, removal, reopen and both recovery routes. Authorization and watch still carry the old terms, and watch omits authorization time | Checkout `crates/fbx-api/src/internal.rs:132-167`, `:412-462`, `:735-754`, `:858-874`; `crates/fbx-api/src/internal_protocol.rs:1622-1662`, `:2334-2386`; 1zzh G6 |
 | The checkout's journal answer carries `mainnet`, limits and rails. The asset cut returns a position and total owed. The watch answer has no view position or address inventory | Checkout `crates/fbx-api/src/internal_protocol.rs:2020-2072`, `:2360-2386` |
 | Signed address binding and the two-key house, resume and closing records have exchange routes | Checkout `crates/fbx-api/src/internal.rs:286-331`, `:189-192`, `:1271-1297` |
+| The verified-run read carries `verified_at`. A clock fault or stale verifier checkpoint fails the read | Checkout `crates/fbx-api/src/internal_protocol.rs:2410-2436`, `crates/fbx-api/src/service.rs:2000-2029`, `crates/fbx-api/src/verified_run.rs:60-74` |
 
 ## 2. Decisions
 
@@ -60,8 +61,9 @@ signed, both operators check its fixed path and the owner checks the full addres
 against the operator packet (D13). Exposure waits for the verified run to cover the binding.
 
 V4 and 1zzh section 3 govern both deferrals. **Sweeps** and **gas top-ups** return only for a
-second depositor or a float that must be recycled. The daemon refuses requests for either operation. The Money v0 planner, listener client,
-daemon, laptop and recovery flow have only withdrawal attempts. Chain receipts to the fixed
+second depositor or a float that must be recycled. The daemon rejects both legacy operation
+requests at admission, before any writer call or device session. The Money v0 planner, listener
+client, daemon, laptop and recovery flow have only withdrawal attempts. Chain receipts to the fixed
 house address use the existing `house_funded` classification (V4.2). Deposit addresses are read
 for credit, reconciliation and recovery.
 
@@ -69,9 +71,9 @@ for credit, reconciliation and recovery.
 
 | Boundary | What runs and what it reads |
 | --- | --- |
-| Daemon before authorization | Under the current lease, read the journal launch, rail state, request or command, verified position and current watch, including authorizations with no preparation. Serialize the admission and authorization per rail, including across retries. Reread watch after an uncertain writer reply before retrying. Refuse a second withdrawal while any attempt of the first is live (V20). Read the agreed finalized cut and enforce V5.3. On BTC, select only spendable house outputs at that cut and read each named input's previous output from the node by outpoint, checking the parent txid, value and house script. Exclude spent or reserved inputs except the resources intentionally reused by a replacement. On Ethereum, read the house USDT balance, house ETH reserve and nonce from both providers, using the same cut for the balances. An unexplained nonce or disagreement stops planning. A short house leaves the request waiting for liquidity and pages the agent. |
+| Daemon before authorization | Under the current lease, read the journal launch, rail state, request or command, verified position and current watch, including authorizations with no preparation. Serialize the admission and authorization per rail, including across retries. Reread watch after an uncertain writer reply before retrying. Refuse a second withdrawal while any attempt of the first is live (V20). Read the agreed finalized cut and enforce V5.3. On BTC, select and check the house outpoints as described below. On Ethereum, read the house USDT balance, house ETH reserve and nonce from both providers, using the same cut for the balances. An unexplained nonce or disagreement stops planning. A short house leaves the request waiting for liquidity and pages the agent. |
 | Journal before the device | Build and decode the whole unsigned transaction before asking for `attempt_authorized`. Submit the complete BTC non-witness serialization in order, the fee, and the node-read value of each input, or the complete unsigned EIP-1559 transaction, house sender and maximum fee for USDT (V19.1, G6). Record the BTC txid fixed by those bytes. Read the authorization back and wait for a fresh verified run covering it in the current generation (V2.12, V10, V19). |
-| Laptop before the device | Read that journal authorization, the current live attempts and the verified position through the listener. Require the intended launch, current session and matching whole unsigned transaction. Independently fetch each Bitcoin prevout from the node through the read-only path, verify its parent txid, value and script, and recompute the fee from the inputs and outputs. Compare with the journal and the PSBT. Require every input and every change output to pay the laptop's derived house script. For USDT check the complete type-2 envelope and require the derived house sender. Refuse a second live withdrawal on the rail. Check the destination against the owner's laptop-local list (one per asset, written from his wallet, V11). The cancel exception uses the laptop's derived house address on either chain. |
+| Laptop before the device | Read that journal authorization, the current live attempts and the verified position through the listener. Require the intended launch, current session and matching whole unsigned transaction. Independently fetch each Bitcoin prevout directly from the configured Bitcoin node host over an authenticated read-only path that bypasses the daemon. Trust that host for chain facts. Verify the parent txid, value and script and recompute the fee from the inputs and outputs. Compare with the journal and the PSBT. Require every input and every change output to pay the laptop's derived house script. For USDT check the complete type-2 envelope and require the derived house sender. Refuse a second live withdrawal on the rail. Check the destination against the owner's laptop-local list (one per asset, written from his wallet, V11). The cancel exception uses the laptop's derived house address on either chain. |
 | Laptop and daemon after the device | Laptop finalizes Bitcoin locally and checks the result before it hands bytes to the daemon. The daemon independently decodes and checks those bytes against the journaled authorization, node-read values and its public keys before posting `withdrawal_prepared`. The verified-run gate checks that the preparation is covered. Recheck the current lease and rail immediately before preparation and broadcast, and broadcast only the exact journaled bytes. The laptop has no broadcast path (V10, V19 and 1zzh D4). |
 
 The writer's checks are the floor (V5.1, V10, V12.2). G2 is handled by the daemon's input
@@ -81,9 +83,16 @@ authorization. The laptop verifies the signed terms and fee bounds. Only the V19
 requires the laptop also to check finalized excess fee-coin balance and the evidence with both
 operator signatures. There is no writer-side balance field to substitute for these reads.
 
-**Bitcoin.** The PSBT is a carrier for the authorized transaction. Insert checked parents and
-house key origins from the public derivation. Check version, lock time, sequences, exact input
-and output order, empty scriptSigs, and `SIGHASH_ALL` as in V19.1 and spec 1zs section 2.3.
+**Bitcoin.** Find candidates in the watch-only wallet's `listunspent` view for the derived
+house, then check each outpoint's node UTXO and parent, including value, house script and
+canonical inclusion at or before the agreed finalized cut. On a new send also exclude live
+journal reservations and mempool spends. For a replacement, allow a reservation or mempool
+conflict only for the attempts it is replacing and apply V12. Recheck the cut before authorizing.
+Build the unsigned transaction and PSBT with exactly the selected inputs. Keep hot-wallet funding
+and signing exclusive to the test service. The PSBT carries the authorized transaction and the
+checked parents and house key origins from the public derivation. Check version, lock time,
+sequences, exact input and output order, empty scriptSigs, and `SIGHASH_ALL` as in V19.1 and
+spec 1zs section 2.3.
 Reject unexpected PSBT fields and key paths. Validate each P2WPKH witness and signature against
 the checked prevout, require strict DER and low S, then compare the stripped signed bytes and
 txid with the journaled unsigned transaction. Refuse wrong, extra or reordered outputs and
@@ -135,12 +144,17 @@ authorization and its freshness again. Preserve the original authorization fence
 Watch BTC by the authorized txid and all its outpoints, and USDT by house sender and nonce,
 starting at authorization (V19.5). If eligible for re-signing, reconstruct the carrier from
 the same journaled unsigned transaction and checked node facts. Refunding a PSBT or
-re-estimating its fee would change what was authorized. For ordinary signing preserve slice
-18's device age guard, using verified time with its allowed staleness accounted for. Missing
-time refuses re-signing. Once the writer expiry is reached, use the owner-commanded recovery
-cancel under V12.2 and V19.4, or the stall paths in V19.7. Preparing again and fencing are
-separate steps from declaring an outcome. An unresolved authorization blocks new withdrawals
-and blocks resume.
+re-estimating its fee would change what was authorized. Before asking the device, preserve
+slice 18's 50-minute age guard (`q/18:crates/fbx-custody-manual/src/session.rs:32-38`, `:618-640`).
+For a resumed attempt use the journal's authorization time and the current verified run's
+`verified_at`. Bound the signing age above by adding the verifier's allowed staleness of five
+minutes to `verified_at`, plus monotonic elapsed time since sending the read (checkout
+`crates/fbx-budget/src/lib.rs:538-545`). Recheck at the device call after reading the rail.
+Missing or untrusted time refuses re-signing. When the device window has closed, keep watching
+and holding the withdrawal until there is final evidence or trusted time establishes the
+writer expiry under V19.4. Then use the owner-commanded recovery cancel under V12.2 and V19.4,
+or the stall paths in V19.7. Preparing again and fencing are separate steps from declaring an
+outcome. An unresolved authorization blocks new withdrawals and resume.
 
 **Final outcomes.** Apply V19.4: a finalized BTC spender decides paid or dead by txid and
 outpoint, and a finalized Ethereum transaction must consume the right house nonce. USDT paid
@@ -183,21 +197,30 @@ section 5.
   same. Origin checks and suspense classification follow 1m and V1.7.
 - **Listener.** Reuse the existing address, watch, lease, verified run, cursor, credit, outcome,
   recovery, pause, cut and reconciliation routes where they meet the rule. See section 4
-  for missing fields and required exchange work. For chain selection, read the journal and
-  configured launch pin before opening a wallet. The automated service must refuse money
-  and manual rehearsal journals. Keep the live test-rules service's wallet and existing
-  behavior on its own path, including the old journal answer. Its legacy classification
-  checks `mainnet` and `deposit_day` as applicable, and refuses a malformed reply. The
-  full profile gate waits for V18 and the journal read in section 4.
+  for missing fields and required exchange work. Before opening a wallet, validate the journal
+  answer and configured launch pin. The automated service refuses `mainnet: true` and any
+  manual rehearsal or money profile. For pilot rules use the explicit `pilot_rules` boolean
+  when present. On an older answer without it, classify from the limits: a non-null
+  `deposit_day` is pilot rules and is refused. An explicit null limits and markets pair or a
+  valid four-key test-rules limits map can take the existing test wallet path. Refuse a missing,
+  malformed or inconsistent answer that cannot establish a profile. Absence of the flag alone
+  grants no permission. The pinned writer enforces the fallback's premise on both mainnet and
+  rehearsal launches (`4e74e93d:crates/fbx-server/src/ledgers.rs:1614-1619`, `:1656-1667`).
+  The hot service applies this guard with today's exchange. Money v0 launch needs the explicit
+  profile under V18 and the journal read in section 4.
 
 ### D13 to D15 and D17. Ceremony, screen and backups
 
 Use the device and pinned tool family in V9 and 1zzh section 6. The owner enters the passphrase
-on the device. Keep key material, private descriptors and the device passphrase off all servers
-and server backups. Save the recovery seed and passphrase offline per V9.7. Keep public backup
-material private and include key origins, descriptor birth data, both journal bindings and the
-owner's ceremony packet. No mnemonic parsing or node-wallet signing in the money release
-graph. The test fixture path can use its own test keys.
+on the device. The laptop refuses to start if a host passphrase is configured. Use HWI without
+`-p` and trezorlib with `PassphraseSetting.ON_DEVICE` (V9.2). Keep key material, private descriptors
+and the device passphrase off all servers and server backups. Save the recovery seed and passphrase
+offline per V9.7. Keep public backup material private and include key origins, descriptor birth
+data, both journal bindings and the owner's ceremony packet. The daemon and laptop release builds
+exclude mnemonic parsing, the hot node's passphrase and `connect_pilot`, and node-wallet signing
+RPCs such as `walletprocesspsbt`. S6a checks both release targets with their actual features and
+compile-fail probes for the hot signing path (pattern `check/test_hooks.py:12-38`). S7a repeats the
+release graph check after adding Ethereum. The test fixture path can use its own test keys.
 
 The laptop and the operator's independent packet use ceremony xpubs taken directly from the
 device. Before signing an address record, compare the path and every address character with
@@ -258,41 +281,56 @@ real-funding approval stay with plan S14 and S15.
 | --- | --- |
 | S1b, launch | V18's approved profile, launch renderer and check. Offline or test-chain-only work can start against today's exchange. No money launch until S1b. |
 | S1c, signing recovery | G6 and V19.2. Need the complete body on authorization and watch, including node-read Bitcoin values and fees, a journal timestamp for each authorization and all live attempts before preparation. The checkout's fields are listed in section 1. Require the writer and replay to check the new body and the same transaction at preparation, including V19.1's BTC shape. Pin that release before integrating a signing session. |
-| Journal and address reads (old H10) | Need explicit manual rehearsal classification and journaled house/deposit bindings with account and position. Today's journal and watch response shapes are in section 1. Refuse missing data on the money path. |
+| Journal and address reads (old H10) | Need explicit manual rehearsal classification and journaled house/deposit bindings with account and position. Today's journal and watch response shapes are in section 1. Keep the legacy guard from section 2 before this change lands. Prove `a_four_key_rehearsal_launch_is_refused` against the kept writer, the rehearsal twin of checkout `crates/fbx-server/src/ledgers/tests/deposit_day.rs:641`. Refuse missing data on the money path. |
 | Operator binding check (old H11) | Require the operator tool to check the fixed paths using independently imported ceremony xpubs before the two-key binding is signed. The existing signed routes are in section 1. Offline derivation can start before that tool. |
-| Verified-run and outcomes | S3 provides the deployment verifier. Use the existing listener gate in fixture work. Pin a release exposing the recovery calls before testing R1x, and account for V2.8 and V12.7 before funding (S12, issues #518 and #521). |
+| Verified-run and outcomes | Plan section 4 assigns the host verifier to S3. Use the existing listener gate in fixture work. Pin a release exposing the recovery calls before testing R1x, and account for V2.8 and V12.7 before funding (S12, issues #518 and #521). |
 | Positioned reconciliation view | Need a trustworthy W across the owed accounts, binding, cursor and watch reads, and the per-account and house/fee breakdown required for the closing evidence. Today's asset cut and watch are separate reads (section 1 and checkout `crates/fbx-server/src/ledgers.rs:7015-7023`). Use position-consistent journal replay or have the exchange expose reads explicitly tied to W. Repeated unpositioned reads do not establish W. Require aligned W also before sharing a cut between ETH gas and USDT. |
 
 Paths below are relative to custody. In the table, `api`, `node`, `ethereum`, `service`,
-`manual` and `drill` mean `crates/fbx-custody-<name>/`. New files are marked as such. The `manual` crate comes from `q/18` as noted in
-section 1. “Today” means no prior exchange-side change for the row, after its custody
+`manual` and `drill` mean `crates/fbx-custody-<name>/`. New files are marked as such. Land
+slice 18 from `q/18` through S6-18 on the integration base before any row uses `manual`.
+Land H4 from `q/h4-token` before S9a, including the artifact check, contracts and
+`ethereum/tests/usdt_shaped_token.rs:14`. Preserve its required binary in the anvil test inventory.
+“Today” means no prior exchange-side change for the row, after its custody
 dependencies. It does not qualify the fixture as Money v0 launch evidence. A row with an
 exchange prerequisite may still develop its pure checks before integration. Each proof family
 gets a README Verify row when built (`README.md:51`, `:65`, `:182`).
+
+The row that first adds a test binary adds it to `--require` in `.github/workflows/ci.yml:100-104`.
+For a separate log, run the same inventory check with that binary required against its log.
+Missing, empty, ignored or filtered-out proof binaries fail the gate (`check/test_inventory.py:34-45`,
+`:66-84`). S6e0 brings the pinned Trezor emulator setup into CI. S6e and S8b run their device
+proofs through the shipped laptop client with the pinned HWI or trezorlib, respectively. Require
+`tests/device.rs` in that run and fail if the tools, emulator or screen evidence are missing.
+S7 and S9 use the anvil step and pinned H4 artifact. S8 uses anvil for decoding and receipts
+and the emulator for signing. Physical display evidence remains a separate owner gate.
 
 | Slice and gate | Custody depends on | Exchange needed first | Custody files and starting points | Proof by outcome |
 | --- | --- | --- | --- | --- |
 | S5a (A), checked amounts and Ethereum network names | — | Today | `api/src/lib.rs:11,110,262`; amount consumers in `node/src/lib.rs:1119`, `service/src/lib.rs:2098`, `service/src/pass.rs:576`; `drill/src/lib.rs:954` | `an_ethereum_amount_above_the_journal_bound_is_refused`, `bitcoin_amounts_round_trip_losslessly` |
 | S5b (A), cut and reservation types | S5a | Today | `api/src/lib.rs:88,255,273,290,319`, `node/src/lib.rs:1112`, `node/src/write.rs:1404`, `service/src/pass.rs:568`, `drill/src/lib.rs:954`, `ethereum/src/providers.rs:8,330` | `a_final_read_names_the_hash_and_height_it_used`, `a_sender_nonce_reservation_cannot_be_used_as_bitcoin_outpoints` |
 | S5c (A), separate the service outcome pass and manual signing boundary | S5b | Today | `api/src/lib.rs:413,483`, `service/src/pass.rs:1349,2324`, `node/src/write.rs:1529,1596`, `service/tests/withdrawals.rs:738` | `restored_bytes_cannot_skip_the_manual_broadcast_gate`, `the_test_pilot_still_signs_bumps_and_rebroadcasts` |
-| S6a (A), daemon lease and laptop session transport | S5c, slice 18 | Today for transport and lease; launch classification waits for S1b and journal read | `q/18:manual/src/main.rs:40`, `q/18:manual/src/session.rs:40`, `q/18:manual/Cargo.toml:15-23`, `service/src/lib.rs:2354,2556`, `service/src/main.rs:25,85`, `service/tests/pilot_wallet.rs:343`; new `manual/src/daemon.rs` | `a_lost_lease_discards_a_laptops_reply`, `a_blocked_device_cannot_keep_a_dead_monitor_alive`, `the_hot_service_refuses_a_manual_launch` |
-| S6b (A), public BTC wallet and bindings | S5b, S6a for binding | Today for import; journal/address read and operator check for binding | `node/src/lib.rs:527,874`, `node/src/write.rs:1733`, `service/src/lib.rs:1586`, `service/tests/deposits.rs:267`; new `node/src/watch_only.rs` | `a_wallet_with_private_keys_is_refused`, `restore_derives_the_same_two_bitcoin_addresses`, `a_binding_waits_for_the_verified_run` |
+| S6-18 (A), land the existing slice 18 series with its proofs | — | Today's pinned test exchange | Bring in the reviewed `q/18` series (`q/18:specs/005-manual-adapter-lease-boundary.md:175-177`, `q/18:manual/Cargo.toml:12-31`, `q/18:manual/tests/session.rs:1285`), including its node and service changes and `Cargo.lock`. The workspace already includes `crates/*` (`Cargo.toml:1-3`). Preserve the `tests/session.rs` requirement from `q/18:.github/workflows/ci.yml:104`. | `refuses_to_ask_the_device_for_an_attempt_older_than_fifty_minutes` and the existing slice 18 authorization, lease-loss and broadcast ordering proofs against the integrated base |
+| S6a0 (A), refuse manual launches in the hot service | — | Today, using the legacy `GET journal` response | `service/src/main.rs:25-44`, `service/src/lib.rs:507-588,762-771`, `service/tests/service.rs:647,693`, `service/tests/pilot_wallet.rs:343` | `an_old_pilot_rules_journal_answer_without_the_flag_is_refused`, `a_malformed_journal_answer_is_refused` (include malformed data that the old decoder accepts), with `an_old_test_rules_journal_answer_without_the_flag_still_starts` as the positive control |
+| S6a (A), daemon lease and laptop session transport | S5c, S6-18, S6a0 | Today for transport and lease. Explicit V18 profile and journal read for money launch in S6f | `q/18:manual/src/main.rs:40`, `q/18:manual/src/session.rs:40`, `q/18:manual/Cargo.toml:15-23`, `node/Cargo.toml:12-16`, `service/Cargo.toml:12-22`, `service/src/lib.rs:2354,2556`, `service/src/main.rs:25,85`, `service/tests/pilot_wallet.rs:343`, `check/test_hooks.py:12`; new `manual/src/daemon.rs` | `a_lost_lease_discards_a_laptops_reply`, `a_blocked_device_cannot_keep_a_dead_monitor_alive`, `the_money_release_cannot_open_or_sign_with_the_hot_wallet` |
+| S6b (A), public BTC wallet and bindings | S5b, S6a for binding | Today for import; journal/address read and operator check for binding | `node/src/lib.rs:603,621,637,874`, `node/src/write.rs:1733`, `service/src/lib.rs:1586`, `service/tests/deposits.rs:267`; new `node/src/watch_only.rs` | `the_backend_refuses_a_wallet_with_private_keys`, `a_wrong_wallet_network_descriptor_origin_or_range_is_refused_before_work`, `restore_derives_the_same_two_bitcoin_addresses`, `a_binding_waits_for_the_verified_run` |
 | S6c (A), six-confirmation BTC feed and house receipts | S6b | Today for chain proof and current credit/cursor route; binding read for money integration | `node/src/lib.rs:1027,1112`, `service/src/pass.rs:1002`, `service/tests/deposits.rs:351,403` | `a_bitcoin_credit_waits_for_six_confirmations_and_an_agreeing_explorer`, `a_final_bitcoin_house_receipt_is_house_funded` |
-| S6d (A), BTC liquidity and unsigned plan | S6b | Today for planner; S1c at the authorization boundary in S6f | `node/src/write.rs:825,850,912`, `node/tests/plan.rs:85,185`; new `node/src/write/house_plan.rs` | `a_deposit_output_cannot_fund_a_withdrawal`, `a_bitcoin_plan_waits_until_the_house_covers_amount_and_fee_at_the_cut` |
-| S6e (A), laptop BTC check and HWI | S6d; H3 spike | Today for emulator and transaction checks | `node/src/write.rs:912` for existing terms checks, `q/18:manual/src/session.rs:40`; new `manual/src/laptop.rs`, `manual/src/laptop/hwi.rs` and `manual/tests/device.rs` | `a_forged_psbt_prevout_is_refused`, `the_laptop_refuses_bitcoin_tampering_and_an_unlisted_destination`, `hwi_returns_the_exact_transaction_and_shows_the_payment` |
-| S6f (A), BTC authorization, preparation and broadcast | S6a, S6d, S6e | S1c, manual journal read and S1b for mainnet | `service/src/lib.rs:1626,2556`, `service/src/pass.rs:2324`, `node/src/write.rs:1672`, `q/18:manual/src/session.rs:40`; new `manual/tests/money_withdrawals.rs` | `the_device_waits_for_the_complete_verified_authorization`, `broadcast_waits_for_the_verified_preparation`, `a_second_live_bitcoin_withdrawal_is_refused_on_both_sides` |
+| S6d (A), BTC liquidity and unsigned plan | S6b | Today for planner; S1c at the authorization boundary in S6f | `node/src/write.rs:434-439,804-813,850-887,912`, `node/tests/plan.rs:85,185`; new `node/src/write/house_plan.rs` | `a_bitcoin_plan_is_built_from_a_funded_watch_only_wallet`, `a_deposit_output_cannot_fund_a_withdrawal`, `a_bitcoin_plan_waits_until_the_house_covers_amount_and_fee_at_the_cut` |
+| S6e0 (A), pin the emulator and run its proof in CI | S6-18, H3 spike | Today | Bring the Trezor pins and setup into CI from `q/h3-device-spike:check/spike-hardware-signer/pins.sh:1-12`, `q/h3-device-spike:check/spike-hardware-signer/run.sh:35-45` and its hash-locked requirements. Wire the probe and the downstream device test run at `.github/workflows/ci.yml:77-104` | `the_pinned_trezor_emulator_reports_the_expected_model`, `a_missing_emulator_fails_the_device_gate` |
+| S6e (A), laptop BTC check and HWI | S6d, S6e0 | Today for emulator and transaction checks | `node/src/write.rs:318,912`, `node/src/lib.rs:527`, `q/18:manual/src/session.rs:40`, `q/18:manual/Cargo.toml:15-23`; new `manual/src/laptop.rs`, `manual/src/laptop/hwi.rs` and `manual/tests/device.rs` | `a_forged_psbt_prevout_is_refused` (daemon offers matching forged data and the node supplies the real prevout), `the_laptop_refuses_bitcoin_tampering_and_an_unlisted_destination`, `the_client_refuses_a_host_passphrase`, `hwi_returns_the_exact_transaction_and_shows_the_payment` |
+| S6f (A), BTC authorization, preparation and broadcast | S6a, S6d, S6e | S1c and manual journal read; S1b for money profile proof | `service/src/lib.rs:1626,2556`, `service/src/pass.rs:2324`, `node/src/write.rs:1672`, `q/18:manual/src/session.rs:40`; new `manual/tests/money_withdrawals.rs` | `the_hot_service_refuses_a_manual_launch`, `a_sweep_or_top_up_on_the_money_journal_is_refused_by_the_daemon` (submit both legacy requests on an open money journal and assert rejection before any write or device call), `the_device_waits_for_the_complete_verified_authorization`, `broadcast_waits_for_the_verified_preparation`, `a_second_live_bitcoin_withdrawal_is_refused_on_both_sides` |
 | S7a (A), Ethereum xpub and fixed bindings | S5b, S6a for binding | Today for public import; journal/address read and operator check for binding | `ethereum/src/lib.rs:324,363`, `ethereum/Cargo.toml:12`, `ethereum/tests/derivation_uses_supplied_index.rs:6`, `service/src/lib.rs:1586`, `Cargo.lock` | `the_ethereum_listener_derives_only_the_two_ceremony_addresses`, `the_money_release_links_no_mnemonic_parser`, `only_usdt_binds_the_ethereum_deposit` |
 | S7b (A), pinned paired reads | S5b | Today; network/contract pins follow V18 for money | `ethereum/src/providers.rs:101,191,229,330,362`, `ethereum/tests/providers.rs:67` | `two_agreeing_providers_on_the_wrong_chain_are_refused`, `the_finalized_cut_requires_both_sources`, `every_genesis_pin_matches_its_independent_source` |
 | S7c (A), finalized Ethereum deposit feed and house funding | S7a, S7b, S9a | Today for feed integration with credit/cursor; binding read for money | `ethereum/src/providers.rs:177,330`, `service/src/pass.rs:1002`, `service/tests/deposits.rs:403`; new `ethereum/src/deposits.rs` | `a_usdt_credit_waits_for_finality_and_receipt_evidence`, `house_usdt_and_direct_eth_funding_are_house_receipts`, `a_lost_cursor_reply_does_not_duplicate_a_credit` |
 | S8a (A), unsigned USDT plan and gas reserve | S5b, S7a, S7b | Today for codec and planner | `ethereum/src/lib.rs:174,283`, `ethereum/Cargo.toml:12`, `Cargo.lock`; new `ethereum/src/transaction.rs` and `ethereum/src/house_plan.rs` | `type_two_bytes_match_anvils_decoder`, `usdt_waits_until_the_finalized_house_covers_tokens_and_gas_reserve` |
-| S8b (A), laptop USDT check and device client | S8a; H3 spike | Today for emulator and signature checks | `q/18:manual/src/session.rs:40`; new `manual/src/laptop/trezor.rs`, `manual/tests/device.rs` from S6e, and S8a's codec | `the_laptop_refuses_tampered_usdt_fields_or_a_wrong_sender`, `the_emulator_shows_the_usdt_recipient_amount_and_fee` |
+| S8b (A), laptop USDT check and device client | S8a, S6e | Today for emulator and signature checks | New `manual/src/laptop/trezor.rs` alongside `q/18:manual/src/session.rs:40`, `manual/tests/device.rs` from S6e and S8a's codec | `the_laptop_refuses_tampered_usdt_fields_or_a_wrong_sender`, `the_emulator_shows_the_usdt_recipient_amount_and_fee`, plus `the_client_refuses_a_host_passphrase` through the USDT entry point |
 | S8c (A), USDT authorization, preparation and broadcast | S6f, S7c, S8b | S1c and S1b for mainnet | `q/18:manual/src/session.rs:40`, `service/src/lib.rs:1626,2556`, `ethereum/src/providers.rs:177`; `manual/tests/money_withdrawals.rs` from S6f | `a_usdt_send_broadcasts_only_the_backed_up_bytes`, `two_daemons_cannot_duplicate_a_usdt_withdrawal`, `the_laptop_refuses_a_second_live_usdt_withdrawal` |
 | S9a (A), receipt evidence shared by feed and outcomes | S7b, H4 fixture | Today | `ethereum/src/providers.rs:177,330`, `ethereum/src/lib.rs:292`, `q/h4-token:contracts/UsdtShapedToken.sol:12,58,121`; new `ethereum/src/receipt_evidence.rs` and `ethereum/tests/receipt_evidence.rs` | `both_receipts_and_block_balances_must_agree`, `fee_paused_and_unexplained_balance_changes_cannot_count` |
 | S9b (A), counted ancestry and pause | S6c, S7c | Checkout watch, cursors and rail pause; S1c and a positioned view where needed for complete outcome ancestry | `service/src/lib.rs:1626,1959`, `service/src/pass.rs:835,1002`, `ethereum/src/providers.rs:341`, `service/tests/deposits.rs:519` | `a_changed_counted_hash_pauses_without_reversal`, `a_provider_failure_pauses_and_leaves_the_cursor` |
 | S9c (A), BTC manual replacement and expiry cancel | S6f | S1c for live unsigned terms and time | `node/src/write.rs:1425,1469,1769`, `node/tests/plan.rs:260,322`, `q/18:manual/src/session.rs:40`; new `manual/src/replacement.rs` and `manual/tests/replacement.rs` | `a_bitcoin_replacement_conflicts_with_every_live_attempt`, `an_expired_unprepared_bitcoin_attempt_is_fenced_by_a_final_house_cancel` |
 | S9d (A), USDT manual replacement and expiry cancel | S8c, S9c for shared command and fee-exception gates | S1c for live unsigned terms and time | `ethereum/src/providers.rs:177`, `q/18:manual/src/session.rs:40`; `ethereum/src/house_plan.rs` from S8a, `manual/src/replacement.rs` and `manual/tests/replacement.rs` from S9c | `only_an_owner_command_reuses_the_live_house_nonce`, `a_cancel_with_the_wrong_house_data_is_refused`, `a_higher_fee_cancel_one_wei_over_excess_is_refused` |
-| S9e (A), BTC final outcomes and recovery | S6c, S6f, S9c | S1c watch and time; checkout R1x route pinned | `node/src/write.rs:727,1769`, `service/src/pass.rs:1349`, `service/tests/recovery.rs:347`, `service/tests/withdrawals.rs:738`; new `manual/tests/money_recovery.rs` | `bitcoin_restarts_from_authorization_and_pays_once_or_is_fenced`, `a_mined_unprepared_bitcoin_attempt_is_recorded_with_its_outcome` |
-| S9f (A), USDT final outcomes and recovery | S8c, S9a, S9d; reuse S9e restart cases | S1c watch and time; checkout recovery and failed execution routes pinned | `ethereum/src/providers.rs:177`, `service/src/lib.rs:1626`, `service/src/pass.rs:1349`; `manual/tests/money_recovery.rs` from S9e | `usdt_restarts_from_authorization_and_pays_once_or_is_fenced`, `a_final_revert_consumes_the_nonce_and_books_only_gas`, `an_uncertain_receipt_keeps_the_hold` |
+| S9e (A), BTC final outcomes and recovery | S6c, S6f, S9c | S1c watch and time. Pin the checkout R1x route | New `manual/tests/money_recovery.rs`, starting from `node/src/write.rs:727,1769`, `service/src/pass.rs:1349`, `service/tests/recovery.rs:347`, `service/tests/withdrawals.rs:738`, `q/18:manual/tests/session.rs:1285-1299` | `bitcoin_restarts_from_authorization_and_pays_once_or_is_fenced`, `a_mined_unprepared_bitcoin_attempt_is_recorded_with_its_outcome`, `a_missing_clock_or_stale_checkpoint_cannot_extend_the_device_window` (carry forward slice 18's named guard, including a rail read that crosses the deadline) |
+| S9f (A), USDT final outcomes and recovery | S8c, S9a, S9d, S9e for shared restart cases | S1c watch and time; checkout recovery and failed execution routes pinned | `ethereum/src/providers.rs:177`, `service/src/lib.rs:1626`, `service/src/pass.rs:1349`; `manual/tests/money_recovery.rs` from S9e | `usdt_restarts_from_authorization_and_pays_once_or_is_fenced`, `a_final_revert_consumes_the_nonce_and_books_only_gas`, `an_uncertain_receipt_keeps_the_hold`; run the S9e device-window proof on USDT too |
 | S10a (A), one W and finalized H, BTC reconciliation | S6c, S9e | Positioned reconciliation view; current cut/reconcile for fixture work | `service/src/lib.rs:2089,2168`, `service/src/pass.rs:474,568`, `service/tests/reconciliation.rs:261,446` | `mixed_journal_positions_cannot_reconcile`, `a_bitcoin_in_flight_payment_creates_no_difference`, `a_bitcoin_shortage_or_surplus_pauses_and_pages` |
 | S10b (A), USDT and gas at the same cut | S10a, S9f | Positioned reconciliation view, with the current reconciliation entries for actual gas (1zzh V13) | `service/src/lib.rs:2098,2168`, `service/src/pass.rs:667`, `ethereum/src/providers.rs:330`, `service/tests/reconciliation.rs:261` | `unrecorded_final_gas_counts_once_at_the_token_cut`, `a_usdt_or_gas_difference_pauses_and_pages`, `a_busy_rail_with_two_live_withdrawals_is_detected` |
 | S10c (A), manual reversal and resume checks | S9b, S10b | Existing remove, reopen and two-key resume routes; verify mainnet behavior at the integration gate (1zzh section 7) | `service/src/lib.rs:2010`, `service/src/pass.rs:835`, `service/tests/deposits.rs:519`; new `manual/src/reversal.rs` and `manual/tests/reversal.rs` | `a_still_canonical_credit_or_one_signature_cannot_reverse`, `a_lost_completion_restores_the_hold`, `a_clean_cut_and_two_keys_are_required_to_resume` |
@@ -305,7 +343,9 @@ Use 1zzh section 5 as the gate table. Exercise the full ordinary path, refusal p
 replacement race, expiry and high-fee stall, reorganisation and signed reversal, restore and
 closing. For the fee exception, include exact excess, one unit short, above the cap ceiling and
 missing second signature. For BTC and USDT include a crash at each V19.6 boundary, lost replies
-and a new daemon holder. For closing cover an unattempted request, a blocked live withdrawal,
+and a new daemon holder. Restore after the device window but before writer expiry and check that
+the hold stays, the device is never asked and the recovery cancel becomes eligible at proved
+expiry. For closing cover an unattempted request, a blocked live withdrawal,
 both customer obligations and exchange accounts, and a late arrival after the final cut.
 
 Owner and real-device gates are V3, V9, V14, V17 and V21. The two-chain dress rehearsal uses
@@ -350,8 +390,9 @@ brief corrections.
 
 For Money v0, follow 1zzh's amendments to exchange specs 1m, 1zs and 1zp and this spec's
 custody boundaries. The earlier custody spec 3a-3 service flow remains the reference for the
-test service. Spec 3b remains the provider and token reference where consistent with 1zzh.
-This commit changes spec 6 only.
+test service. Spec 3b supplies the provider and token details where consistent with 1zzh.
+Its internal operations, records, acceptance rows and wind-down steps for moving funds from a
+deposit address are deferred by 1zzh section 3. Use V4, V17 and this spec's build order for Money v0.
 
 ## 9. Not verified
 
