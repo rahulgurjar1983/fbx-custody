@@ -16,8 +16,8 @@ use fbx_custody_api::{
 
 use crate::{
     Attempt, CallError, Clock, Dispatch, Disposition, Evidence, Exchange, Fenced, Gate,
-    JournaledAttempt, Landing, Lease, Prepared, Proven, Reading, Recorded, Renewal, Restored,
-    Reversal, Standing, Verdict, Watch, Watched, Withdrawal, WithdrawalState, dispatch,
+    JournaledAttempt, Landing, Lease, Posted, Proven, Reading, Recorded, Renewal, Restored,
+    Reversal, Sealed, Standing, Verdict, Watch, Watched, Withdrawal, WithdrawalState, dispatch,
 };
 
 /// Confirmations that make a block final (spec 3, "Finality").
@@ -226,7 +226,7 @@ pub struct Service<C, B> {
     rails: Vec<Rail<B>>,
     watch_blocks: u64,
     fee_cap: Option<Amount>,
-    prepared: HashMap<(u64, u32), Prepared>,
+    prepared: HashMap<(u64, u32), Posted>,
     retries: HashMap<(u64, u32), Retry>,
     stuck: HashMap<(u64, u32), u64>,
     refusals: HashMap<(String, Step), String>,
@@ -743,7 +743,7 @@ struct Run<'a, C, B, P> {
     rail: &'a Rail<B>,
     watch_blocks: u64,
     fee_cap: Option<Amount>,
-    prepared: &'a mut HashMap<(u64, u32), Prepared>,
+    prepared: &'a mut HashMap<(u64, u32), Posted>,
     retries: &'a mut HashMap<(u64, u32), Retry>,
     stuck: &'a mut HashMap<(u64, u32), u64>,
     refusals: &'a mut HashMap<(String, Step), String>,
@@ -1574,7 +1574,7 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
         let fenced = self.fenced()?;
         let prepared = match self
             .gate
-            .prepared(self.exchange, fenced, id, &signed, self.lease.bound())
+            .hot_prepared(self.exchange, fenced, id, &signed, self.lease.bound())
             .await
         {
             Ok(prepared) => prepared,
@@ -3042,7 +3042,7 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
         let fenced = self.fenced()?;
         let prepared = match self
             .gate
-            .prepared(self.exchange, fenced, id, signed, self.lease.bound())
+            .hot_prepared(self.exchange, fenced, id, signed, self.lease.bound())
             .await
         {
             Ok(prepared) => prepared,
@@ -3162,26 +3162,26 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
     async fn broadcast(&mut self, attempt: &JournaledAttempt) -> Result<Option<Broadcast>, End> {
         let id = attempt.withdrawal();
         let restored = self.restored(attempt)?;
-        let read_back = if let Some(prepared) = self.prepared.get(&(id, attempt.attempt)) {
-            prepared.read_back(restored.signed())
+        let read_back = if let Some(posted) = self.prepared.get(&(id, attempt.attempt)) {
+            posted.read_back(self.exchange, &restored)
         } else {
             let fenced = self.fenced()?;
-            let prepared = match self
+            let posted = match self
                 .gate
                 .prepared(
                     self.exchange,
                     fenced,
                     id,
-                    restored.signed(),
+                    Sealed::Journaled(&restored),
                     self.lease.bound(),
                 )
                 .await
             {
-                Ok(prepared) => prepared,
+                Ok(posted) => posted,
                 Err(e) => return Err(self.exchange_failed(Step::Withdrawals, &e)),
             };
-            let read_back = prepared.read_back(restored.signed());
-            self.prepared.insert((id, attempt.attempt), prepared);
+            let read_back = posted.read_back(self.exchange, &restored);
+            self.prepared.insert((id, attempt.attempt), posted);
             read_back
         };
         let Some(prepared) = read_back else {
