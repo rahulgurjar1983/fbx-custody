@@ -245,6 +245,7 @@ async fn served(exchange: &Exchange, rail: &str, journal: &str) -> Result<String
 
 fn lost_text(why: &NotHeld) -> String {
     match why {
+        NotHeld::AlreadyHeld => "this lease is already held here".to_owned(),
         NotHeld::Over => "the lease's deadline passed before its renewal".to_owned(),
         NotHeld::Token(token) => format!("the lease answered token {token}"),
         NotHeld::Standby => "another holder has the lease".to_owned(),
