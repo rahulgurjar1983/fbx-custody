@@ -1805,6 +1805,112 @@ async fn with_leaky_node(refuses: bool) -> (World, Ended) {
     (world, ended)
 }
 
+/// Our node, except that it plans each send for withdrawal `0` followed by the asked id: the same
+/// coins, payment and change, so the device's answer passes the verifier as that other
+/// withdrawal's checked bytes.
+struct Elsewhere {
+    node: BitcoinNode,
+}
+
+impl Node for Elsewhere {
+    async fn plan(
+        &self,
+        withdrawal: &str,
+        attempt: u32,
+        to: &Address,
+        amount: u64,
+        live: &[Outpoint],
+    ) -> Result<Terms, CustodyError> {
+        Node::plan(&self.node, withdrawal, attempt, to, amount, live).await
+    }
+
+    async fn planned(&self, terms: &Terms, fee_cap: u64) -> Result<Planned, CustodyError> {
+        let elsewhere = Terms {
+            withdrawal: format!("0{}", terms.withdrawal),
+            ..terms.clone()
+        };
+        Node::planned(&self.node, &elsewhere, fee_cap).await
+    }
+
+    fn signed_as_planned(
+        &self,
+        planned: &Planned,
+        hex: &str,
+    ) -> Result<CheckedSigned, CustodyError> {
+        Node::signed_as_planned(&self.node, planned, hex)
+    }
+
+    fn restore(&self, id: u64, attempt: &Attempt) -> Result<Signed, CustodyError> {
+        Node::restore(&self.node, id, attempt)
+    }
+
+    async fn broadcast(&self, gated: &Gated) -> Result<Broadcast, CustodyError> {
+        Node::broadcast(&self.node, gated).await
+    }
+
+    async fn status(&self, signed: &Signed) -> Result<Status, CustodyError> {
+        Node::status(&self.node, signed).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn checked_bytes_of_another_withdrawal_are_never_posted_under_this_ones_id() {
+    let world = World::new().await;
+    let clock = TestClock::default();
+    let lease = Lease::new(world.holder, clock.clone());
+    let driver = Driver::start(&clock, &lease);
+    let owner = Owner::reads(&world.chain, &clock, Duration::ZERO).await;
+    let signed = owner.signed();
+    let session = Session::new(
+        world.client(),
+        lease,
+        RAIL,
+        &world.journal,
+        Elsewhere {
+            node: world.chain.backend().await,
+        },
+        owner,
+        FEE_CAP,
+    );
+    let steps = async {
+        verify_record(&world, &driver, "attempt_authorized").await;
+        let prepared = driver
+            .wait_for("withdrawal_prepared", || async {
+                if let Some(record) = world.record("withdrawal_prepared").await {
+                    return Some(Some(record));
+                }
+                driver.has_ended().then_some(None)
+            })
+            .await;
+        if let Some(prepared) = prepared {
+            world
+                .verify_through(prepared["seq"].as_u64().expect("a seq"))
+                .await;
+        }
+    };
+    let (ended, ()) = driver.both(session.withdraw(world.id), steps).await;
+    let other = format!("0{}", world.id);
+    assert!(
+        matches!(&ended, Ended::Refused(text) if text.contains("prepared: nothing is sent to the exchange") && text.contains(&format!("withdrawal {other}, not {}", world.id))),
+        "withdrawal {other}'s checked bytes are refused before the post: {ended:?}"
+    );
+    let signed = signed.lock().expect("the device's log").clone();
+    assert_eq!(signed.len(), 1, "the device signed once");
+    let records = world.records().await;
+    assert!(
+        records
+            .iter()
+            .all(|r| r["kind"] != "withdrawal_prepared" && !r.to_string().contains(&signed[0])),
+        "nothing is posted: {:?}",
+        pilot::kinds(&records)
+    );
+    let txid = bitcoin::consensus::encode::deserialize_hex::<bitcoin::Transaction>(&signed[0])
+        .expect("a transaction")
+        .compute_txid()
+        .to_string();
+    assert!(!world.seen(&txid), "the node never has it");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn refuses_a_signature_that_does_not_verify() {
     refused_before_posting(

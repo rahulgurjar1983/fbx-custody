@@ -93,29 +93,29 @@ fn main() {
 GATE_CONTROL = (
     "fbx-custody-manual",
     "fbx-gate-control-probe",
-    """//! Probe: an attempt restored from the journal's bytes by the manual adapter's node, handed to
-//! its broadcast through the gate.
+    """//! Probe: an attempt the journal holds, restored by the manual adapter's node against its row,
+//! posted, read back and handed to its broadcast through the gate.
 
 use std::time::Duration;
 
 use fbx_custody_manual::Node;
-use fbx_custody_service::{Attempt, Exchange, Fenced, Gate};
+use fbx_custody_service::{Exchange, Fenced, Gate, JournaledAttempt, Sealed};
 
 async fn gated<N: Node>(
     node: &N,
     gate: &mut Gate,
     exchange: &Exchange,
     fenced: Fenced,
-    attempt: &Attempt,
+    journaled: &JournaledAttempt,
 ) {
-    if let Ok(restored) = node.restore(1, attempt)
+    let bound = Duration::from_secs(1);
+    if let Ok(decoded) = node.restore(journaled.withdrawal(), journaled.row())
+        && let Some(restored) = journaled.restored(exchange, decoded)
         && let Ok(posted) = gate
-            .prepared(exchange, fenced, 1, &restored, Duration::from_secs(1))
+            .prepared(exchange, fenced, 1, Sealed::Journaled(&restored), bound)
             .await
-        && let Some(read_back) = posted.read_back(&restored)
-        && let Ok(Ok(gated)) = gate
-            .gated(exchange, &read_back, Duration::from_secs(1))
-            .await
+        && let Some(read_back) = posted.read_back(exchange, &restored)
+        && let Ok(Ok(gated)) = gate.gated(exchange, &read_back, bound).await
     {
         let _answer = node.broadcast(&gated).await;
     }
@@ -319,7 +319,7 @@ use std::time::Duration;
 use fbx_custody_api::CustodyError;
 use fbx_custody_manual::Node;
 use fbx_custody_node::{BitcoinNode, CheckedSigned, Planned};
-use fbx_custody_service::{Exchange, Fenced, Gate};
+use fbx_custody_service::{Exchange, Fenced, Gate, Sealed};
 
 async fn posted<N: Node>(
     node: &N,
@@ -330,8 +330,9 @@ async fn posted<N: Node>(
     hex: &str,
 ) {
     if let Ok(checked) = node.signed_as_planned(planned, hex) {
+        let bound = Duration::from_secs(1);
         let _posted = gate
-            .prepared(exchange, fenced, 1, checked.signed(), Duration::from_secs(1))
+            .prepared(exchange, fenced, 1, Sealed::Checked(&checked), bound)
             .await;
     }
 }
@@ -538,7 +539,7 @@ PROVENANCE_CONTROL = (
 use std::time::Duration;
 
 use fbx_custody_manual::Node;
-use fbx_custody_service::{Exchange, Fenced, Gate, JournaledAttempt, Restored};
+use fbx_custody_service::{Exchange, Fenced, Gate, JournaledAttempt, Restored, Sealed};
 
 async fn restored<N: Node>(node: &N, gate: &Gate, exchange: &Exchange, fenced: Fenced) {
     let bound = Duration::from_secs(1);
@@ -547,10 +548,10 @@ async fn restored<N: Node>(node: &N, gate: &Gate, exchange: &Exchange, fenced: F
         && let Ok(decoded) = node.restore(journaled.withdrawal(), journaled.row())
         && let Some(restored) = journaled.restored(exchange, decoded)
         && let Ok(posted) = gate
-            .prepared(exchange, fenced, 1, restored.signed(), bound)
+            .prepared(exchange, fenced, 1, Sealed::Journaled(&restored), bound)
             .await
     {
-        let _read_back = posted.read_back(restored.signed());
+        let _read_back = posted.read_back(exchange, &restored);
         let _through: bool = restored.through(exchange);
     }
     if let Ok(listed) = exchange.withdrawals("BTC/bitcoin-regtest", bound).await
@@ -568,20 +569,161 @@ fn main() {
 """,
 )
 
+POSTED = "only_checked_or_journal_restored_bytes_can_be_posted"
+READBACK = "a_prepared_record_cannot_gate_caller_supplied_bytes"
+SEAL_PROBES = [
+    (
+        POSTED,
+        "a bare Signed, a copy taken out of checked device bytes, and a hand-built Signed, at the typed post",
+        "fbx-post-bytes-probe",
+        """//! Probe: a bare `Signed`, a copy taken out of checked device bytes, and a hand-built `Signed`,
+//! posted through the typed post.
+
+use std::time::Duration;
+
+use fbx_custody_api::{Amount, AttemptKind, Signed};
+use fbx_custody_node::CheckedSigned;
+use fbx_custody_service::{Exchange, Fenced, Gate, Sealed};
+
+async fn posted(
+    gate: &Gate,
+    exchange: &Exchange,
+    fenced: Fenced,
+    bare: &Signed,
+    checked: &CheckedSigned,
+) {
+    let bound = Duration::from_secs(1);
+    let copy = checked.signed().clone();
+    let hand_built = Signed {
+        withdrawal: "1".to_owned(),
+        attempt: 1,
+        kind: AttemptKind::Send,
+        tx: "00".to_owned(),
+        txid: "00".to_owned(),
+        inputs: Vec::new(),
+        fee: Amount::from(1u64),
+        change: None,
+    };
+    let _bare = gate.prepared(exchange, fenced, 1, bare, bound).await;
+    let _copy = gate
+        .prepared(exchange, fenced, 1, Sealed::Checked(&copy), bound)
+        .await;
+    let _hand_built = gate
+        .prepared(exchange, fenced, 1, Sealed::Journaled(&hand_built), bound)
+        .await;
+}
+
+fn main() {
+    let _probe = posted;
+}
+""",
+        ["error[E0308]"] * 3,
+        [
+            "expected `Sealed<",
+            "expected `&CheckedSigned`, found `&Signed`",
+            "expected `&Restored`, found `&Signed`",
+        ],
+    ),
+    (
+        POSTED,
+        "the exchange client's raw serializer and the hot pass's route, called from outside the service",
+        "fbx-post-raw-probe",
+        """//! Probe: the exchange client's raw `prepared` serializer and the hot pass's route, called from
+//! outside the service with a bare `Signed`.
+
+use std::time::Duration;
+
+use fbx_custody_api::Signed;
+use fbx_custody_service::{Exchange, Fenced, Gate};
+
+async fn raw(gate: &Gate, exchange: &Exchange, fenced: Fenced, signed: &Signed) {
+    let bound = Duration::from_secs(1);
+    let _raw = exchange.prepared(fenced, 1, signed, bound).await;
+    let _hot = gate.hot_prepared(exchange, fenced, 1, signed, bound).await;
+}
+
+fn main() {
+    let _probe = raw;
+}
+""",
+        ["error[E0624]"] * 2,
+        [
+            "method `prepared` is private",
+            "method `hot_prepared` is private",
+        ],
+    ),
+    (
+        READBACK,
+        "a posted record read back with a bare or a hand-built Signed, or handed to the gate with no bytes read back",
+        "fbx-read-back-probe",
+        """//! Probe: a posted record read back with a bare or a hand-built `Signed`, and handed to the gate
+//! with no bytes read back.
+
+use std::time::Duration;
+
+use fbx_custody_api::{Amount, AttemptKind, Signed};
+use fbx_custody_service::{Exchange, Gate, Posted, Prepared};
+
+async fn gated(
+    gate: &mut Gate,
+    exchange: &Exchange,
+    posted: &Posted,
+    bare: &Signed,
+) -> [Option<Prepared>; 2] {
+    let hand_built = Signed {
+        withdrawal: "1".to_owned(),
+        attempt: 1,
+        kind: AttemptKind::Send,
+        tx: "00".to_owned(),
+        txid: "00".to_owned(),
+        inputs: Vec::new(),
+        fee: Amount::from(1u64),
+        change: None,
+    };
+    let _gated = gate.gated(exchange, posted, Duration::from_secs(1)).await;
+    [
+        posted.read_back(exchange, bare),
+        posted.read_back(exchange, &hand_built),
+    ]
+}
+
+fn main() {
+    let _probe = gated;
+}
+""",
+        ["error[E0308]"] * 3,
+        [
+            "expected `&Restored`, found `&Signed`",
+            "expected `&Prepared`, found `&Posted`",
+        ],
+    ),
+]
+FIXTURE_POST = (
+    "fbx-custody-service",
+    "fbx-fixture-post-probe",
+    """//! Probe: the test fixtures' post of bytes they made themselves, named from outside the crate.
+
+fn main() {
+    let _fixture = fbx_custody_service::Exchange::prepared_for_test;
+}
+""",
+    "named `prepared_for_test` found for struct `Exchange`",
+)
+
 env = {k: v for k, v in os.environ.items() if not (k.startswith("CARGO_") and k != "CARGO_HOME") and k not in {"RUSTFLAGS", "RUSTDOCFLAGS"}}
 env["CARGO_TARGET_DIR"] = str(TARGET)
 with tempfile.TemporaryDirectory() as tmp:
     work = Path(tmp) / "ws"
     shutil.copytree(ROOT, work, ignore=shutil.ignore_patterns("target", ".git"))
     probes = [(crate, name, source) for crate, _, name, source, _ in HOOKS + GATE_PROBES + PAIR_PROBES + CHECKED_PROBES] + [GATE_CONTROL, SPLIT_PROBE, SPLIT_CONTROL, OUTCOMES_PROBE, OUTCOMES_HOT, CHECKED_CONTROL, PLAN_PROBE, PLAN_CONTROL]
-    probes += [("fbx-custody-manual", name, source) for _, _, name, source, _, _ in PROVENANCE_PROBES] + [PROVENANCE_CONTROL]
+    probes += [("fbx-custody-manual", name, source) for _, _, name, source, _, _ in PROVENANCE_PROBES + SEAL_PROBES] + [PROVENANCE_CONTROL, FIXTURE_POST[:3]]
     for crate, name, source in probes:
         bins = work / "crates" / crate / "src" / "bin"
         bins.mkdir(exist_ok=True)
         (bins / f"{name}.rs").write_text(source)
 
-    def check(crate, name, *profile):
-        return subprocess.run([*CARGO, "check", "-p", crate, "--features", "test-util", "--bin", name, "--locked", "--color", "never", *profile], cwd=work, env=env, capture_output=True, text=True)
+    def check(crate, name, *profile, features=("--features", "test-util")):
+        return subprocess.run([*CARGO, "check", "-p", crate, *features, "--bin", name, "--locked", "--color", "never", *profile], cwd=work, env=env, capture_output=True, text=True)
 
     for crate, hook, name, _, missing in HOOKS:
         r = check(crate, name)
@@ -593,6 +735,33 @@ with tempfile.TemporaryDirectory() as tmp:
             sys.exit(f"FAIL {hook} is reachable in a release build with the feature test-util (exit {r.returncode}): expected error: {missing}\n{r.stderr}")
         print(f"{hook}, release profile, feature test-util: exit {r.returncode}, {missing}")
     print("PASS the stop point, the test clock and the device emulator exist only in a debug build with the feature test-util")
+
+    failed = []
+    for owner, what, name, _, codes, texts in SEAL_PROBES:
+        r = check("fbx-custody-manual", name)
+        got = sorted(line.split(":", 1)[0] for line in r.stderr.splitlines() if line.startswith("error") and not line.startswith("error: could not compile"))
+        due = f"due to {len(codes)} previous errors"
+        if r.returncode == 0 or got != sorted(codes) or due not in r.stderr or not all(t in r.stderr for t in texts):
+            failed.append(f"{owner}: {what}")
+            print(f"FAIL {owner}: {what} builds, or fails for another reason (exit {r.returncode}): expected exactly {', '.join(codes)} and the texts {', '.join(texts)}\n{r.stderr}")
+        else:
+            print(f"{owner}: {what}: exit {r.returncode}, exactly {', '.join(codes)}: {', '.join(texts)}")
+    crate, name, _, missing = FIXTURE_POST
+    r = check(crate, name)
+    if r.returncode != 0:
+        failed.append(f"{POSTED} fixture control")
+        print(f"FAIL control: the fixtures' Exchange::prepared_for_test must build in the dev profile with the feature test-util, as the tests do (exit {r.returncode})\n{r.stderr}")
+    else:
+        print("control: the fixtures' Exchange::prepared_for_test builds in the dev profile with the feature test-util, exit 0")
+    for label, features in (("with the feature test-util", ("--features", "test-util")), ("with no feature", ())):
+        r = check(crate, name, "--release", features=features)
+        if r.returncode == 0 or missing not in r.stderr or "due to 1 previous error" not in r.stderr:
+            failed.append(f"{POSTED}: release {label}")
+            print(f"FAIL {POSTED}: Exchange::prepared_for_test is reachable in a release build {label}, or the probe fails for another reason (exit {r.returncode}): expected exactly one error: {missing}\n{r.stderr}")
+        else:
+            print(f"{POSTED}: Exchange::prepared_for_test, release profile {label}: exit {r.returncode}, exactly one error: {missing}")
+    if failed:
+        sys.exit(f"FAIL {POSTED} and {READBACK}: {'; '.join(failed)}")
 
     for crate, what, name, _, errors in GATE_PROBES:
         r = check(crate, name)
@@ -612,8 +781,8 @@ with tempfile.TemporaryDirectory() as tmp:
     crate, name, _ = GATE_CONTROL
     r = check(crate, name)
     if r.returncode != 0:
-        sys.exit(f"FAIL control: journal bytes restored by the manual node must reach its broadcast through Gate::prepared, Prepared::read_back and Gate::gated (exit {r.returncode})\n{r.stderr}")
-    print("control: journal bytes restored by the manual node reach its broadcast through Gate::prepared, Prepared::read_back and Gate::gated, exit 0")
+        sys.exit(f"FAIL control: journal bytes restored by the manual node against their row must reach its broadcast through Gate::prepared, Posted::read_back and Gate::gated (exit {r.returncode})\n{r.stderr}")
+    print("control: journal bytes restored by the manual node against their row reach its broadcast through Gate::prepared, Posted::read_back and Gate::gated, exit 0")
     crate, name, _ = SPLIT_PROBE
     r = check(crate, name)
     expected = [f"error[E0599]: no method named `{m}` found" for m in SPLIT_METHODS]
@@ -648,9 +817,9 @@ with tempfile.TemporaryDirectory() as tmp:
     r = check(crate, name)
     if r.returncode != 0:
         failed.append(f"{CHECKED} control")
-        print(f"FAIL control: BitcoinNode::signed_as_planned must answer CheckedSigned, and its bytes must reach Gate::prepared through the manual adapter's Node (exit {r.returncode})\n{r.stderr}")
+        print(f"FAIL control: BitcoinNode::signed_as_planned must answer CheckedSigned, and it must reach Gate::prepared as Sealed::Checked through the manual adapter's Node (exit {r.returncode})\n{r.stderr}")
     else:
-        print("control: BitcoinNode::signed_as_planned answers CheckedSigned, and its bytes reach Gate::prepared through the manual adapter's Node, exit 0")
+        print("control: BitcoinNode::signed_as_planned answers CheckedSigned, and it reaches Gate::prepared as Sealed::Checked through the manual adapter's Node, exit 0")
     crate, name, _ = PLAN_PROBE
     r = check(crate, name)
     expected = [f"error[E0616]: field `{f}` of struct `Planned` is private" for f in PLAN_FIELDS]
@@ -682,9 +851,9 @@ with tempfile.TemporaryDirectory() as tmp:
     r = check(crate, name)
     if r.returncode != 0:
         failed.append(f"{PROVENANCE} control")
-        print(f"FAIL control: an attempt watch and withdrawals answered must restore through the manual node, become Restored against its row on the same exchange, and reach Gate::prepared and Prepared::read_back (exit {r.returncode})\n{r.stderr}")
+        print(f"FAIL control: an attempt watch and withdrawals answered must restore through the manual node, become Restored against its row on the same exchange, and reach Gate::prepared as Sealed::Journaled and Posted::read_back (exit {r.returncode})\n{r.stderr}")
     else:
-        print("control: an attempt watch and withdrawals answered restores through the manual node, becomes Restored against its row on the same exchange, and reaches Gate::prepared and Prepared::read_back, exit 0")
+        print("control: an attempt watch and withdrawals answered restores through the manual node, becomes Restored against its row on the same exchange, and reaches Gate::prepared as Sealed::Journaled and Posted::read_back, exit 0")
     if failed:
         sys.exit(f"FAIL {PROVENANCE} and {SEALED}: {'; '.join(failed)}")
 print(f"PASS {GATE}: the manual node broadcasts only gated bytes, and only the gate makes them")
@@ -695,3 +864,5 @@ print(f"PASS {CHECKED}: only BitcoinNode::signed_as_planned makes CheckedSigned,
 print(f"PASS {PLAN}: a plan's fields are read through accessors and cannot be assigned outside our node")
 print(f"PASS {PROVENANCE}: only a JournaledAttempt that watch or withdrawals decoded makes Restored bytes; a raw restore or a hand-built Attempt does not")
 print(f"PASS {SEALED}: a JournaledAttempt and Restored bytes have no struct literal, no assignable field, no write through the row and no Clone of Restored outside the service")
+print(f"PASS {POSTED}: Gate::prepared takes only Sealed::Checked or Sealed::Journaled; no bare, copied or hand-built Signed reaches a post from outside the service, and the fixtures' post exists only in a debug build with the feature test-util")
+print(f"PASS {READBACK}: only Posted::read_back with Restored bytes makes the Prepared the gate takes; a posted record with a bare or hand-built Signed, or alone, gives no Gated")
