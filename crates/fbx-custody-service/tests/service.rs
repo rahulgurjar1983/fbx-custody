@@ -1271,15 +1271,14 @@ async fn a_blocked_output_does_not_stop_a_drop_or_a_check() {
         });
         assert_eq!(written.recv(), Ok("lease held"));
         let blocked_now = format!("{pass:?}");
-        if blocked_now.contains("state: Mutex { data: <locked>") {
+        if !blocked_now.contains("LeaseState {") {
             on.wrong.push(format!(
                 "timer {timer}: the lease's lock is held while its line is written"
             ));
         } else {
             let held = pass.holds(&epoch);
             pass.drop_lease();
-            if !held || pass.holds(&epoch) || !blocked_now.contains("lines: Mutex { data: <locked>")
-            {
+            if !held || pass.holds(&epoch) || blocked_now.contains("LeaseLines {") {
                 on.wrong.push(format!(
                     "timer {timer}: held before the drop: {held}; {blocked_now}; after: {pass:?}"
                 ));
