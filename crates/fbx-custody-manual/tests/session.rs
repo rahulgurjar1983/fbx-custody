@@ -29,7 +29,7 @@ use fbx_custody_api::{
     Terms,
 };
 use fbx_custody_manual::{Device, Ended, Node, RENEW_EVERY, Session};
-use fbx_custody_node::{BitcoinNode, Planned};
+use fbx_custody_node::{BitcoinNode, CheckedSigned, Planned};
 use fbx_custody_service::{
     Attempt, Clock, Exchange, FIRST_CALL_BOUND, Gated, Holder, Lease, TICK, TestClock,
 };
@@ -671,7 +671,7 @@ impl Owner {
 
     fn change_of(outputs: &[(String, u64)], planned: &Planned) -> usize {
         let change =
-            usize::try_from(planned.change.expect("the plan has change")).expect("in range");
+            usize::try_from(planned.change().expect("the plan has change")).expect("in range");
         assert!(change < outputs.len(), "the change is one of the outputs");
         change
     }
@@ -702,17 +702,17 @@ impl Device for Owner {
             How::SignsInUpperCase => self.signs(planned).await.to_uppercase(),
             How::CorruptsASignature => with_first_signature(&self.signs(planned).await, corrupted),
             How::HighS => with_first_signature(&self.signs(planned).await, |sig| high_s(&sig)),
-            How::SighashNone => self.process(&planned.psbt, "NONE"),
-            How::SighashSingleAnyoneCanPay => self.process(&planned.psbt, "SINGLE|ANYONECANPAY"),
-            How::MovesTheChange => self.rebuilt(&planned.psbt, |outputs, _| {
+            How::SighashNone => self.process(planned.psbt(), "NONE"),
+            How::SighashSingleAnyoneCanPay => self.process(planned.psbt(), "SINGLE|ANYONECANPAY"),
+            How::MovesTheChange => self.rebuilt(planned.psbt(), |outputs, _| {
                 let change = Self::change_of(outputs, planned);
                 outputs[change].0 = stranger;
             }),
-            How::PaysMoreFee => self.rebuilt(&planned.psbt, |outputs, _| {
+            How::PaysMoreFee => self.rebuilt(planned.psbt(), |outputs, _| {
                 let change = Self::change_of(outputs, planned);
                 outputs[change].1 -= 1_000;
             }),
-            How::OtherLockTime => self.rebuilt(&planned.psbt, |_, lock_time| *lock_time += 1),
+            How::OtherLockTime => self.rebuilt(planned.psbt(), |_, lock_time| *lock_time += 1),
         };
         self.signed
             .lock()
@@ -757,7 +757,11 @@ impl Node for Leaky {
         Node::planned(&self.node, terms, fee_cap).await
     }
 
-    fn signed_as_planned(&self, planned: &Planned, hex: &str) -> Result<Signed, CustodyError> {
+    fn signed_as_planned(
+        &self,
+        planned: &Planned,
+        hex: &str,
+    ) -> Result<CheckedSigned, CustodyError> {
         Node::signed_as_planned(&self.node, planned, hex)
     }
 
