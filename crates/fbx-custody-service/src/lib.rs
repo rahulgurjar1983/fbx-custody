@@ -3261,7 +3261,7 @@ mod tests {
         let gate = Gate::new();
         let ours = restored(&watch(exchange.link), 12, 1, exchange.link);
         let under_another_id = gate
-            .prepared(&exchange, fenced, 13, Sealed::Journaled(&ours), TICK)
+            .prepared(&exchange, fenced, 13, 1, Sealed::Journaled(&ours), TICK)
             .await;
         assert!(
             matches!(&under_another_id, Err(CallError::Unsent(why)) if why.contains("withdrawal 12, not 13")),
@@ -3269,18 +3269,57 @@ mod tests {
         );
         let elsewhere = restored(&watch(other), 12, 1, other);
         let through_another_client = gate
-            .prepared(&exchange, fenced, 12, Sealed::Journaled(&elsewhere), TICK)
+            .prepared(
+                &exchange,
+                fenced,
+                12,
+                1,
+                Sealed::Journaled(&elsewhere),
+                TICK,
+            )
             .await;
         assert!(
             matches!(&through_another_client, Err(CallError::Unsent(why)) if why.contains("another exchange client")),
             "bytes read through another client are not posted through this one: {through_another_client:?}"
         );
         let unrefused = gate
-            .prepared(&exchange, fenced, 12, Sealed::Journaled(&ours), TICK)
+            .prepared(&exchange, fenced, 12, 1, Sealed::Journaled(&ours), TICK)
             .await;
         assert!(
             matches!(&unrefused, Err(CallError::Unreachable(_))),
             "the control: the row's own bytes under its own id are sent: {unrefused:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bytes_are_posted_only_as_the_attempt_they_are_of() {
+        let exchange = exchange();
+        let fenced = Fenced {
+            holder: Holder::random(),
+            token: 1,
+        };
+        let gate = Gate::new();
+        let ours = restored(&watch(exchange.link), 12, 1, exchange.link);
+        let as_another_attempt = gate
+            .prepared(&exchange, fenced, 12, 2, Sealed::Journaled(&ours), TICK)
+            .await;
+        assert!(
+            matches!(&as_another_attempt, Err(CallError::Unsent(why)) if why.contains("attempt 1, not 2")),
+            "attempt 1's bytes are not posted as attempt 2's: {as_another_attempt:?}"
+        );
+        let hot = gate
+            .hot_prepared(&exchange, fenced, 12, 2, ours.signed(), TICK)
+            .await;
+        assert!(
+            matches!(&hot, Err(CallError::Unsent(why)) if why.contains("attempt 1, not 2")),
+            "the hot pass's route does not post attempt 1's bytes as attempt 2's: {hot:?}"
+        );
+        let unrefused = gate
+            .prepared(&exchange, fenced, 12, 1, Sealed::Journaled(&ours), TICK)
+            .await;
+        assert!(
+            matches!(&unrefused, Err(CallError::Unreachable(_))),
+            "the control: the bytes posted as their own attempt are sent: {unrefused:?}"
         );
     }
 
