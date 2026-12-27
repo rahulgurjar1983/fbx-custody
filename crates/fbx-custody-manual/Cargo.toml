@@ -14,6 +14,7 @@ path = "src/session.rs"
 
 [features]
 test-util = ["fbx-custody-node/test-util", "dep:url"]
+hot-wallet = ["fbx-custody-service/hot-wallet"]
 
 [dependencies]
 fbx-custody-api = { path = "../fbx-custody-api" }
@@ -23,7 +24,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"
 url = { version = "2", optional = true }
 
 [dev-dependencies]
-fbx-custody-manual = { path = ".", features = ["test-util"] }
+fbx-custody-manual = { path = ".", features = ["test-util", "hot-wallet"] }
 aws-lc-rs = "1"
 bitcoin = { version = "0.32", default-features = false, features = ["std", "serde"] }
 corepc-node = { version = "0.12", features = ["30_2"] }

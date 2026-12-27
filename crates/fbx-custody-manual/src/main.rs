@@ -66,9 +66,9 @@ async fn main() -> ExitCode {
     }
 }
 
-/// `withdraw` with the slice's device emulator, the one signer a debug build with the feature
-/// `test-util` has.
-#[cfg(all(feature = "test-util", debug_assertions))]
+/// `withdraw` with the slice's device emulator, the one signer a debug build with the features
+/// `test-util` and `hot-wallet` has.
+#[cfg(all(feature = "test-util", feature = "hot-wallet", debug_assertions))]
 async fn withdraw(exchange: Exchange, listener: &Listener, rail: &str, id: u64) -> ExitCode {
     if std::env::var("FBX_MANUAL_DEVICE").as_deref() != Ok("emulator") {
         return refuse("FBX_MANUAL_DEVICE: this build signs only with the emulator");
@@ -105,7 +105,7 @@ async fn withdraw(exchange: Exchange, listener: &Listener, rail: &str, id: u64) 
 
 /// `withdraw` in a build with no device signer: refused before any node is contacted, so no
 /// wallet is opened or made on the owner's node, and nothing is authorized.
-#[cfg(not(all(feature = "test-util", debug_assertions)))]
+#[cfg(not(all(feature = "test-util", feature = "hot-wallet", debug_assertions)))]
 async fn withdraw(_exchange: Exchange, _listener: &Listener, _rail: &str, _id: u64) -> ExitCode {
     refuse(
         "FBX_MANUAL_DEVICE: this build has no device signer; no node is contacted and nothing is authorized",
@@ -122,7 +122,7 @@ fn required(name: &str) -> Result<String, String> {
 
 /// `FBX_BITCOIN_RPC_URL` parsed: `http`, no user or password, a port, and a loopback host, so
 /// the node's cookie is sent to this host only.
-#[cfg(all(feature = "test-util", debug_assertions))]
+#[cfg(all(feature = "test-util", feature = "hot-wallet", debug_assertions))]
 fn rpc_url(text: &str) -> Result<String, String> {
     let url = url::Url::parse(text).map_err(|e| format!("FBX_BITCOIN_RPC_URL: not a URL: {e}"))?;
     let loopback = match url.host() {
@@ -145,7 +145,7 @@ fn rpc_url(text: &str) -> Result<String, String> {
 }
 
 /// Our node on this host, its cookie read now, and the fee cap.
-#[cfg(all(feature = "test-util", debug_assertions))]
+#[cfg(all(feature = "test-util", feature = "hot-wallet", debug_assertions))]
 async fn node() -> Result<(fbx_custody_node::BitcoinNode, u64), String> {
     let url = rpc_url(&required("FBX_BITCOIN_RPC_URL")?)?;
     let path = required("FBX_BITCOIN_RPC_COOKIE")?;

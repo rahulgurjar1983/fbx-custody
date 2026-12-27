@@ -202,10 +202,10 @@ the crate has no constructor; planning, the verifier, restore, relay and reads s
 (its feature `hot-wallet`, which its binary needs and the `Dockerfile` selects), the drill and the
 test fixtures opt in, so they behave as before. Signing gets its fence in part 1b.
 
-This part fences no binary yet. The service library still selects the node's `hot-wallet`
-without condition, so every service and manual build has the hot wallet until part 2a removes
-that selection. A build of the whole workspace, or of the service package without `--bin`
-and without the feature, now builds no service binary.
+Since part 2a no library selects the node's `hot-wallet` without condition: a service or manual
+build has it only through its own feature `hot-wallet`, or through the drill when the drill is
+built in the same invocation. A build of the whole workspace, or of the service package without
+`--bin` and without the feature, builds no service binary.
 
 - Verify: `python3 check/test_hooks.py`: `PASS a_keyless_node_has_no_wallet_opener` (each probe
   builds the node alone with `--no-default-features`: exactly four errors with no feature and with
@@ -225,6 +225,25 @@ none behaves differently.
   with `--no-default-features`, with no feature and with `test-util`: exactly two errors, the
   unsatisfied `CustodySign` bound and no `sign_planned`; inside the crate exactly three, no
   `signing`, `plain` or `sign_psbt`; the same programs build with `test-util,hot-wallet`).
+
+## A keyless service build (spec 6 slice S6a part 2a)
+
+Only with its own feature `hot-wallet`, which turns the node's on, does `fbx-custody-service` have
+`Service::pass` and `tick`, the hot policy and its signing steps, `Gate::hot_prepared`, the fee
+cap, and the settings `FBX_BITCOIN_PILOT` and `FBX_BITCOIN_PASSPHRASE_FILE` with the passphrase
+reader. Without it `pass_outcomes`, `Gate::prepared` with `Sealed` bytes, `Posted::read_back` and
+`Gate::gated` stay; `Gate::prepared` and `hot_prepared` share one private post, with the same
+checks in the same order. `fbx-custody-manual` has its own `hot-wallet`, which `test-util` does
+not turn on: its device emulator needs both, and a `test-util` build without it refuses
+`withdraw` before any node is contacted, as the release build does. The service binary, the
+`Dockerfile` and every test build select the feature, so none behaves differently.
+
+- Verify: `python3 check/test_hooks.py`: `PASS the_keyless_service_has_no_hot_pass` (the service
+  built alone with `--no-default-features`, with no feature and with `test-util`: exactly five
+  errors, no `pass`, `tick` or passphrase and pilot settings; inside the crate exactly four, no
+  `Hot`, `hot_prepared`, `pilot_wallet` or `passphrase`; the same programs build with
+  `hot-wallet`; the keyless control builds; `cargo tree` shows the node without `hot-wallet` for
+  the service and the manual crate, with no feature and with `test-util`).
 
 ## The token's own decode (spec 6 slice S5c part 2e-2b)
 
