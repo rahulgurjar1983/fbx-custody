@@ -4774,14 +4774,17 @@ async fn unknown_withdrawal_state_stops_dispatch() {
     assert_eq!(user.btc().await, held, "both holds stay");
 }
 
-/// The node calls that choose and lock coins or sign: none may reach the node from an outcome
-/// pass.
-const PLAN_AND_SIGN_CALLS: [&str; 5] = [
+/// The node calls that choose, lock or unlock coins, make an address, open the wallet or sign:
+/// none may reach the node from an outcome pass.
+const PLAN_AND_SIGN_CALLS: [&str; 8] = [
     "walletcreatefundedpsbt",
     "walletprocesspsbt",
     "signrawtransactionwithwallet",
     "psbtbumpfee",
     "createpsbt",
+    "lockunspent",
+    "getnewaddress",
+    "walletpassphrase",
 ];
 
 /// One renewal, then one outcome pass per rail, `n` times; gives every report.
@@ -4853,6 +4856,33 @@ fn nothing_planned_or_signed(node: &NodeProxy, what: &str) {
             "{what}: the outcome pass never calls {call}"
         );
     }
+}
+
+/// No read of the house address reached the node through `node`. The outcome pass reads it only
+/// for its own change among deposits and pending, which these scenarios have none of, while
+/// `plan_cancel` and the hot `give_up` read it first: so a cancel planned before the page fails
+/// here.
+fn no_house_read(node: &NodeProxy, what: &str) {
+    assert_eq!(
+        node.count("getaddressesbylabel", NodeStep::Arrived),
+        0,
+        "{what}: the outcome pass never reads the house address to plan a cancel"
+    );
+}
+
+/// How often `node` was asked by `gettxout` whether one of `coins` is unspent. `status` never
+/// asks it of an attempt in the mempool, and `plan_bump` asks it of each of the attempt's coins.
+fn coin_reads(node: &NodeProxy, coins: &[fbx_custody_api::Outpoint]) -> usize {
+    node.events()
+        .iter()
+        .filter(|e| {
+            e.method == "gettxout"
+                && e.step == NodeStep::Arrived
+                && coins
+                    .iter()
+                    .any(|c| e.params[0] == c.txid.as_str() && e.params[1] == c.vout)
+        })
+        .count()
 }
 
 /// The withdrawal as the exchange's `withdrawals` list shows it.
@@ -4983,10 +5013,9 @@ async fn outcome_bump_and_send_after_dead() {
     drop(hot);
     let attempt = world.attempts(dead).await[0].clone();
     final_stranger(&world, &attempt, None);
-    let stuck_txid = world.attempts(stuck).await[0]["txid"]
-        .as_str()
-        .expect("a txid")
-        .to_owned();
+    let stuck_attempt = world.attempts(stuck).await[0].clone();
+    let stuck_txid = stuck_attempt["txid"].as_str().expect("a txid").to_owned();
+    let stuck_coins = spent_by(&world, &stuck_attempt["tx"]);
     let states = (
         listed(&world, stuck).await["state"].clone(),
         listed(&world, dead).await["state"].clone(),
@@ -5043,6 +5072,11 @@ async fn outcome_bump_and_send_after_dead() {
     );
     assert_eq!(user.btc().await, held, "both holds stay");
     nothing_planned_or_signed(&node, "a bump and a send after a dead attempt");
+    assert_eq!(
+        coin_reads(&node, &stuck_coins),
+        0,
+        "plan_bump never asks whether the stuck send's coins are unspent"
+    );
 }
 
 /// The third act, a cancel: the newer of two live attempts that share no coin was refused, so
@@ -5087,6 +5121,61 @@ async fn outcome_give_up() {
     assert_eq!(listed(&world, id).await["state"], state, "the state stays");
     assert_eq!(user.btc().await, held, "the hold stays");
     nothing_planned_or_signed(&outcomes, "a cancel");
+    no_house_read(&outcomes, "a cancel");
+}
+
+/// The third act on its other reason: the newest attempt is refused at each of 6 blocks, its
+/// coins held by a stranger's spend in the mempool. Each block the outcome pass sends the journal's
+/// bytes once more and the journal keeps one `refused` record and one attempt; at the sixth it
+/// pages the cancel it would sign and the pass runs to its end.
+async fn outcome_give_up_after_refusals() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let (id, attempt, user) = refused_setup(&world, holder).await;
+    let tx = attempt["tx"].as_str().expect("bytes").to_owned();
+    let held = user.btc().await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut service = world.service_through(holder, &node).await;
+    let mut reports = outcome_until(&mut service, "the first refusal", async || {
+        results(&world.attempts(id).await[0]) == ["refused"]
+    })
+    .await;
+    reports.extend(outcome_ticks(&mut service, 2).await);
+    let want = signer_needed(id, "cancel attempt 2", "refused at 6 blocks");
+    for block in 1..=5 {
+        assert!(
+            signer_pages(&reports, id).is_empty(),
+            "no cancel before the sixth block of refusals: {reports:?}"
+        );
+        assert_eq!(
+            broadcasts_of(&node, &tx),
+            block,
+            "the journal's bytes go once at each block"
+        );
+        world.chain.mine_empty(1);
+        reports = outcome_ticks(&mut service, 2).await;
+    }
+    assert_eq!(broadcasts_of(&node, &tx), 6, "once at each of 6 blocks");
+    paged_only(&reports, id, &want);
+    assert!(
+        reports
+            .iter()
+            .any(
+                |r| signer_pages(std::slice::from_ref(r), id) == std::slice::from_ref(&want)
+                    && r.end == End::Clean
+            ),
+        "the pass that pages the cancel runs to its end: {reports:?}"
+    );
+    let attempts = world.attempts(id).await;
+    assert_eq!(attempts.len(), 1, "no cancel is journaled");
+    assert_eq!(
+        results(&attempts[0]),
+        ["refused"],
+        "one record per result change"
+    );
+    assert_eq!(user.btc().await, held, "the hold stays");
+    nothing_planned_or_signed(&node, "a cancel after refusals");
+    no_house_read(&node, "a cancel after refusals");
 }
 
 /// The fourth act, an ambiguous withdrawal's cancel, on a real pilot-rules journal: the send was
@@ -5123,6 +5212,7 @@ async fn outcome_ambiguous_cancel() {
     assert!(!world.send_seen(), "the send's bytes never reach the node");
     assert_eq!(world.state().await, "ambiguous", "the hold stays");
     nothing_planned_or_signed(&node, "an ambiguous cancel");
+    no_house_read(&node, "an ambiguous cancel");
     drop(outcomes);
     let mut hot = world.service_capped(5_000).await;
     let (cancel, before) = until_cancel_prepared(&world, &mut hot).await;
@@ -5180,11 +5270,12 @@ async fn outcome_unprepared_ambiguous_cancel() {
     assert!(world.chain.mempool().is_empty(), "nothing is broadcast");
     assert_eq!(world.state().await, "ambiguous", "the hold stays");
     nothing_planned_or_signed(&node, "an unprepared ambiguous cancel");
+    no_house_read(&node, "an unprepared ambiguous cancel");
 }
 
 /// Spec 6 S5c part 2b: at each of the five acts where the hot pass would make a new signature (a
-/// first send, a bump, a give-up cancel, an ambiguous withdrawal's cancel, a send after a dead
-/// attempt), the outcome pass pages `signer_needed` naming the withdrawal, the act and the reason,
+/// first send, a bump, a give-up cancel for a conflict or for refusals at 6 blocks, an ambiguous
+/// withdrawal's cancel, a send after a dead attempt), the outcome pass pages `signer_needed` naming the withdrawal, the act and the reason,
 /// keeps the hold and the writer's state, plans and signs nothing, and goes on with the other
 /// withdrawals and the pass's later steps. A prepared attempt is still broadcast after the gate,
 /// and a final payment and a related failure still settle.
@@ -5193,6 +5284,7 @@ async fn an_outcome_pass_holds_a_withdrawal_that_needs_a_signer() {
     outcome_first_send().await;
     outcome_bump_and_send_after_dead().await;
     outcome_give_up().await;
+    outcome_give_up_after_refusals().await;
     outcome_ambiguous_cancel().await;
     outcome_unprepared_ambiguous_cancel().await;
 }
