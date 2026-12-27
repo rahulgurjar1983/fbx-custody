@@ -1931,7 +1931,11 @@ impl CustodyWrite for BitcoinNode {
         if let Some(found) = self.labelled("house").await? {
             return Ok(found);
         }
-        if self.pilot.is_some() {
+        #[cfg(feature = "hot-wallet")]
+        let makes_none = self.pilot.is_some();
+        #[cfg(not(feature = "hot-wallet"))]
+        let makes_none = true;
+        if makes_none {
             return Err(CustodyError::Wallet(
                 "it has no address labelled house, and under the pilot's rules the backend makes none"
                     .to_owned(),

@@ -4,6 +4,16 @@
 //! For a test journal it serves regtest (CI) and testnet4 (certification) only; it takes the
 //! main chain only when told the journal is the pilot's mainnet one, and then always under the
 //! pilot's wallet rules (spec 3a-3 section 6; spec 1m section 4, "Bitcoin wallet").
+//!
+//! Only a build with the feature `hot-wallet` has the constructors that load, create or open a
+//! wallet able to hold keys, the wallet's passphrase and its unlock (spec 6 S6a slice 1a).
+#![cfg_attr(
+    not(feature = "hot-wallet"),
+    allow(
+        dead_code,
+        reason = "a build without the feature hot-wallet has no constructor until the watch-only one of spec 6 S6b"
+    )
+)]
 
 mod write;
 
@@ -11,6 +21,7 @@ pub use write::{CheckedSigned, FEE_RATE, Planned, SCAN_BLOCKS, SCAN_CHUNK};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+#[cfg(feature = "hot-wallet")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError};
 use std::time::Duration;
@@ -74,9 +85,11 @@ pub fn chain_network(chain: &str, journal: Journal) -> Option<Network> {
 }
 
 /// The wallet's passphrase, which the backend sends only to open the wallet for one signing call.
+#[cfg(feature = "hot-wallet")]
 #[derive(Clone)]
 pub struct Passphrase(String);
 
+#[cfg(feature = "hot-wallet")]
 impl Passphrase {
     /// Wraps the passphrase's text.
     #[must_use]
@@ -85,6 +98,7 @@ impl Passphrase {
     }
 }
 
+#[cfg(feature = "hot-wallet")]
 impl fmt::Debug for Passphrase {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Passphrase(..)")
@@ -150,6 +164,7 @@ pub struct BitcoinNode {
     network: Network,
     making_address: tokio::sync::Mutex<()>,
     wallet: Arc<Shared>,
+    #[cfg(feature = "hot-wallet")]
     pilot: Option<Pilot>,
 }
 
@@ -159,6 +174,7 @@ struct Link {
     rpc: Rpc,
 }
 
+#[cfg(feature = "hot-wallet")]
 #[derive(Debug)]
 struct Pilot {
     passphrase: Arc<Passphrase>,
@@ -274,6 +290,7 @@ async fn lock_and_confirm(link: &Link) -> Result<(), CustodyError> {
 
 /// What one opening of the wallet gave: the call's answer, and whether the lock after it was
 /// confirmed.
+#[cfg(feature = "hot-wallet")]
 struct Opened {
     answer: Result<Value, CustodyError>,
     locked: Result<(), CustodyError>,
@@ -282,6 +299,7 @@ struct Opened {
 /// Opens the wallet for one call, runs the call in a task of its own (so a panic there still
 /// reaches the lock), and locks the wallet again. After an opening that fails it waits the unlock
 /// timeout before it locks.
+#[cfg(feature = "hot-wallet")]
 async fn open_call_lock(
     link: Link,
     passphrase: Arc<Passphrase>,
@@ -328,6 +346,7 @@ async fn open_call_lock(
 /// marked quarantined on this node before it is opened, and the mark is cleared only once its
 /// lock is confirmed, so a lock that fails, or an opening task that ends abnormally, leaves it
 /// quarantined.
+#[cfg(feature = "hot-wallet")]
 async fn supervise(
     link: Link,
     passphrase: Arc<Passphrase>,
@@ -512,6 +531,7 @@ impl BitcoinNode {
     ///
     /// Fails if the node cannot be reached, is on another chain, or the wallet cannot be loaded
     /// or made, or is encrypted.
+    #[cfg(feature = "hot-wallet")]
     pub async fn connect(rpc: Rpc) -> Result<Self, CustodyError> {
         Self::open(rpc, Journal::Test, None).await
     }
@@ -524,6 +544,7 @@ impl BitcoinNode {
     ///
     /// Fails if the node cannot be reached or is on a chain `journal` does not allow, or the
     /// wallet is missing, unencrypted or not a descriptor wallet.
+    #[cfg(feature = "hot-wallet")]
     pub async fn connect_pilot(
         rpc: Rpc,
         journal: Journal,
@@ -533,7 +554,7 @@ impl BitcoinNode {
     }
 
     /// As [`BitcoinNode::connect_pilot`], with a shorter unlock timeout, for tests only (the
-    /// `test-util` feature): the `walletpassphrase` timeout and the hold after a failed opening
+    /// `test-util` and `hot-wallet` features): the `walletpassphrase` timeout and the hold after a failed opening
     /// both become `unlock_seconds`, from 1 to [`UNLOCK_SECONDS`], and never shorter than
     /// [`UNLOCK_SECONDS`] on a mainnet journal.
     ///
@@ -541,7 +562,7 @@ impl BitcoinNode {
     ///
     /// As [`BitcoinNode::connect_pilot`], and refuses, before it reaches the node, an
     /// `unlock_seconds` outside 1 to [`UNLOCK_SECONDS`] or under it on a mainnet journal.
-    #[cfg(feature = "test-util")]
+    #[cfg(all(feature = "test-util", feature = "hot-wallet"))]
     pub async fn connect_pilot_with_unlock(
         rpc: Rpc,
         journal: Journal,
@@ -561,6 +582,7 @@ impl BitcoinNode {
         Self::open(rpc, journal, Some((passphrase, unlock_seconds))).await
     }
 
+    #[cfg(feature = "hot-wallet")]
     async fn open(
         rpc: Rpc,
         journal: Journal,
@@ -733,8 +755,8 @@ impl BitcoinNode {
     }
 
     /// Makes the next opening's task panic once the wallet is open, for tests only (the
-    /// `test-util` feature): the task ends without locking it, as a crash would.
-    #[cfg(feature = "test-util")]
+    /// `test-util` and `hot-wallet` features): the task ends without locking it, as a crash would.
+    #[cfg(all(feature = "test-util", feature = "hot-wallet"))]
     pub fn panic_in_next_opening_for_test(&self) {
         if let Some(pilot) = &self.pilot {
             pilot.panic_after_open.store(true, Ordering::SeqCst);
@@ -773,6 +795,7 @@ impl BitcoinNode {
         params: Value,
     ) -> Result<T, CustodyError> {
         let mark = self.wallet.take().await;
+        #[cfg(feature = "hot-wallet")]
         let supervisor = match &self.pilot {
             None => tokio::spawn(plain(self.link.clone(), mark, method, params)),
             Some(pilot) => tokio::spawn(supervise(
@@ -785,6 +808,8 @@ impl BitcoinNode {
                 params,
             )),
         };
+        #[cfg(not(feature = "hot-wallet"))]
+        let supervisor = tokio::spawn(plain(self.link.clone(), mark, method, params));
         let answer = supervisor.await.map_err(|e| {
             CustodyError::Quarantined(format!("the task that supervises {method} ended: {e}"))
         })??;

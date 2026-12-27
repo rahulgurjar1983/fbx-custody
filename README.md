@@ -188,6 +188,20 @@ decoder, and it posts its own bytes through one crate-private route.
   && eval "$(check/exchange.sh)"` and `cargo test -p fbx-custody-manual --locked --test session
   checked_bytes_of_another_attempt_are_never_posted_for_this_one`: `PASS`.
 
+## A keyless node build (spec 6 slice S6a part 1a)
+
+`fbx-custody-node` has a feature `hot-wallet`, off by default, which `test-util` does not turn
+on. Only with it does the crate have `BitcoinNode::connect`, `connect_pilot`,
+`connect_pilot_with_unlock`, `Passphrase` and the wallet's unlock and its supervision. Without it
+the crate has no constructor; planning, the verifier, restore, relay and reads stay. The service
+(its feature `hot-wallet`, which its binary needs and the `Dockerfile` selects), the drill and the
+test fixtures opt in, so they behave as before. Signing gets its fence in part 1b.
+
+- Verify: `python3 check/test_hooks.py`: `PASS a_keyless_node_has_no_wallet_opener` (each probe
+  builds the node alone with `--no-default-features`: exactly four errors with no feature and with
+  `test-util`, and four inside the crate; the same programs build with `hot-wallet`; the keyless
+  control builds; `cargo tree` shows `test-util` without `hot-wallet`).
+
 ## The node backend (specs 3a-1, 3a-2 and 3a-3 slice 5)
 
 `fbx-custody-node` keeps one Bitcoin rail's keys in a Bitcoin Core descriptor wallet. For a test
