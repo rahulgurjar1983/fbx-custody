@@ -3,8 +3,8 @@
 //! `testmempoolaccept` takes or in a refusal that names the numbers.
 
 use fbx_custody_api::{
-    Acceptance, Address, Amount, AttemptKind, Broadcast, Custody, CustodyWrite, Outpoint, Reserved,
-    Signed, Terms,
+    Acceptance, Address, Amount, AttemptKind, Broadcast, Custody, CustodySign, CustodyWrite,
+    Outpoint, Reserved, Signed, Terms,
 };
 use fbx_custody_node::BitcoinNode;
 use serde_json::{Value, json};

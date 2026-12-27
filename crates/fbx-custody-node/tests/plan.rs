@@ -4,8 +4,8 @@
 use std::collections::BTreeSet;
 
 use fbx_custody_api::{
-    Address, Amount, AttemptKind, BlockRef, Broadcast, Custody, CustodyWrite, Outpoint, Signed,
-    Spender, Status, Terms,
+    Address, Amount, AttemptKind, BlockRef, Broadcast, Custody, CustodySign, CustodyWrite,
+    Outpoint, Signed, Spender, Status, Terms,
 };
 use fbx_custody_node::BitcoinNode;
 use serde_json::{Value, json};
