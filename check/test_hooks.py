@@ -773,6 +773,7 @@ fn named_from_the_pass() {
         [
             "error[E0603]: function `rows` is private",
             "error[E0603]: struct `Link` is private",
+            "error[E0624]: associated function `fresh` is private",
         ],
     ),
 ]

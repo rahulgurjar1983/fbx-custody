@@ -183,7 +183,7 @@ decoder, and it posts its own bytes through one crate-private route.
 
 - Verify: `python3 check/test_hooks.py`: `PASS
   the_pass_cannot_make_gate_types_or_journal_provenance_or_call_the_raw_post` (its three in-crate
-  probes fail with exactly one E0451; three E0616 and three E0624; two E0603; its control builds).
+  probes fail with exactly one E0451; three E0616 and three E0624; two E0603 and one E0624; its control builds).
   Then `cargo test -p fbx-custody-service --locked --lib`: `PASS`, and `eval "$(check/bitcoind.sh)"
   && eval "$(check/exchange.sh)"` and `cargo test -p fbx-custody-manual --locked --test session
   checked_bytes_of_another_attempt_are_never_posted_for_this_one`: `PASS`.
