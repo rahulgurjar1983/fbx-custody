@@ -108,7 +108,7 @@ jobs:
       - name: lints stop a plain local build
         if: ${{ steps.changes.outputs.scope != 'docs' }}
         run: python3 check/lints_deny.py
-      - name: the stop point, the test clock and the device emulator exist only in a debug build with the feature test-util (spec 3a-3 slice 3, spec 5)
+      - name: the stop point, the test clock and the device emulator exist only in a debug build with the feature test-util, and restored bytes cannot skip the manual broadcast gate (spec 3a-3 slice 3, spec 5, spec 6 S5c)
         if: ${{ steps.changes.outputs.scope != 'docs' }}
         run: python3 check/test_hooks.py
       - name: Bitcoin Core 30.2, hash-checked

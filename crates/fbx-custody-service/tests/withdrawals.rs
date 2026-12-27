@@ -1921,6 +1921,90 @@ async fn stuck_send_is_bumped() {
 }
 
 #[tokio::test]
+async fn the_test_pilot_still_signs_bumps_and_rebroadcasts() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let first_node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut first = world.service_through(holder, &first_node).await;
+    let (user, _) = world.funded(&mut first).await;
+    let (id, to) = world.withdraw(&user).await;
+    until_sent(&world, &mut first, id, 0).await;
+    ticks(&mut first, 2).await;
+    for _ in 0..5 {
+        world.chain.mine_empty(1);
+        ticks(&mut first, 2).await;
+    }
+    assert_eq!(
+        world.attempts(id).await.len(),
+        1,
+        "no bump before 6 blocks unconfirmed"
+    );
+    first.stop_after(Point::Prepared);
+    world.chain.mine_empty(1);
+    tick_until_stopped(&mut first, Point::Prepared).await;
+    drop(first);
+    let attempts = world.attempts(id).await;
+    assert_eq!(attempts.len(), 2, "the send and its bump: {attempts:?}");
+    assert_eq!(
+        (attempts[0]["kind"].clone(), attempts[1]["kind"].clone()),
+        (json!("send"), json!("bump"))
+    );
+    assert_eq!(
+        spent_by(&world, &attempts[1]["tx"]),
+        spent_by(&world, &attempts[0]["tx"]),
+        "the bump spends the send's coins"
+    );
+    assert!(
+        first_node.count("walletprocesspsbt", NodeStep::Arrived) >= 2,
+        "the test pilot's own wallet signed the send and the bump"
+    );
+    assert_eq!(
+        results(&attempts[1]),
+        Vec::<String>::new(),
+        "the bump is journaled and not yet broadcast"
+    );
+    let bump_tx = attempts[1]["tx"].as_str().expect("bytes").to_owned();
+    let bump = attempts[1]["txid"].as_str().expect("a txid").to_owned();
+    assert!(
+        !world.chain.mempool().contains(&bump),
+        "the bump is not on the network before the next service"
+    );
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut next = world.service_through(holder, &node).await;
+    until_sent(&world, &mut next, id, 1).await;
+    assert_eq!(
+        broadcasts_of(&node, &bump_tx),
+        1,
+        "the next service broadcasts the journal's bump bytes once"
+    );
+    assert_eq!(
+        node.count("sendrawtransaction", NodeStep::Arrived),
+        1,
+        "only the journal's bump bytes are broadcast"
+    );
+    assert_eq!(
+        node.count("walletprocesspsbt", NodeStep::Arrived),
+        0,
+        "the rebroadcast signs nothing"
+    );
+    let mempool = world.chain.mempool();
+    assert!(mempool.contains(&bump), "the bump is on the network");
+    assert!(
+        !mempool.contains(&attempts[0]["txid"].as_str().expect("a txid").to_owned()),
+        "it replaced the send"
+    );
+    world.chain.mine(6);
+    tick_until(&mut next, "the completion", async || {
+        world.state(id).await.as_deref() == Some("completed")
+    })
+    .await;
+    let outcomes = listed_of(&world, id, "outcomes").await;
+    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+    assert_eq!(outcomes[0]["attempt"], 2, "exactly the bump is final");
+    assert_eq!(world.paid_to(&to), [AMOUNT], "paid exactly once");
+}
+
+#[tokio::test]
 async fn a_later_attempt_conflicts_with_every_live_attempt() {
     let world = World::new().await;
     let mut service = world.service().await;

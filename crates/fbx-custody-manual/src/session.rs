@@ -20,8 +20,8 @@ use fbx_custody_api::{
 };
 use fbx_custody_node::{BitcoinNode, Planned};
 use fbx_custody_service::{
-    Attempt, CallError, Clock, Exchange, FIRST_CALL_BOUND, Fenced, Gate, Learned, Lease, RailState,
-    Renewal, Verdict, VerifiedRun, Watch, Withdrawal, WithdrawalState,
+    Attempt, CallError, Clock, Exchange, FIRST_CALL_BOUND, Fenced, Gate, Gated, Learned, Lease,
+    RailState, Renewal, Verdict, VerifiedRun, Watch, Withdrawal, WithdrawalState,
 };
 use tokio::sync::watch;
 
@@ -53,7 +53,8 @@ pub trait Device: Send + Sync {
 /// Our node, as the adapter uses it.
 ///
 /// It chooses and locks the coins, plans and checks the transaction the device signs, checks the
-/// device's answer against that plan, reads journaled bytes back, and broadcasts them.
+/// device's answer against that plan, reads journaled bytes back, and broadcasts them once they
+/// have passed the gate.
 pub trait Node: Send + Sync {
     /// Chooses and locks the coins of a send; signs nothing.
     ///
@@ -84,19 +85,21 @@ pub trait Node: Send + Sync {
     /// Any difference from the plan, or a signature that is not `SIGHASH_ALL`.
     fn signed_as_planned(&self, planned: &Planned, hex: &str) -> Result<Signed, CustodyError>;
 
-    /// A journaled attempt as a [`Signed`].
+    /// A journaled attempt as a [`Signed`]: data to read and watch, which [`Node::broadcast`] does
+    /// not take.
     ///
     /// # Errors
     /// The bytes are not one transaction of the network.
     fn restore(&self, id: u64, attempt: &Attempt) -> Result<Signed, CustodyError>;
 
-    /// Hands journaled bytes to the network.
+    /// Hands journaled bytes to the network, only as the [`Gated`] that [`Gate::gated`] makes
+    /// once their preparation is inside the verified run.
     ///
     /// # Errors
     /// The node's error.
     fn broadcast(
         &self,
-        signed: &Signed,
+        gated: &Gated,
     ) -> impl Future<Output = Result<Broadcast, CustodyError>> + Send;
 
     /// Where a signed attempt stands.
@@ -138,8 +141,8 @@ impl Node for BitcoinNode {
         )
     }
 
-    async fn broadcast(&self, signed: &Signed) -> Result<Broadcast, CustodyError> {
-        CustodyWrite::broadcast(self, signed).await
+    async fn broadcast(&self, gated: &Gated) -> Result<Broadcast, CustodyError> {
+        CustodyWrite::broadcast(self, gated.signed()).await
     }
 
     async fn status(&self, signed: &Signed) -> Result<Status, CustodyError> {
@@ -731,8 +734,33 @@ where
         }
     }
 
-    /// The backed-up-preparation gate, then the journal's bytes to the node, the result to the
-    /// journal and, once the node has them, `sent`.
+    /// Waits until `learned`, the `prepared` record of the journal's bytes `journaled`, is inside
+    /// the verified run of the generation noted, reading it every [`GATE_EVERY`] while the lease
+    /// holds. The bytes come back [`Gated`], the only form the node broadcasts.
+    async fn gated(&mut self, learned: &Learned, journaled: &Signed) -> Result<Gated, Ended> {
+        loop {
+            self.fenced()?;
+            let bound = self.bound();
+            match self
+                .gate
+                .gated(&self.session.exchange, learned, journaled, bound)
+                .await
+            {
+                Ok(Ok(gated)) => return Ok(gated),
+                Ok(Err(Verdict::Inside | Verdict::Outside | Verdict::NoVerifiedRun)) => {}
+                Ok(Err(Verdict::NewGeneration)) => return Err(Ended::NewGeneration),
+                Err(e) => return Err(Ended::Refused(format!("verified_run: {e}"))),
+            }
+            let at = self.session.lease.now().saturating_add(GATE_EVERY);
+            tokio::select! {
+                () = self.session.lease.until(at) => {}
+                why = lost(&mut self.seen) => return Err(Ended::LeaseLost(why)),
+            }
+        }
+    }
+
+    /// The journal's bytes read back, then the backed-up-preparation gate, then the gated bytes to
+    /// the node, the result to the journal and, once the node has them, `sent`.
     ///
     /// The bytes must be the attempt `posted` names. The node call goes under a fence checked just
     /// before it and is raced against the lease's loss.
@@ -743,7 +771,6 @@ where
         learned: Learned,
         posted: &str,
     ) -> Result<Ended, Ended> {
-        self.inside(&learned).await?;
         let session = self.session;
         let watch = session
             .exchange
@@ -761,8 +788,9 @@ where
                 "withdrawal {id}: the journal's attempt {number} is not the one posted"
             )));
         }
+        let gated = self.gated(&learned, &journaled).await?;
         let fenced = self.fenced()?;
-        let answer = unless_lost(&mut self.seen, session.node.broadcast(&journaled))
+        let answer = unless_lost(&mut self.seen, session.node.broadcast(&gated))
             .await?
             .map_err(|_e| {
                 Ended::Refused(format!(
