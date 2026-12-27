@@ -303,6 +303,9 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
     /// bump, a cancel, or a send after a dead attempt) the withdrawal's hold and writer state
     /// stay as they are, one `signer_needed` page names it, the act and the reason, and the pass
     /// goes on with the other withdrawals and its later steps.
+    ///
+    /// `signer_needed` is a signal for an operator, not permission to sign: a later device
+    /// session must reread the current journal and apply the money rules before it acts.
     pub async fn pass_outcomes(&mut self) -> Vec<Report> {
         self.passes::<Outcomes>().await
     }
@@ -1847,7 +1850,9 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
             detail,
         }
     }
+}
 
+impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
     /// The cancel reserve (plan 1zzc section 5, step 4; spec 3a-4): whether a send or bump may
     /// be journaled, which it may only when the cancel that would replace it and every attempt in
     /// `replaces`, over all their coins, stays under the fee cap `cap`. A refusal pages
@@ -1881,9 +1886,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         }
         Ok(true)
     }
-}
 
-impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
     /// A send or bump signed with `sign_reserving` (spec 3a-4 section 4, review rounds 3 and 4):
     /// `None`, with a `cancel_reserve` page for this withdrawal only, when the cancel that would
     /// replace it and `replaces` needs a fee above the cap `cap`, as the backend finds it on the
@@ -2724,7 +2727,9 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         }
         Ok(())
     }
+}
 
+impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
     /// One view per act (6d) on a test journal, immediately before `sign`: `tip()`, `watch`, the
     /// `status` of every journaled attempt on the rail, then `tip()` again; and the rules: no
     /// second send while an earlier attempt is not `Dead`, a bump or a cancel shares a coin with
@@ -2808,7 +2813,9 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         }
         Ok(())
     }
+}
 
+impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
     fn restore(&mut self, id: u64, attempt: &Attempt) -> Result<Signed, End> {
         match self.rail.backend.restore(
             &id.to_string(),
@@ -3005,9 +3012,7 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
         self.stop(Point::Signed)?;
         self.journal(id, &signed, live).await
     }
-}
 
-impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
     /// Point 5, `prepared`, then the after-prepared table for the journal's attempt at once. Its
     /// coins join `live` before any other withdrawal is planned.
     async fn journal(
@@ -3049,7 +3054,9 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         };
         self.settle(id, &attempt, &journaled, status, true).await
     }
+}
 
+impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
     /// The after-prepared table of 6d for the withdrawal's newest attempt, by its newest result
     /// and its status.
     async fn settle(
