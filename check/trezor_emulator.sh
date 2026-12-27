@@ -3,10 +3,12 @@ set -euo pipefail
 shopt -s inherit_errexit
 
 trezor_fw_version=2.13.2
-trezor_models="T2T1 T3T1"
+trezor_models="T2T1 T3T1 T2B1 T3B1"
 trezor_emu_base=https://data.trezor.io/dev/firmware/releases/emulators-new
 trezor_emu_sha256_T2T1=a5f70890c439e89b119916902f0cacdcf91e5eda892be0a10534abf36b1cdc13
 trezor_emu_sha256_T3T1=d77c7699d66edd3c70c7134bba3e5d0aeea3d04bc57e4a8786901ef5c6abd806
+trezor_emu_sha256_T2B1=125a0b1285c25546dc194322cb0aa3f820bbac79f39a7721b9c04b4e453b1288
+trezor_emu_sha256_T3B1=19c5d91082096328760ecd46af94c1bef1f135f90a703476b001ba12d09f5ce8
 trezor_client_version=0.20.2
 hwi_version=3.2.0
 uv_version=0.13.5
@@ -65,6 +67,8 @@ pin_of() {
   case "$1" in
     T2T1) echo "$trezor_emu_sha256_T2T1" ;;
     T3T1) echo "$trezor_emu_sha256_T3T1" ;;
+    T2B1) echo "$trezor_emu_sha256_T2B1" ;;
+    T3B1) echo "$trezor_emu_sha256_T3B1" ;;
     *) fail "the Trezor emulator $1 has no pinned SHA-256" ;;
   esac
 }
@@ -96,17 +100,22 @@ if [ "$mode" = probe ]; then
   emulators
   clients
   docker image inspect "$tag" >/dev/null 2>&1 || fail "the emulator image $tag is missing: run check/trezor_emulator.sh"
+  passed=""
   for m in $trezor_models; do
     answer="$(docker run --rm --network none --user "$(id -u):$(id -g)" --cpus 4 --memory 4g \
       -v "$dir:$dir:ro" -v "$trezor:$trezor:ro" "$tag" \
       bash "$trezor/inside.sh" "$(emulator "$m")" "$py" "$trezor/probe.py")" \
       || fail "the Trezor emulator $m did not answer"
-    echo "$answer"
     "$py" -I -c 'import json, sys; a = json.loads(sys.argv[1]); sys.exit(a.get("model") != sys.argv[2] or a.get("version") != sys.argv[3] or a.get("client") != sys.argv[4])' \
       "$answer" "$m" "$trezor_fw_version" "$trezor_client_version" \
       || fail "the Trezor emulator $m answered $answer, not model $m firmware $trezor_fw_version through trezor $trezor_client_version"
-    echo "PASS: the Trezor emulator $m, checked against its pinned SHA-256, answers model $m firmware $trezor_fw_version through trezor $trezor_client_version in a container with no network"
+    "$py" -I -c 'import json, sys; c = json.loads(sys.argv[1]).get("capabilities"); sys.exit(isinstance(c, list) and "Bitcoin_like" not in c and "Ethereum" not in c)' "$answer" \
+      || fail "the Trezor emulator $m is a Bitcoin-only build: its features' capabilities name no Bitcoin_like and no Ethereum, so USDT could not be signed (it answered $answer)"
+    "$py" -I -c 'import json, sys; c = json.loads(sys.argv[1])["capabilities"]; sys.exit("Bitcoin_like" not in c or "Ethereum" not in c)' "$answer" \
+      || fail "the Trezor emulator $m does not name both Bitcoin_like and Ethereum in its features' capabilities, so USDT could not be signed (it answered $answer)"
+    passed+="$answer"$'\n'"PASS: the Trezor emulator $m, checked against its pinned SHA-256, answers model $m firmware $trezor_fw_version Universal (capabilities Bitcoin_like and Ethereum) through trezor $trezor_client_version in a container with no network"$'\n'
   done
+  printf '%s' "$passed"
   exit 0
 fi
 

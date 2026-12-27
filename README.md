@@ -344,22 +344,28 @@ our node's wallet, in a debug build with the feature `test-util`; the hardware s
   2>&1 && python3 check/test_inventory.py test.log --require tests/session.rs`: `PASS`; then
   `check/exchange.sh stop`.
 
-## The Trezor emulator (spec 6 slice S6e0)
+## The Trezor emulator (spec 6 slices S6e0 and S6e0b)
 
-`check/trezor_emulator.sh` fetches the Trezor Model T (`T2T1`) and Safe 5 (`T3T1`) emulators of
-firmware 2.13.2 and checks each against its pinned SHA-256. It installs Python 3.12 through the
-pinned uv, with `trezor==0.20.2` and `hwi==3.2.0` hash-locked in `check/trezor/requirements.txt`.
-It builds the emulator's image on a digest-pinned Debian base from a dated snapshot. Then
+`check/trezor_emulator.sh` fetches the Trezor Model T (`T2T1`), Safe 5 (`T3T1`) and Safe 3
+emulators of firmware 2.13.2 and checks each against its pinned SHA-256. The Safe 3 has two
+hardware revisions, `T2B1` and `T3B1`; the source publishes both for 2.13.2, and both are pinned.
+It installs Python 3.12 through the pinned uv, with `trezor==0.20.2` and `hwi==3.2.0` hash-locked
+in `check/trezor/requirements.txt`. It builds the emulator's image on a digest-pinned Debian base
+from a dated snapshot. CI keeps the fetched files in its cache, keyed on this script and the
+requirements, and checks every emulator against its pin again on each run. Then
 `check/trezor_emulator.sh probe` checks each file and pin again and starts each emulator in a
-container with no network. It asks the emulator for its model and firmware through trezorlib. An
-absent or changed emulator, a changed pin, or a missing tool or client fails the gate and names
-it; nothing is skipped. The device's own screens stay an owner gate.
+container with no network. It asks the emulator for its model, firmware and capabilities through
+trezorlib. The owner's devices run the Universal firmware, so a build whose capabilities name
+neither `Bitcoin_like` nor `Ethereum` is refused as Bitcoin-only: USDT could not be signed on it.
+An absent or changed emulator, a changed pin, a Bitcoin-only build, or a missing tool or client
+fails the gate and names it; nothing is skipped, and no `PASS` line prints unless every model
+passes. The device's own screens stay an owner gate.
 
 - Verify: `eval "$(check/trezor_emulator.sh)"`, then `check/trezor_emulator.sh probe` (it needs
-  Docker and fails without it): two `PASS` lines, models `T2T1` and `T3T1`, firmware 2.13.2; then
-  `cargo test -p fbx-custody-manual --locked --test trezor_emulator --test trezor_emulator_gate >
-  test.log 2>&1 && python3 check/test_inventory.py test.log --require tests/trezor_emulator.rs
-  tests/trezor_emulator_gate.rs`: `PASS`.
+  Docker and fails without it): four `PASS` lines, models `T2T1`, `T3T1`, `T2B1` and `T3B1`,
+  firmware 2.13.2, a Universal build; then `cargo test -p fbx-custody-manual --locked --test
+  trezor_emulator --test trezor_emulator_gate > test.log 2>&1 && python3 check/test_inventory.py
+  test.log --require tests/trezor_emulator.rs tests/trezor_emulator_gate.rs`: `PASS`.
 
 ## URLs never print (spec 4)
 
