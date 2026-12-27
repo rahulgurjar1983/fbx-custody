@@ -11,6 +11,8 @@
 //! and checked against the attempt posted, are bound to the record's position as one
 //! [`Prepared`], then wait for the gate, and only their [`Gated`] form goes to the node.
 
+pub mod funding_stop;
+
 use std::fmt;
 use std::time::Duration;
 

@@ -465,6 +465,25 @@ passes. The device's own screens stay an owner gate.
   trezor_emulator --test trezor_emulator_gate > test.log 2>&1 && python3 check/test_inventory.py
   test.log --require tests/trezor_emulator.rs tests/trezor_emulator_gate.rs`: `PASS`.
 
+## The priced funding stop (spec 6 slice S10d)
+
+`fbx_custody_manual::funding_stop` values the holdings the keys control (BTC, USDT and ETH, in
+base units) in whole cents, each asset rounded up. BTC takes the highest of the exchange's
+`reference_price` and the last hour's high on two public sources. ETH takes the higher of two
+public sources' highs, and USDT counts at US$1. A source is a setting: an `https` URL and one
+pinned answer shape (Bitstamp's or Kraken's one-minute candles; one real answer of each is in
+`crates/fbx-custody-manual/tests/fixtures`). A price over 5 minutes old, a source that cannot be
+read and the same source given twice are no price. Holdings over US$100, or unpriced, set every
+rail's `funding_stop` under the custody lease. Only priced holdings under US$90 clear it, and
+between the two the flag stays. A rail's flag is read first, so a repeat sends nothing. The stop
+pauses no rail, so withdrawals stay open. A source's `Debug` shows its host and port only. The
+thresholds are named constants (owner decision D2). Reading the holdings every minute is the
+daemon's (slice S6a).
+
+- Verify: `eval "$(check/exchange.sh)"`, then `cargo test -p fbx-custody-manual --locked --test
+  funding_stop > test.log 2>&1 && python3 check/test_inventory.py test.log --require
+  tests/funding_stop.rs`: `PASS`; then `check/exchange.sh stop`.
+
 ## URLs never print (spec 4)
 
 A `Debug`, `Display` or error text in any crate shows a provider or node URL's scheme, host and

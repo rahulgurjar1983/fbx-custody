@@ -2325,6 +2325,90 @@ impl Exchange {
             house: body.house.map(|h| h.address),
         })
     }
+
+    /// `POST funding_stop {rail, on}`: sets or clears the rail's funding stop. The exchange
+    /// refuses a call that does not change the flag (409 `refused`).
+    ///
+    /// # Errors
+    /// As [`Exchange::address`].
+    pub async fn funding_stop(
+        &self,
+        fenced: Fenced,
+        rail: &str,
+        on: bool,
+        bound: Duration,
+    ) -> Result<Written, CallError> {
+        decode::<WrittenBody>(
+            self.write(
+                "/internal/v1/funding_stop",
+                fenced,
+                serde_json::json!({"rail": rail, "on": on}),
+                bound,
+            )
+            .await?,
+        )?
+        .written()
+    }
+
+    /// `GET reference_price?asset=`: the exchange's price of one whole coin of `asset`; `None`
+    /// when it has none (503 `price`).
+    ///
+    /// # Errors
+    /// As [`Exchange::address_requests`]; a price that is not dollars with two decimals.
+    pub async fn reference_price(
+        &self,
+        asset: &str,
+        bound: Duration,
+    ) -> Result<Option<ReferencePrice>, CallError> {
+        let mut url = self.at("/internal/v1/reference_price");
+        url.query_pairs_mut().append_pair("asset", asset);
+        let body = match self.call(self.http.get(url), bound).await {
+            Ok(body) => body,
+            Err(error) if error.is(503, "price") => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let body: ReferencePriceBody = decode(body)?;
+        Ok(Some(ReferencePrice {
+            cents: dollars_as_cents(&body.price)?,
+            age: Duration::from_millis(body.age_ms),
+        }))
+    }
+}
+
+/// A `reference_price` answer (spec 1o section 3): the exchange's custody price of one whole
+/// coin and its age, as the exchange judged it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReferencePrice {
+    /// The price of one whole coin, in US cents.
+    pub cents: u128,
+    /// How old the price is.
+    pub age: Duration,
+}
+
+#[derive(Deserialize)]
+struct ReferencePriceBody {
+    price: String,
+    age_ms: u64,
+}
+
+fn dollars_as_cents(text: &str) -> Result<u128, CallError> {
+    let bad = || CallError::Decode(format!("price {text:?} is not dollars with two decimals"));
+    let (whole, part) = text.split_once('.').ok_or_else(bad)?;
+    if whole.is_empty()
+        || part.len() != 2
+        || !whole
+            .bytes()
+            .chain(part.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return Err(bad());
+    }
+    let whole: u128 = whole.parse().map_err(|_e| bad())?;
+    let part: u128 = part.parse().map_err(|_e| bad())?;
+    whole
+        .checked_mul(100)
+        .and_then(|cents| cents.checked_add(part))
+        .ok_or_else(bad)
 }
 
 /// A monotonic clock, injected so that a test can move it (spec 3a-3 section 4).

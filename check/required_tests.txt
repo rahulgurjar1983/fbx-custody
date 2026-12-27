@@ -5,6 +5,7 @@ tests/cancel.rs
 tests/clock.rs
 tests/cut_and_reservations.rs
 tests/deposits.rs
+tests/funding_stop.rs
 tests/harness.rs
 tests/pilot_certs.rs
 tests/pilot_wallet.rs
