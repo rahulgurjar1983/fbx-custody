@@ -12,6 +12,12 @@ workspace = true
 [features]
 test-util = []
 image-run = []
+hot-wallet = ["fbx-custody-node/hot-wallet"]
+
+[[bin]]
+name = "fbx-custody-service"
+path = "src/main.rs"
+required-features = ["hot-wallet"]
 
 [[test]]
 name = "image"
@@ -19,7 +25,7 @@ required-features = ["image-run"]
 
 [dependencies]
 fbx-custody-api = { path = "../fbx-custody-api" }
-fbx-custody-node = { path = "../fbx-custody-node" }
+fbx-custody-node = { path = "../fbx-custody-node", features = ["hot-wallet"] }
 getrandom = "0.4"
 rustix = { version = "1", default-features = false, features = ["process", "std", "time"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
@@ -29,11 +35,11 @@ serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
-fbx-custody-service = { path = ".", features = ["test-util"] }
+fbx-custody-service = { path = ".", features = ["test-util", "hot-wallet"] }
 aws-lc-rs = "1"
 bitcoin = { version = "0.32", default-features = false, features = ["std", "serde"] }
 corepc-node = { version = "0.12", features = ["30_2"] }
-fbx-custody-node = { path = "../fbx-custody-node", features = ["test-util"] }
+fbx-custody-node = { path = "../fbx-custody-node", features = ["test-util", "hot-wallet"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
 tempfile = "3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
