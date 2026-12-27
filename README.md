@@ -80,6 +80,19 @@ the same gate, and the test service still signs, bumps and rebroadcasts the jour
   fbx-custody-service --locked --test withdrawals the_test_pilot_still_signs_bumps_and_rebroadcasts`:
   `PASS`.
 
+## The prepared record and its bytes (spec 6 slice S5c part 2)
+
+A `prepared` record's position and the bytes of its attempt are one `Prepared`. Only
+`Gate::prepared` makes one, from the bytes it posts and the position the writer answers, and
+`Gate::gated` takes nothing else. The journal's bytes of the same withdrawal and attempt, read
+back, may take the posted bytes' place; another attempt's may not. `Gated` has no `Clone` and no
+constructor but the gate.
+
+- Verify: `python3 check/test_hooks.py`: `PASS a_prepared_record_gates_only_its_own_attempts_bytes`
+  (its three probes fail to build with E0308, E0451 and E0277). Then `cargo test -p
+  fbx-custody-service --locked --lib a_prepared_record_takes_back_only_its_own_attempts_bytes`:
+  `1 passed`.
+
 ## The node backend (specs 3a-1, 3a-2 and 3a-3 slice 5)
 
 `fbx-custody-node` keeps one Bitcoin rail's keys in a Bitcoin Core descriptor wallet. For a test

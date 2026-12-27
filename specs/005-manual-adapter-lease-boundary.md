@@ -92,15 +92,22 @@ back from `watch`, after checking that their id is the one it posted.
    answer came within that bound, or any answer but a 200 or a 4xx came, or a 200 whose body does
    not decode, its outcome is unknown (the write may have been journaled); only a 4xx is a refusal; the session says exactly that, and that
    the journal (`watch`) is read before any next step. "Nothing is posted" is said only when nothing
-   was sent. Then the bytes are dropped from memory.
-10. **Backed-up-preparation gate:** the same check the custody service makes before a broadcast
-    (`Gate::check` on the `prepared` position, `pass.rs` `broadcast`, points 6 to 8). A resumed
-    prepared attempt (a send within the fee cap) learns its position by posting the journal's bytes
-    again; the writer answers the existing record.
-11. The journal's bytes from `watch`, their id checked against the one posted, go to the node
-    under a fence checked just before and raced against the loss; then fenced `broadcast` and, once
-    the node has them, `sent`. A refusal's reason from the node (free text, which could quote the
-    bytes) is replaced by a fixed text before it is posted.
+   was sent. The answered position and the posted bytes are one `Prepared` (spec 6 S5c part 2),
+   held until step 10 reads the journal's bytes back; then the posted bytes are dropped.
+10. **The journal's bytes, read back and checked:** a resumed prepared attempt (a send within the
+    fee cap) first learns its position by posting the journal's bytes again; the writer answers the
+    existing record. `watch` is read, and the journal's bytes of the attempt are restored. Their
+    id must equal the one posted and the journal's own id, and `Prepared::read_back` takes them
+    only for the same withdrawal and attempt number, the record the writer answered. From here
+    these bytes, not the posted ones, are in memory.
+11. **Backed-up-preparation gate, then the node:** the same check the custody service makes before
+    a broadcast (`Gate::gated` on the `Prepared`, `pass.rs` `broadcast`, points 6 to 8), read every
+    5 s while the lease holds; a new generation ends the session. Only the `Gated` bytes go to the
+    node, under a fence checked just before and raced against the loss; then fenced `broadcast`
+    and, once the node has them, `sent`. A refusal's reason from the node (free text, which could
+    quote the bytes) is replaced by a fixed text before it is posted. After a journal restore that
+    lost the attempt, `watch` does not show it and the session ends `Refused` before the gate;
+    nothing is broadcast.
 
 ## Lease loss around a post or a broadcast
 

@@ -2857,8 +2857,8 @@ pub enum Verdict {
 /// Journal bytes whose `prepared` record is inside the verified run (spec 6, Interface).
 ///
 /// The manual adapter's node broadcasts nothing else, and the service hands its backend nothing
-/// else. Only [`Gate::gated`] makes one. It is not `Clone` and holds no position, so bytes restored
-/// after a restart pass the gate again before any broadcast.
+/// else. Only [`Gate::gated`] makes one, from a [`Prepared`]. It is not `Clone` and holds no
+/// position, so bytes restored after a restart pass the gate again before any broadcast.
 #[derive(Debug)]
 pub struct Gated {
     signed: Signed,
@@ -2869,6 +2869,39 @@ impl Gated {
     #[must_use]
     pub const fn signed(&self) -> &Signed {
         &self.signed
+    }
+}
+
+/// A `prepared` record's position and the bytes of its attempt, as one value (spec 6, Interface).
+///
+/// Only [`Gate::prepared`] makes one: the position the writer answered for these bytes, tagged
+/// with the generation noted when the call was sent. The writer answers a repeat of an attempt
+/// with its first record, so the journal's bytes of the same attempt, read back, may take the
+/// bytes' place through [`Prepared::read_back`] and nothing else. [`Gate::gated`] takes only this.
+#[derive(Debug)]
+pub struct Prepared {
+    learned: Learned,
+    signed: Signed,
+}
+
+impl Prepared {
+    /// The bytes the record's position is bound to.
+    #[must_use]
+    pub const fn signed(&self) -> &Signed {
+        &self.signed
+    }
+
+    /// The same record bound to `journaled`, the journal's bytes of its attempt read back.
+    ///
+    /// `None` unless they are of the same withdrawal and attempt number, the record the writer
+    /// answered.
+    #[must_use]
+    pub fn read_back(&self, journaled: &Signed) -> Option<Self> {
+        (journaled.withdrawal == self.signed.withdrawal && journaled.attempt == self.signed.attempt)
+            .then(|| Self {
+                learned: self.learned,
+                signed: journaled.clone(),
+            })
     }
 }
 
@@ -2912,24 +2945,46 @@ impl Gate {
             .await
     }
 
-    /// [`Gate::check`] for the journal's bytes `signed`, whose `prepared` call answered `learned`:
-    /// they come back [`Gated`] only when it is inside, and otherwise the verdict does.
+    /// `POST prepared` for `signed`, an attempt of withdrawal `id`: the answered position and these
+    /// bytes as one [`Prepared`], tagged with the generation noted when the call was sent.
+    ///
+    /// # Errors
+    /// As [`Exchange::prepared`].
+    pub async fn prepared(
+        &self,
+        exchange: &Exchange,
+        fenced: Fenced,
+        id: u64,
+        signed: &Signed,
+        bound: Duration,
+    ) -> Result<Prepared, CallError> {
+        let tag = self.noted;
+        let written = exchange.prepared(fenced, id, signed, bound).await?;
+        Ok(Prepared {
+            learned: Self::learned(written.position, tag),
+            signed: signed.clone(),
+        })
+    }
+
+    /// [`Gate::check`] for `prepared`'s record: its bytes come back [`Gated`] only when the record
+    /// is inside, and otherwise the verdict does.
     ///
     /// # Errors
     /// The call failed in any way other than 503 `backup`.
     pub async fn gated(
         &mut self,
         exchange: &Exchange,
-        learned: &Learned,
-        signed: &Signed,
+        prepared: &Prepared,
         bound: Duration,
     ) -> Result<Result<Gated, Verdict>, CallError> {
-        Ok(match self.check(exchange, learned, bound).await? {
-            Verdict::Inside => Ok(Gated {
-                signed: signed.clone(),
-            }),
-            other => Err(other),
-        })
+        Ok(
+            match self.check(exchange, &prepared.learned, bound).await? {
+                Verdict::Inside => Ok(Gated {
+                    signed: prepared.signed.clone(),
+                }),
+                other => Err(other),
+            },
+        )
     }
 
     /// As [`Gate::check`], for an act that waits for every one of `learned`: they are inside
