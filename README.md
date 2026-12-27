@@ -264,7 +264,20 @@ the old deadline, or after any drop, publishes nothing and ends the epoch for go
 service still takes a lost lease again, as before.
 
 - Verify: `eval "$(check/exchange.sh)"`, then `cargo test -p fbx-custody-service --locked --test
-  service a_late_renewal_cannot_republish_a_dead_epoch`: `PASS`; then `check/exchange.sh stop`.
+  service a_late_renewal_cannot_republish_a_dead_epoch`: `PASS`; then `eval "$(check/bitcoind.sh)"`
+  and `cargo test -p fbx-custody-manual --locked --test session
+  a_lease_taken_again_under_the_same_token_ends_the_session`: `PASS`; then `check/exchange.sh stop`.
+
+## A lease epoch has one owner (spec 6 slice S6a part 3b-1)
+
+`Lease::take` hands out a new epoch each time, never one a clone has: on a lease live already it
+refuses and sends nothing. An epoch is refused by every lease but its own. The lease reads its
+clock under its lock and writes its lines after releasing it, so a blocked output stops no drop and
+no check. The release graph check refuses a package that is neither ours nor from crates.io's index.
+
+- Verify: `python3 check/release_graph_selftest.py`: `PASS`. Then `eval "$(check/exchange.sh)"` and
+  `cargo test -p fbx-custody-service --locked --test service epoch`: `PASS`, and the same with
+  `a_blocked_output_does_not_stop_a_drop_or_a_check`: `PASS`; then `check/exchange.sh stop`.
 
 ## The token's own decode (spec 6 slice S5c part 2e-2b)
 
