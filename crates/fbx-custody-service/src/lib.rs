@@ -2920,6 +2920,7 @@ impl Posted {
             .then(|| Prepared {
                 learned: self.learned,
                 signed: signed.clone(),
+                link: self.link,
             })
     }
 }
@@ -2948,11 +2949,13 @@ impl Gated {
 /// Only [`Posted::read_back`] makes one: the position the writer answered, tagged with the
 /// generation noted when the call was sent, and [`Restored`] bytes of the same attempt through
 /// the same client. The writer answers a repeat of an attempt with its first record, so these are
-/// the journal's bytes, not the bytes posted. [`Gate::gated`] takes only this.
+/// the journal's bytes, not the bytes posted. It stays bound to that client: [`Gate::gated`]
+/// takes only this, and only through the same client.
 #[derive(Debug)]
 pub struct Prepared {
     learned: Learned,
     signed: Signed,
+    link: Link,
 }
 
 impl Prepared {
@@ -3003,17 +3006,20 @@ impl Gate {
             .await
     }
 
-    /// `POST prepared` for `bytes`, an attempt of withdrawal `id`: the answered position, tagged
-    /// with the generation noted when the call was sent, as a [`Posted`] for these bytes' attempt.
+    /// `POST prepared` for `bytes`, attempt `attempt` of withdrawal `id`: the answered position,
+    /// tagged with the generation noted when the call was sent, as a [`Posted`] for these bytes'
+    /// attempt.
     ///
     /// # Errors
-    /// [`CallError::Unsent`] for bytes of a withdrawal other than `id`, or journal bytes read
-    /// through another client than `exchange`; otherwise as [`Exchange::address`].
+    /// [`CallError::Unsent`] for bytes of a withdrawal other than `id` or an attempt other than
+    /// `attempt`, or journal bytes read through another client than `exchange`, before any call;
+    /// otherwise as [`Exchange::address`].
     pub async fn prepared(
         &self,
         exchange: &Exchange,
         fenced: Fenced,
         id: u64,
+        attempt: u32,
         bytes: Sealed<'_>,
         bound: Duration,
     ) -> Result<Posted, CallError> {
@@ -3026,7 +3032,8 @@ impl Gate {
                 ));
             }
         };
-        self.hot_prepared(exchange, fenced, id, signed, bound).await
+        self.hot_prepared(exchange, fenced, id, attempt, signed, bound)
+            .await
     }
 
     /// As [`Gate::prepared`], for bytes the service's own signer made: the hot pass's route.
@@ -3038,6 +3045,7 @@ impl Gate {
         exchange: &Exchange,
         fenced: Fenced,
         id: u64,
+        attempt: u32,
         signed: &Signed,
         bound: Duration,
     ) -> Result<Posted, CallError> {
@@ -3045,6 +3053,12 @@ impl Gate {
             return Err(CallError::Unsent(format!(
                 "the bytes are of withdrawal {}, not {id}",
                 signed.withdrawal
+            )));
+        }
+        if signed.attempt != attempt {
+            return Err(CallError::Unsent(format!(
+                "the bytes are of attempt {}, not {attempt}",
+                signed.attempt
             )));
         }
         let tag = self.noted;
@@ -3062,13 +3076,19 @@ impl Gate {
     /// is inside, and otherwise the verdict does.
     ///
     /// # Errors
-    /// The call failed in any way other than 503 `backup`.
+    /// [`CallError::Unsent`] for a record posted and read back through another client than
+    /// `exchange`, before any call; otherwise the call failed in any way other than 503 `backup`.
     pub async fn gated(
         &mut self,
         exchange: &Exchange,
         prepared: &Prepared,
         bound: Duration,
     ) -> Result<Result<Gated, Verdict>, CallError> {
+        if prepared.link != exchange.link {
+            return Err(CallError::Unsent(
+                "the record was posted and read back through another exchange client".to_owned(),
+            ));
+        }
         Ok(
             match self.check(exchange, &prepared.learned, bound).await? {
                 Verdict::Inside => Ok(Gated {
