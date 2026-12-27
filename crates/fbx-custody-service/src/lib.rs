@@ -2493,6 +2493,39 @@ pub enum Renewal {
     Superseded,
 }
 
+/// One unbroken hold of the lease, from its grant to its end, as [`Lease::take`] hands it out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Epoch {
+    token: i64,
+}
+
+impl Epoch {
+    /// The token of every write made in this epoch.
+    #[must_use]
+    pub const fn token(&self) -> i64 {
+        self.token
+    }
+}
+
+/// Why the lease was not taken, or why its epoch ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotHeld {
+    /// The epoch had ended, or its deadline had passed, before a renewal was sent: none was.
+    Over,
+    /// The epoch ended while the renewal was on its way: its answer is discarded.
+    Superseded,
+    /// 409 `held`: another holder has the lease.
+    Standby,
+    /// The answer came at or after `t0 + lease_ms`.
+    Late,
+    /// The answer came at or after the deadline it was sent to extend.
+    PreviousDeadline,
+    /// The answer named this other token.
+    Token(i64),
+    /// No usable answer.
+    Failed(CallError),
+}
+
 /// How long after the last line `lease held` is due again while held.
 ///
 /// With the timer's tick two lines are at most 50 s apart, under the 60 s of spec 3a-3 review
@@ -2523,6 +2556,8 @@ struct LeaseState {
     length: Option<Duration>,
     drops: u64,
     lines: LeaseLines,
+    #[cfg(all(feature = "test-util", debug_assertions))]
+    history: Vec<Option<Held>>,
 }
 
 impl<C: Clone> Clone for Lease<C> {
@@ -2546,9 +2581,29 @@ impl<C: Clock> Lease<C> {
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, LeaseState> {
-        self.state
+        let state = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(all(feature = "test-util", debug_assertions))]
+        let state = {
+            let mut state = state;
+            if state.history.last() != Some(&state.held) {
+                let held = state.held;
+                state.history.push(held);
+            }
+            state
+        };
+        state
+    }
+
+    /// Every value of the lease that any clone could have read so far, in order.
+    ///
+    /// The state is reached only through one lock, and each taking of it notes the value the last
+    /// one left: a value stored and then taken back under another taking of the lock is in here.
+    #[cfg(all(feature = "test-util", debug_assertions))]
+    pub fn history(&self) -> Vec<Option<Held>> {
+        self.state().history.clone()
     }
 
     /// The holder id it sends.
@@ -2560,6 +2615,11 @@ impl<C: Clock> Lease<C> {
     pub fn holding(&self) -> Option<Held> {
         let now = self.clock.now();
         self.state().held.filter(|held| now < held.deadline)
+    }
+
+    /// Whether `epoch` is the lease's now: not ended, and before its deadline.
+    pub fn holds(&self, epoch: &Epoch) -> bool {
+        self.holding().is_some_and(|held| held.token == epoch.token)
     }
 
     /// The service's clock now.
@@ -2685,6 +2745,35 @@ impl<C: Clock> Lease<C> {
                 Renewal::Failed(error)
             }
         }
+    }
+
+    /// Takes the lease as [`Lease::renew`] does, for a holder that must never take it again.
+    ///
+    /// # Errors
+    /// The lease was not taken, or was dropped before its epoch was read.
+    pub async fn take(&mut self, exchange: &Exchange) -> Result<Epoch, NotHeld> {
+        match self.renew(exchange).await {
+            Renewal::Taken { token, .. } => Ok(Epoch { token }),
+            Renewal::Standby => Err(NotHeld::Standby),
+            Renewal::Late => Err(NotHeld::Late),
+            Renewal::Failed(error) => Err(NotHeld::Failed(error)),
+            Renewal::Superseded => Err(NotHeld::Superseded),
+        }
+    }
+
+    /// Renews `epoch`, which one failure ends for good.
+    ///
+    /// # Errors
+    /// Why the epoch has ended.
+    pub async fn renew_epoch(
+        &mut self,
+        exchange: &Exchange,
+        epoch: &Epoch,
+    ) -> Result<Held, NotHeld> {
+        let renewed = self.take(exchange).await?;
+        self.holding()
+            .filter(|held| held.token == epoch.token)
+            .ok_or(NotHeld::Token(renewed.token))
     }
 }
 
