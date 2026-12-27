@@ -31,7 +31,7 @@ use fbx_custody_api::{
 use fbx_custody_manual::{Device, Ended, Node, RENEW_EVERY, Session};
 use fbx_custody_node::{BitcoinNode, Planned};
 use fbx_custody_service::{
-    Attempt, Clock, Exchange, FIRST_CALL_BOUND, Holder, Lease, TICK, TestClock,
+    Attempt, Clock, Exchange, FIRST_CALL_BOUND, Gated, Holder, Lease, TICK, TestClock,
 };
 use pilot::{ACCOUNT, AMOUNT, DEPOSIT, Fixture, HOUSE, Operators, RAIL, nonce, time_ago};
 use rcgen::ExtendedKeyUsagePurpose;
@@ -765,17 +765,17 @@ impl Node for Leaky {
         Node::restore(&self.node, id, attempt)
     }
 
-    async fn broadcast(&self, signed: &Signed) -> Result<Broadcast, CustodyError> {
+    async fn broadcast(&self, gated: &Gated) -> Result<Broadcast, CustodyError> {
         if self.refuses {
             return Ok(Broadcast::Refused {
                 code: -26,
-                reason: format!("bad-txns {}", signed.tx),
+                reason: format!("bad-txns {}", gated.signed().tx),
             });
         }
         Err(CustodyError::Rpc {
             method: "sendrawtransaction",
             code: -1,
-            message: format!("could not relay {}", signed.tx),
+            message: format!("could not relay {}", gated.signed().tx),
         })
     }
 

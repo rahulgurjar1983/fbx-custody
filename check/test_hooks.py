@@ -49,13 +49,87 @@ fn main() {
         "could not find `NodeEmulator` in `fbx_custody_manual`",
     ),
 ]
+GATE = "restored_bytes_cannot_skip_the_manual_broadcast_gate"
+GATE_PROBES = [
+    (
+        "fbx-custody-manual",
+        "journal bytes restored by the manual node, handed to its broadcast with no gate",
+        "fbx-gate-skip-probe",
+        """//! Probe: an attempt restored from the journal's bytes by the manual adapter's node, handed to
+//! its broadcast with no gate.
+
+use fbx_custody_manual::Node;
+use fbx_custody_service::Attempt;
+
+async fn skips<N: Node>(node: &N, attempt: &Attempt) {
+    if let Ok(restored) = node.restore(1, attempt) {
+        let _answer = node.broadcast(&restored).await;
+    }
+}
+
+fn main() {
+    let _probe = skips::<fbx_custody_node::BitcoinNode>;
+}
+""",
+        ["error[E0308]: mismatched types", "Gated`"],
+    ),
+    (
+        "fbx-custody-manual",
+        "gated bytes made from restored bytes outside the gate",
+        "fbx-gate-forge-probe",
+        """//! Probe: journal bytes made gated outside the gate.
+
+fn forged(signed: fbx_custody_api::Signed) -> fbx_custody_service::Gated {
+    fbx_custody_service::Gated { signed }
+}
+
+fn main() {
+    let _probe = forged;
+}
+""",
+        ["error[E0451]", "Gated`"],
+    ),
+]
+GATE_CONTROL = (
+    "fbx-custody-manual",
+    "fbx-gate-control-probe",
+    """//! Probe: an attempt restored from the journal's bytes by the manual adapter's node, handed to
+//! its broadcast through the gate.
+
+use std::time::Duration;
+
+use fbx_custody_manual::Node;
+use fbx_custody_service::{Attempt, Exchange, Gate, Learned};
+
+async fn gated<N: Node>(
+    node: &N,
+    gate: &mut Gate,
+    exchange: &Exchange,
+    learned: &Learned,
+    attempt: &Attempt,
+) {
+    if let Ok(restored) = node.restore(1, attempt)
+        && let Ok(Ok(gated)) = gate
+            .gated(exchange, learned, &restored, Duration::from_secs(1))
+            .await
+    {
+        let _answer = node.broadcast(&gated).await;
+    }
+}
+
+fn main() {
+    let _probe = gated::<fbx_custody_node::BitcoinNode>;
+}
+""",
+)
 
 env = {k: v for k, v in os.environ.items() if not (k.startswith("CARGO_") and k != "CARGO_HOME") and k not in {"RUSTFLAGS", "RUSTDOCFLAGS"}}
 env["CARGO_TARGET_DIR"] = str(TARGET)
 with tempfile.TemporaryDirectory() as tmp:
     work = Path(tmp) / "ws"
     shutil.copytree(ROOT, work, ignore=shutil.ignore_patterns("target", ".git"))
-    for crate, _, name, source, _ in HOOKS:
+    probes = [(crate, name, source) for crate, _, name, source, _ in HOOKS + GATE_PROBES] + [GATE_CONTROL]
+    for crate, name, source in probes:
         bins = work / "crates" / crate / "src" / "bin"
         bins.mkdir(exist_ok=True)
         (bins / f"{name}.rs").write_text(source)
@@ -72,4 +146,16 @@ with tempfile.TemporaryDirectory() as tmp:
         if r.returncode == 0 or missing not in r.stderr:
             sys.exit(f"FAIL {hook} is reachable in a release build with the feature test-util (exit {r.returncode}): expected error: {missing}\n{r.stderr}")
         print(f"{hook}, release profile, feature test-util: exit {r.returncode}, {missing}")
-print("PASS the stop point, the test clock and the device emulator exist only in a debug build with the feature test-util")
+    print("PASS the stop point, the test clock and the device emulator exist only in a debug build with the feature test-util")
+
+    for crate, what, name, _, errors in GATE_PROBES:
+        r = check(crate, name)
+        if r.returncode == 0 or not all(e in r.stderr for e in errors):
+            sys.exit(f"FAIL {GATE}: {what} builds, or fails for another reason (exit {r.returncode}): expected errors: {', '.join(errors)}\n{r.stderr}")
+        print(f"{GATE}: {what}: exit {r.returncode}, {', '.join(errors)}")
+    crate, name, _ = GATE_CONTROL
+    r = check(crate, name)
+    if r.returncode != 0:
+        sys.exit(f"FAIL control: journal bytes restored by the manual node must reach its broadcast through Gate::gated (exit {r.returncode})\n{r.stderr}")
+    print("control: journal bytes restored by the manual node reach its broadcast through Gate::gated, exit 0")
+print(f"PASS {GATE}: the manual node broadcasts only gated bytes, and only the gate makes them")
