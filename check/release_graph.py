@@ -41,7 +41,7 @@ def read(stream):
             last = json.loads(line)
             if last["reason"] == "compiler-artifact":
                 unit = {key: last[key] for key in ("features", "filenames", "executable")}
-                units.append({**unit, "package": package(last["package_id"]), "target": last["target"]["name"], "kind": last["target"]["kind"]})
+                units.append({**unit, "package": package(last["package_id"]), "path": last["package_id"].startswith("path+file://"), "target": last["target"]["name"], "kind": last["target"]["kind"]})
         except (ValueError, KeyError, TypeError) as e:
             problems.append(f"line {number} is not a cargo message this check can read ({type(e).__name__})")
             last = None
@@ -53,28 +53,30 @@ def read(stream):
 
 
 def graph(units):
-    found = {f"{name} is not in the build" for name in FIRST_PARTY - {unit["package"] for unit in units}}
+    placed = {unit["package"] for unit in units if unit["path"]}
+    ours = placed | {unit["package"] for unit in units if unit["package"].startswith("fbx-custody-")}
+    found = {f"{name} is not in the build" for name in FIRST_PARTY - placed} | {f"{name} is in the build" for name in ours - FIRST_PARTY}
     for unit in units:
         name = unit["package"]
-        if name.startswith("fbx-custody-"):
-            if name not in FIRST_PARTY:
-                found.add(f"{name} is in the build")
-            if unit["features"]:
-                found.add(f"{name} has the features {', '.join(sorted(unit['features']))}")
+        if name in ours and unit["features"]:
+            found.add(f"{name} has the features {', '.join(sorted(unit['features']))}")
         if MNEMONIC.search(name) or MNEMONIC.search(unit["target"]):
             found.add(f"{name}, a mnemonic parser, is in the build")
     return sorted(found)
 
 
-def outputs(units, name, binary, target_dir):
-    problems, expected = [], target_dir / TRIPLE / "release" / binary
+def outputs(units, crates, name, binary, target_dir):
+    problems, linked, expected = [], {}, target_dir / TRIPLE / "release" / binary
     built = [(u["package"], u["target"], u["kind"], u["executable"]) for u in units if u["executable"]]
     if built != [(name, binary, ["bin"], str(expected))] or not expected.is_file():
         problems.append(f"the one executable must be {name}'s {binary} at {expected}, on disk: the stream names {built}")
-    rlibs = [Path(f) for u in units if u["package"] == NODE and u["kind"] == ["lib"] for f in u["filenames"] if f.endswith(".rlib")]
-    if len(rlibs) != 1 or not rlibs[0].is_relative_to(target_dir) or not rlibs[0].is_file():
-        problems.append(f"the one {NODE} rlib must be under {target_dir}, on disk: the stream names {[str(r) for r in rlibs]}")
-    return problems, expected, rlibs[0] if rlibs else None
+    for crate in sorted(crates):
+        rlibs = [Path(f) for u in units if u["package"] == crate and u["kind"] == ["lib"] for f in u["filenames"] if f.endswith(".rlib")]
+        if len(rlibs) != 1 or not rlibs[0].is_relative_to(target_dir) or not rlibs[0].is_file():
+            problems.append(f"the one {crate} rlib must be under {target_dir}, on disk: the stream names {[str(r) for r in rlibs]}")
+        else:
+            linked[crate] = rlibs[0]
+    return problems, expected, linked
 
 
 def named(path):
@@ -84,11 +86,14 @@ def named(path):
 
 def judge(units, binary, target_dir):
     problems = graph(units)
-    missing, executable, rlib = outputs(units, PACKAGE, binary, target_dir)
+    missing, executable, linked = outputs(units, FIRST_PARTY, PACKAGE, binary, target_dir)
     if missing:
         return problems + missing
-    if named(rlib) != [KEYLESS_COMMAND]:
-        problems.append(f"the linked rlib {rlib.name} must name {KEYLESS_COMMAND} and no signing or wallet-opening command: it names {named(rlib)}")
+    if KEYLESS_COMMAND not in named(linked[NODE]):
+        problems.append(f"the linked rlib {linked[NODE].name} must name {KEYLESS_COMMAND}: it names {named(linked[NODE])}")
+    for rlib in linked.values():
+        if set(named(rlib)) & set(COMMANDS):
+            problems.append(f"the linked rlib {rlib.name} must name no signing or wallet-opening command: it names {named(rlib)}")
     if set(named(executable)) & set(COMMANDS):
         problems.append(f"the executable {binary} names {named(executable)}")
     return problems
@@ -116,16 +121,17 @@ def money(binary, target_dir):
     if not problems:
         executable = target_dir / TRIPLE / "release" / binary
         features = {u["package"]: u["features"] for u in units if u["package"] in FIRST_PARTY}
-        print(f"{OWNER}: {binary}: first-party features {features}, no mnemonic parser, none of {', '.join(COMMANDS)} in the linked node rlib or the executable, SHA-256 {hashlib.sha256(executable.read_bytes()).hexdigest()}")
+        print(f"{OWNER}: {binary}: first-party features {features}, no mnemonic parser, none of {', '.join(COMMANDS)} in the {len(FIRST_PARTY)} linked first-party rlibs or the executable, SHA-256 {hashlib.sha256(executable.read_bytes()).hexdigest()}")
     return [f"{binary}: {p}" for p in problems]
 
 
 def hot_control(target_dir):
     service = "fbx-custody-service"
     units, problems = release(service, service, target_dir, "--features", "hot-wallet")
-    missing, executable, rlib = outputs(units, service, service, target_dir)
+    missing, executable, linked = outputs(units, FIRST_PARTY - {PACKAGE}, service, service, target_dir)
     if problems or missing:
         return [f"control: the hot service: {p}" for p in problems or missing]
+    rlib = linked[NODE]
     print(f"control: the hot service's {rlib.name} names {named(rlib)}, its executable {named(executable)}")
     if named(rlib) != [KEYLESS_COMMAND, *COMMANDS] or not HOT_CALLS <= set(named(executable)):
         return [f"control: the scan must find every one of {COMMANDS} in the hot service's node rlib, and {sorted(HOT_CALLS)} in its executable"]
