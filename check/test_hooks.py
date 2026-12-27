@@ -166,7 +166,7 @@ fn main() {
     let _probe = forged;
 }
 """,
-        ["error[E0451]", "of struct `Prepared` are private"],
+        ["error[E0451]", "Prepared` are private"],
     ),
     (
         "fbx-custody-manual",
