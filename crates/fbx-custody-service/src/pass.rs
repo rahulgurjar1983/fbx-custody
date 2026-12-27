@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::marker::PhantomData;
 use std::time::Duration;
 
 use fbx_custody_api::{
@@ -235,6 +236,19 @@ pub struct Service<C, B> {
 }
 
 impl<C: Clock, B: CustodySign + Sync> Service<C, B> {
+    /// A renewal, then one pass per rail.
+    pub async fn tick(&mut self) -> Vec<Report> {
+        self.renew().await;
+        self.pass().await
+    }
+
+    /// One pass per rail, in order.
+    pub async fn pass(&mut self) -> Vec<Report> {
+        self.passes::<Hot>().await
+    }
+}
+
+impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
     /// A service over `rails`, with a watch window of `watch_blocks` past finality.
     pub fn new(
         exchange: Exchange,
@@ -284,14 +298,20 @@ impl<C: Clock, B: CustodySign + Sync> Service<C, B> {
         self.lease.renew(&self.exchange).await
     }
 
-    /// A renewal, then one pass per rail.
-    pub async fn tick(&mut self) -> Vec<Report> {
-        self.renew().await;
-        self.pass().await
+    /// One outcome pass per rail, in order (spec 6 S5c): the pass of [`Self::pass`], over a
+    /// backend that cannot sign. Where that pass would make a new signature (a first send, a
+    /// bump, a cancel, or a send after a dead attempt) the withdrawal's hold and writer state
+    /// stay as they are, one `signer_needed` page names it, the act and the reason, and the pass
+    /// goes on with the other withdrawals and its later steps.
+    ///
+    /// `signer_needed` is a signal for an operator, not permission to sign: a later device
+    /// session must reread the current journal and apply the money rules before it acts.
+    pub async fn pass_outcomes(&mut self) -> Vec<Report> {
+        self.passes::<Outcomes>().await
     }
 
-    /// One pass per rail, in order.
-    pub async fn pass(&mut self) -> Vec<Report> {
+    /// One pass per rail, in order, under the new-attempt policy `P`.
+    async fn passes<P: NewAttempt<C, B>>(&mut self) -> Vec<Report> {
         let mut reports = Vec::with_capacity(self.rails.len());
         for rail in &self.rails {
             let run = Run {
@@ -313,6 +333,7 @@ impl<C: Clock, B: CustodySign + Sync> Service<C, B> {
                 flying: Vec::new(),
                 pages: Vec::new(),
                 pending: Vec::new(),
+                policy: PhantomData::<P>,
             };
             let report = run.run().await;
             if report.end == End::NewGeneration {
@@ -322,9 +343,7 @@ impl<C: Clock, B: CustodySign + Sync> Service<C, B> {
         }
         reports
     }
-}
 
-impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
     /// The reconciliation, when the lease is held and none started in the last
     /// [`RECONCILE_EVERY`] of the service's clock; the first call runs it.
     pub async fn reconcile_due(&mut self) -> Vec<Reconciliation> {
@@ -717,7 +736,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Reconciler<'_, C, B> {
     }
 }
 
-struct Run<'a, C, B> {
+struct Run<'a, C, B, P> {
     exchange: &'a Exchange,
     lease: &'a mut Lease<C>,
     gate: &'a mut Gate,
@@ -736,9 +755,169 @@ struct Run<'a, C, B> {
     flying: Vec<(u64, u32, u64)>,
     pages: Vec<Page>,
     pending: Vec<Pending>,
+    policy: PhantomData<P>,
 }
 
-impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B> {
+/// What a pass does at an act that would make a new signature, chosen when the pass is built:
+/// [`Hot`] plans, signs and journals the attempt, [`Outcomes`] leaves the withdrawal as it is and
+/// pages `signer_needed` (spec 6 S5c).
+trait NewAttempt<C, B>: Sized {
+    /// A send numbered `number`, which 1c takes for the reason `why`.
+    async fn send(
+        run: &mut Run<'_, C, B, Self>,
+        withdrawal: &Withdrawal,
+        number: u32,
+        live: &mut Vec<Outpoint>,
+        why: &str,
+    ) -> Result<(), End>;
+
+    /// Bump `next` of the newest attempt `newest`, unconfirmed past patience.
+    async fn bump(
+        run: &mut Run<'_, C, B, Self>,
+        withdrawal: &Withdrawal,
+        mine: &[&(u64, &Attempt, Signed, Status)],
+        newest: &(u64, &Attempt, Signed, Status),
+        next: u32,
+        live: &mut Vec<Outpoint>,
+    ) -> Result<(), End>;
+
+    /// A cancel of the withdrawal's live attempts, given up for the reason `why`.
+    async fn give_up(
+        run: &mut Run<'_, C, B, Self>,
+        withdrawal: &Withdrawal,
+        mine: &[&(u64, &Attempt, Signed, Status)],
+        live: &mut Vec<Outpoint>,
+        why: &str,
+    ) -> Result<(), End>;
+
+    /// A cancel of an `ambiguous` withdrawal whose live sends and bumps `live` are in no block.
+    async fn ambiguous_cancel(
+        run: &mut Run<'_, C, B, Self>,
+        withdrawal: &Withdrawal,
+        live: &[&(u64, &Attempt, Signed, Status)],
+        mine: &[&(u64, &Attempt, Signed, Status)],
+        watch: &Watch,
+    ) -> Result<(), End>;
+}
+
+/// The hot pass's [`NewAttempt`]: the backend signs.
+struct Hot;
+
+impl<C: Clock, B: CustodySign + Sync> NewAttempt<C, B> for Hot {
+    async fn send(
+        run: &mut Run<'_, C, B, Self>,
+        withdrawal: &Withdrawal,
+        number: u32,
+        live: &mut Vec<Outpoint>,
+        _why: &str,
+    ) -> Result<(), End> {
+        run.send(withdrawal, number, live).await
+    }
+
+    async fn bump(
+        run: &mut Run<'_, C, B, Self>,
+        withdrawal: &Withdrawal,
+        mine: &[&(u64, &Attempt, Signed, Status)],
+        newest: &(u64, &Attempt, Signed, Status),
+        next: u32,
+        live: &mut Vec<Outpoint>,
+    ) -> Result<(), End> {
+        run.bump(withdrawal, mine, newest, next, live).await
+    }
+
+    async fn give_up(
+        run: &mut Run<'_, C, B, Self>,
+        withdrawal: &Withdrawal,
+        mine: &[&(u64, &Attempt, Signed, Status)],
+        live: &mut Vec<Outpoint>,
+        why: &str,
+    ) -> Result<(), End> {
+        run.give_up(withdrawal, mine, live, why).await
+    }
+
+    async fn ambiguous_cancel(
+        run: &mut Run<'_, C, B, Self>,
+        withdrawal: &Withdrawal,
+        live: &[&(u64, &Attempt, Signed, Status)],
+        mine: &[&(u64, &Attempt, Signed, Status)],
+        watch: &Watch,
+    ) -> Result<(), End> {
+        run.ambiguous_cancel(withdrawal, live, mine, watch).await
+    }
+}
+
+/// The outcome pass's [`NewAttempt`]: nothing is planned or signed, and the act pages
+/// `signer_needed`.
+struct Outcomes;
+
+impl<C: Clock, B: CustodyWrite + Sync> NewAttempt<C, B> for Outcomes {
+    async fn send(
+        run: &mut Run<'_, C, B, Self>,
+        withdrawal: &Withdrawal,
+        number: u32,
+        _live: &mut Vec<Outpoint>,
+        why: &str,
+    ) -> Result<(), End> {
+        run.signer_needed(withdrawal.id, &format!("send attempt {number}"), why);
+        Ok(())
+    }
+
+    async fn bump(
+        run: &mut Run<'_, C, B, Self>,
+        withdrawal: &Withdrawal,
+        _mine: &[&(u64, &Attempt, Signed, Status)],
+        newest: &(u64, &Attempt, Signed, Status),
+        next: u32,
+        _live: &mut Vec<Outpoint>,
+    ) -> Result<(), End> {
+        let why = format!(
+            "attempt {} unconfirmed for {PATIENCE_BLOCKS} blocks",
+            newest.1.attempt
+        );
+        run.signer_needed(withdrawal.id, &format!("bump attempt {next}"), &why);
+        Ok(())
+    }
+
+    async fn give_up(
+        run: &mut Run<'_, C, B, Self>,
+        withdrawal: &Withdrawal,
+        mine: &[&(u64, &Attempt, Signed, Status)],
+        _live: &mut Vec<Outpoint>,
+        why: &str,
+    ) -> Result<(), End> {
+        let next = mine
+            .iter()
+            .map(|(_, a, _, _)| a.attempt)
+            .max()
+            .unwrap_or_default()
+            .saturating_add(1);
+        run.signer_needed(withdrawal.id, &format!("cancel attempt {next}"), why);
+        Ok(())
+    }
+
+    async fn ambiguous_cancel(
+        run: &mut Run<'_, C, B, Self>,
+        withdrawal: &Withdrawal,
+        live: &[&(u64, &Attempt, Signed, Status)],
+        mine: &[&(u64, &Attempt, Signed, Status)],
+        watch: &Watch,
+    ) -> Result<(), End> {
+        let attempts: Vec<u32> = cancel_terms(withdrawal, live, mine, watch)
+            .iter()
+            .map(|t| t.attempt)
+            .collect();
+        if !attempts.is_empty() {
+            run.signer_needed(
+                withdrawal.id,
+                "cancel",
+                &format!("ambiguous with live attempts {attempts:?} and none in a block"),
+            );
+        }
+        Ok(())
+    }
+}
+
+impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
     async fn run(mut self) -> Report {
         let end = match self.steps().await {
             Ok(()) => End::Clean,
@@ -758,6 +937,17 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B> {
             cause: cause.to_owned(),
             detail: detail.into(),
         });
+    }
+
+    /// The outcome pass at an act that would make a new signature: one `signer_needed` page
+    /// naming withdrawal `id`, the act and the reason; nothing else changes.
+    fn signer_needed(&mut self, id: u64, act: &str, why: &str) {
+        self.page(
+            "signer_needed",
+            format!(
+                "withdrawal {id}: {act} needs a signer: {why}; the hold stays and nothing is planned or signed"
+            ),
+        );
     }
 
     fn stop(&self, point: Point) -> Result<(), End> {
@@ -1341,6 +1531,22 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B> {
         }) {
             return Ok(());
         }
+        P::ambiguous_cancel(self, withdrawal, &live, mine, watch).await
+    }
+}
+
+impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
+    /// The cancel of [`Self::cancel_ambiguous`] over every coin of the live sends and bumps
+    /// `live`, none in a block, and of every live send or bump only authorized: signed under the
+    /// fee cap, asked of `testmempoolaccept`, then authorized, prepared and broadcast.
+    async fn ambiguous_cancel(
+        &mut self,
+        withdrawal: &Withdrawal,
+        live: &[&(u64, &Attempt, Signed, Status)],
+        mine: &[&(u64, &Attempt, Signed, Status)],
+        watch: &Watch,
+    ) -> Result<(), End> {
+        let id = withdrawal.id;
         let Some(cap) = self.fee_cap else {
             self.page(
                 "cancel_blocked",
@@ -1348,7 +1554,7 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B> {
             );
             return Ok(());
         };
-        let Some(planned) = self.cancel_planned(withdrawal, &live, mine, watch).await? else {
+        let Some(planned) = self.cancel_planned(withdrawal, live, mine, watch).await? else {
             return Ok(());
         };
         self.stop(Point::Planned)?;
@@ -1438,21 +1644,7 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B> {
             amount: Amount::from(withdrawal.amount),
             reserved: Reserved::outpoints(coins),
         };
-        let mut terms: Vec<Terms> = live
-            .iter()
-            .map(|(_, a, s, _)| terms_of(a.attempt, a.kind, s.inputs.clone()))
-            .collect();
-        terms.extend(
-            authorized
-                .iter()
-                .filter(|a| {
-                    a.live
-                        && a.kind != AttemptKind::Cancel
-                        && !prepared.contains(&a.attempt)
-                        && !a.coins.is_empty()
-                })
-                .map(|a| terms_of(a.attempt, a.kind, a.coins.clone())),
-        );
+        let terms = cancel_terms(withdrawal, live, mine, watch);
         if terms.is_empty() {
             return Ok(None);
         }
@@ -1591,7 +1783,9 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B> {
         );
         Ok(())
     }
+}
 
+impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
     /// `cancel_stuck` for a journaled cancel (spec 3a-4 section 4, review round 3, K3): one in the
     /// node's mempool [`PATIENCE_BLOCKS`] blocks or more after the height at which it entered it,
     /// the node's own record, which a restart does not reset; or one whose broadcast was recorded
@@ -1656,7 +1850,9 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B> {
             detail,
         }
     }
+}
 
+impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
     /// The cancel reserve (plan 1zzc section 5, step 4; spec 3a-4): whether a send or bump may
     /// be journaled, which it may only when the cancel that would replace it and every attempt in
     /// `replaces`, over all their coins, stays under the fee cap `cap`. A refusal pages
@@ -1724,7 +1920,9 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B> {
             Err(_elapsed) => Err(self.abandoned("sign", SIGN_BOUND)),
         }
     }
+}
 
+impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
     /// The legs of withdrawal `id` (spec 3a-4 section 4): each send or bump `watch`'s
     /// authorizations name that no journaled attempt in `mine` prepares, live ones only when
     /// `live_only`, with its authorized coins and a status from the node's final `spenders` of
@@ -1887,7 +2085,7 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B> {
     ) -> Result<(), End> {
         let Some(newest) = mine.last().copied() else {
             if withdrawal.may_prepare {
-                self.send(withdrawal, 1, live).await?;
+                P::send(self, withdrawal, 1, live, "1c takes the first send").await?;
             }
             return Ok(());
         };
@@ -1948,8 +2146,14 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B> {
             return Ok(());
         }
         if apart {
-            self.give_up(withdrawal, mine, live, "two live attempts share no coin")
-                .await?;
+            P::give_up(
+                self,
+                withdrawal,
+                mine,
+                live,
+                "two live attempts share no coin",
+            )
+            .await?;
             return Ok(());
         }
         let (_, attempt, signed, status) = newest;
@@ -1962,7 +2166,8 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B> {
                 .get(&(withdrawal.id, attempt.attempt))
                 .is_some_and(|r| r.last_refused && r.refused >= GIVE_UP_BLOCKS)
         {
-            self.give_up(
+            P::give_up(
+                self,
                 withdrawal,
                 mine,
                 live,
@@ -1984,7 +2189,7 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B> {
         newest: &(u64, &Attempt, Signed, Status),
         live: &mut Vec<Outpoint>,
     ) -> Result<(), End> {
-        let (_, attempt, signed, status) = newest;
+        let (_, attempt, _, status) = newest;
         let key = (withdrawal.id, attempt.attempt);
         if attempt.kind == AttemptKind::Cancel
             || !matches!(
@@ -2012,6 +2217,23 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B> {
                 format!("withdrawal {}: too many attempts", withdrawal.id),
             ));
         };
+        P::bump(self, withdrawal, mine, newest, next, live).await
+    }
+}
+
+impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
+    /// The bump of [`Self::patience`]: `plan_bump` of the newest attempt `newest` as attempt
+    /// `next` over the same coins, then points 2 to 5 replacing every live attempt.
+    async fn bump(
+        &mut self,
+        withdrawal: &Withdrawal,
+        mine: &[&(u64, &Attempt, Signed, Status)],
+        newest: &(u64, &Attempt, Signed, Status),
+        next: u32,
+        live: &mut Vec<Outpoint>,
+    ) -> Result<(), End> {
+        let (_, attempt, signed, _) = newest;
+        let key = (withdrawal.id, attempt.attempt);
         let terms = Terms {
             withdrawal: withdrawal.id.to_string(),
             attempt: attempt.attempt,
@@ -2034,7 +2256,9 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B> {
         self.signed_and_journaled(withdrawal.id, &planned, &replaces, live)
             .await
     }
+}
 
+impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
     /// Failure (6d, "Giving up"): a final cancel and every send and bump `Dead`. The proof names
     /// each send and bump with its spenders by txid rising; the network fee is the journal's
     /// attempts' among the spenders, as 1c checks it.
@@ -2496,14 +2720,16 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B> {
                     format!("withdrawal {}: too many attempts", withdrawal.id),
                 ));
             };
-            return self.send(withdrawal, next, live).await;
+            return P::send(self, withdrawal, next, live, "every attempt is dead").await;
         }
         if attempt.newest() != Some(Recorded::Refused) {
             self.broadcast(withdrawal.id, attempt, signed).await?;
         }
         Ok(())
     }
+}
 
+impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
     /// One view per act (6d) on a test journal, immediately before `sign`: `tip()`, `watch`, the
     /// `status` of every journaled attempt on the rail, then `tip()` again; and the rules: no
     /// second send while an earlier attempt is not `Dead`, a bump or a cancel shares a coin with
@@ -2587,7 +2813,9 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B> {
         }
         Ok(())
     }
+}
 
+impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
     fn restore(&mut self, id: u64, attempt: &Attempt) -> Result<Signed, End> {
         match self.rail.backend.restore(
             &id.to_string(),
@@ -2609,7 +2837,9 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B> {
             detail,
         }
     }
+}
 
+impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
     /// Points 1 to 5 of 6d for attempt `number`, a `send`, then the after-prepared table at once. The
     /// journaled attempt's coins join `live` before any other withdrawal is planned.
     async fn send(
@@ -2824,7 +3054,9 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B> {
         };
         self.settle(id, &attempt, &journaled, status, true).await
     }
+}
 
+impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
     /// The after-prepared table of 6d for the withdrawal's newest attempt, by its newest result
     /// and its status.
     async fn settle(
@@ -3044,6 +3276,48 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B> {
             Err(e) => Err(self.exchange_failed(Step::Withdrawals, &e)),
         }
     }
+}
+
+/// The terms of every coin a cancel of `withdrawal` takes (spec 3a-4 section 4): each of
+/// `live`'s sends and bumps, and each live authorized send or bump that `mine` never prepared.
+/// Empty when there is nothing to cancel.
+fn cancel_terms(
+    withdrawal: &Withdrawal,
+    live: &[&(u64, &Attempt, Signed, Status)],
+    mine: &[&(u64, &Attempt, Signed, Status)],
+    watch: &Watch,
+) -> Vec<Terms> {
+    let id = withdrawal.id;
+    let authorized: &[crate::Authorization] = watch
+        .withdrawals
+        .iter()
+        .find(|w| w.id == id)
+        .map_or(&[], |w| w.authorized.as_slice());
+    let prepared: HashSet<u32> = mine.iter().map(|(_, a, _, _)| a.attempt).collect();
+    let terms_of = |attempt: u32, kind: AttemptKind, coins: Vec<Outpoint>| Terms {
+        withdrawal: id.to_string(),
+        attempt,
+        kind,
+        to: withdrawal.to.clone(),
+        amount: Amount::from(withdrawal.amount),
+        reserved: Reserved::outpoints(coins),
+    };
+    let mut terms: Vec<Terms> = live
+        .iter()
+        .map(|(_, a, s, _)| terms_of(a.attempt, a.kind, s.inputs.clone()))
+        .collect();
+    terms.extend(
+        authorized
+            .iter()
+            .filter(|a| {
+                a.live
+                    && a.kind != AttemptKind::Cancel
+                    && !prepared.contains(&a.attempt)
+                    && !a.coins.is_empty()
+            })
+            .map(|a| terms_of(a.attempt, a.kind, a.coins.clone())),
+    );
+    terms
 }
 
 /// The journal's block for a backend cursor of the form `height:hash`.
