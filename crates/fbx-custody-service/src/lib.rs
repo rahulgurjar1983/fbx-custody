@@ -100,10 +100,13 @@ pub struct Settings {
     /// The node's wallet.
     pub bitcoin_wallet: String,
     /// The wallet's passphrase file, owner-only.
+    #[cfg(feature = "hot-wallet")]
     pub bitcoin_passphrase_file: Option<PathBuf>,
     /// The passphrase file's text, read once at the start, its one trailing newline dropped.
+    #[cfg(feature = "hot-wallet")]
     pub bitcoin_passphrase: Option<fbx_custody_node::Passphrase>,
     /// `FBX_BITCOIN_PILOT`: a test rail's backend runs under the pilot's wallet rules.
+    #[cfg(feature = "hot-wallet")]
     pub bitcoin_pilot: bool,
     /// The most one attempt may pay the network, in satoshis.
     pub bitcoin_fee_cap: u64,
@@ -193,6 +196,7 @@ pub fn no_core_dumps() -> Result<(), Refused> {
 }
 
 /// `FBX_BITCOIN_PILOT`, exactly `1` or unset, and the passphrase file it needs, with its text.
+#[cfg(feature = "hot-wallet")]
 fn pilot_wallet() -> Result<(bool, Option<PathBuf>, Option<fbx_custody_node::Passphrase>), Refused>
 {
     let pilot = match setting("FBX_BITCOIN_PILOT")?.as_deref() {
@@ -215,6 +219,7 @@ fn pilot_wallet() -> Result<(bool, Option<PathBuf>, Option<fbx_custody_node::Pas
 }
 
 /// The passphrase file's text: owner-only, UTF-8, its one trailing newline dropped, not empty.
+#[cfg(feature = "hot-wallet")]
 fn passphrase(path: &Path) -> Result<fbx_custody_node::Passphrase, Refused> {
     let name = "FBX_BITCOIN_PASSPHRASE_FILE";
     let text = String::from_utf8(read_file(name, path, true)?)
@@ -395,6 +400,7 @@ impl Settings {
         }
         let bitcoin_rpc_cookie = PathBuf::from(required("FBX_BITCOIN_RPC_COOKIE")?);
         let bitcoin_wallet = required("FBX_BITCOIN_WALLET")?;
+        #[cfg(feature = "hot-wallet")]
         let (bitcoin_pilot, bitcoin_passphrase_file, bitcoin_passphrase) = pilot_wallet()?;
         let bitcoin_fee_cap = whole("FBX_BITCOIN_FEE_CAP", &required("FBX_BITCOIN_FEE_CAP")?)?;
         let explorers = urls("FBX_CUSTODY_EXPLORERS", setting("FBX_CUSTODY_EXPLORERS")?)?;
@@ -413,8 +419,11 @@ impl Settings {
             bitcoin_rpc_url,
             bitcoin_rpc_cookie,
             bitcoin_wallet,
+            #[cfg(feature = "hot-wallet")]
             bitcoin_passphrase_file,
+            #[cfg(feature = "hot-wallet")]
             bitcoin_passphrase,
+            #[cfg(feature = "hot-wallet")]
             bitcoin_pilot,
             bitcoin_fee_cap,
             explorers,
@@ -449,6 +458,7 @@ impl Settings {
                 format!("{rail:?} is not one of the journal's rails"),
             ));
         }
+        #[cfg(feature = "hot-wallet")]
         if !journal.mainnet && !self.bitcoin_pilot && self.bitcoin_passphrase_file.is_some() {
             return Err(Refused::new(
                 "FBX_BITCOIN_PASSPHRASE_FILE",
@@ -456,12 +466,14 @@ impl Settings {
             ));
         }
         if journal.mainnet {
+            #[cfg(feature = "hot-wallet")]
             if self.bitcoin_pilot {
                 return Err(Refused::new(
                     "FBX_BITCOIN_PILOT",
                     "is refused on a mainnet journal: the pilot runs on a test chain only",
                 ));
             }
+            #[cfg(feature = "hot-wallet")]
             if self.bitcoin_passphrase_file.is_none() {
                 return Err(Refused::new(
                     "FBX_BITCOIN_PASSPHRASE_FILE",

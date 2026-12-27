@@ -529,7 +529,7 @@ impl Gate {
                 ));
             }
         };
-        self.hot_prepared(exchange, fenced, id, attempt, signed, bound)
+        self.posted(exchange, fenced, id, attempt, signed, bound)
             .await
     }
 
@@ -537,7 +537,24 @@ impl Gate {
     ///
     /// # Errors
     /// As [`Gate::prepared`].
+    #[cfg(feature = "hot-wallet")]
     pub(crate) async fn hot_prepared(
+        &self,
+        exchange: &Exchange,
+        fenced: Fenced,
+        id: u64,
+        attempt: u32,
+        signed: &Signed,
+        bound: Duration,
+    ) -> Result<Posted, CallError> {
+        self.posted(exchange, fenced, id, attempt, signed, bound)
+            .await
+    }
+
+    /// The checks and the `POST prepared` that [`Gate::prepared`] and the hot pass's route share:
+    /// bytes of a withdrawal other than `id`, then of an attempt other than `attempt`, refused
+    /// unsent.
+    async fn posted(
         &self,
         exchange: &Exchange,
         fenced: Fenced,
