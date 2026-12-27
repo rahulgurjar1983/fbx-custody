@@ -220,7 +220,7 @@ impl Exchange {
                         state: WithdrawalState::parse(&w.state),
                         pays,
                         authorized,
-                        attempts: provenance::rows(link, w.id, w.attempts)?,
+                        attempts: rows(link, w.id, w.attempts)?,
                         outcomes: w
                             .outcomes
                             .into_iter()
@@ -310,7 +310,7 @@ impl Exchange {
                     to: Address::new(w.to),
                     state: WithdrawalState::parse(&w.state),
                     may_prepare: w.may_prepare,
-                    attempts: provenance::rows(self.link, w.id, w.attempts)?,
+                    attempts: rows(self.link, w.id, w.attempts)?,
                 })
             })
             .collect()
