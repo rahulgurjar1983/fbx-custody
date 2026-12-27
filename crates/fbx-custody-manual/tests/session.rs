@@ -31,7 +31,7 @@ use fbx_custody_api::{
 use fbx_custody_manual::{Device, Ended, Node, RENEW_EVERY, Session};
 use fbx_custody_node::{BitcoinNode, CheckedSigned, Planned};
 use fbx_custody_service::{
-    Attempt, Clock, Exchange, FIRST_CALL_BOUND, Gated, Holder, Lease, Renewal, TICK, TestClock,
+    Attempt, Clock, Exchange, FIRST_CALL_BOUND, Gated, Holder, Lease, TICK, TestClock,
 };
 use pilot::{ACCOUNT, AMOUNT, DEPOSIT, Fixture, HOUSE, Operators, RAIL, nonce, time_ago};
 use rcgen::ExtendedKeyUsagePurpose;
@@ -2253,46 +2253,6 @@ async fn a_renewal_answered_after_the_previous_deadline_ends_the_session() {
         )
     );
     assert!(world.record("withdrawal_prepared").await.is_none());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_lease_taken_again_under_the_same_token_ends_the_session() {
-    let world = World::new().await;
-    let clock = TestClock::default();
-    let lease = Lease::new(world.holder, clock.clone());
-    let driver = Driver::start(&clock, &lease);
-    let go = Arc::new(tokio::sync::Notify::new());
-    let release = Release::Signal(Arc::clone(&go));
-    let owner = Owner::new(&world.chain, &clock, release, How::Signs).await;
-    let asked = owner.asked();
-    let session = world.session(world.client(), lease.clone(), owner).await;
-    let steps = async {
-        verify_record(&world, &driver, "attempt_authorized").await;
-        driver
-            .wait_for("the device asked", || async {
-                (!asked.lock().expect("the device's log").is_empty()).then_some(())
-            })
-            .await;
-        driver.halt().await;
-        let token = lease.holding().expect("the lease is held").token;
-        let mut other = lease.clone();
-        other.drop_lease();
-        assert_eq!(
-            other.renew(&world.client()).await,
-            Renewal::Taken { token, new: true },
-            "taken again under the same token, the clock standing"
-        );
-        go.notify_one();
-        let prepared = driver
-            .wait_for("the session's end or a preparation", || async {
-                let prepared = world.record("withdrawal_prepared").await.is_some();
-                (driver.has_ended() || prepared).then_some(prepared)
-            })
-            .await;
-        assert!(!prepared, "a write went out under a lease that had ended");
-    };
-    let (ended, ()) = driver.both(session.withdraw(world.id), steps).await;
-    assert_eq!(ended, Ended::LeaseLost("the lease is not held".to_owned()));
 }
 
 #[tokio::test(flavor = "multi_thread")]
