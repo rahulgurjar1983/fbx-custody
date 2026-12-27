@@ -423,7 +423,7 @@ fn raw<B: CustodyWrite>(backend: &B) -> Option<Restored> {
     Some(Restored::from(signed))
 }
 
-fn hand_built(exchange: &Exchange, signed: Signed) -> Option<Restored> {
+fn hand_built(exchange: &Exchange, signed: Signed) {
     let attempt = Attempt {
         attempt: 1,
         kind: AttemptKind::Send,
@@ -435,7 +435,7 @@ fn hand_built(exchange: &Exchange, signed: Signed) -> Option<Restored> {
         broadcasts: Vec::new(),
     };
     let _journaled = JournaledAttempt::from(attempt.clone());
-    JournaledAttempt::restored(&attempt, exchange, signed)
+    let _restored = JournaledAttempt::restored(&attempt, exchange, signed);
 }
 
 fn main() {
