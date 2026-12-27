@@ -257,6 +257,15 @@ service refuse `FBX_BITCOIN_PILOT` and `FBX_BITCOIN_PASSPHRASE_FILE` when set, b
   `PASS a_keyless_service_refuses_the_hot_wallet_settings`, and `cargo test -p fbx-custody-manual
   --locked --test closed_start`: `PASS`.
 
+## A dead lease stays dead (spec 6 slice S6a part 3a)
+
+The manual session takes the lease once, as an epoch, and pins it. A renewal answered at or after
+the old deadline, or after any drop, publishes nothing and ends the epoch for good. The hot
+service still takes a lost lease again, as before.
+
+- Verify: `eval "$(check/exchange.sh)"`, then `cargo test -p fbx-custody-service --locked --test
+  service a_late_renewal_cannot_republish_a_dead_epoch`: `PASS`; then `check/exchange.sh stop`.
+
 ## The token's own decode (spec 6 slice S5c part 2e-2b)
 
 `JournaledAttempt::restored` takes the backend, as `&dyn Restore`, not decoded bytes. It hands the

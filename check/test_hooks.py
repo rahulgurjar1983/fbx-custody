@@ -38,6 +38,18 @@ fn main() {
         "could not find `TestClock` in `fbx_custody_service`",
     ),
     (
+        "fbx-custody-service",
+        "the lease's history",
+        "fbx-test-history-probe",
+        """//! Probe: every value a test build's lease held, named from outside the crate.
+
+fn main() {
+    let _history = fbx_custody_service::Lease::<fbx_custody_service::SystemClock>::history;
+}
+""",
+        "named `history` found for struct `Lease",
+    ),
+    (
         "fbx-custody-manual",
         "the device emulator",
         "fbx-test-emulator-probe",

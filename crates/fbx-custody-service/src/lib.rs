@@ -2493,6 +2493,40 @@ pub enum Renewal {
     Superseded,
 }
 
+/// One unbroken hold of the lease, from its grant to its end, as [`Lease::take`] hands it out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Epoch {
+    number: u64,
+    token: i64,
+}
+
+impl Epoch {
+    /// The token of every write made in this epoch.
+    #[must_use]
+    pub const fn token(&self) -> i64 {
+        self.token
+    }
+}
+
+/// Why the lease was not taken, or why its epoch ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotHeld {
+    /// The epoch had ended, or its deadline had passed, before a renewal was sent: none was.
+    Over,
+    /// The epoch ended while the renewal was on its way: its answer is discarded.
+    Superseded,
+    /// 409 `held`: another holder has the lease.
+    Standby,
+    /// The answer came at or after `t0 + lease_ms`.
+    Late,
+    /// The answer came at or after the deadline it was sent to extend.
+    PreviousDeadline,
+    /// The answer named this other token.
+    Token(i64),
+    /// No usable answer.
+    Failed(CallError),
+}
+
 /// How long after the last line `lease held` is due again while held.
 ///
 /// With the timer's tick two lines are at most 50 s apart, under the 60 s of spec 3a-3 review
@@ -2522,7 +2556,28 @@ struct LeaseState {
     held: Option<Held>,
     length: Option<Duration>,
     drops: u64,
+    epoch: u64,
     lines: LeaseLines,
+    #[cfg(all(feature = "test-util", debug_assertions))]
+    history: Vec<Option<Held>>,
+}
+
+impl LeaseState {
+    /// The lease, while `now` is before its deadline.
+    fn live(&self, now: Duration) -> Option<Held> {
+        self.held.filter(|held| now < held.deadline)
+    }
+
+    /// The lease, while `epoch` is its epoch, whatever the clock reads.
+    fn in_epoch(&self, epoch: &Epoch) -> Option<Held> {
+        self.held
+            .filter(|held| (self.epoch, held.token) == (epoch.number, epoch.token))
+    }
+
+    fn drop_now(&mut self) {
+        self.held = None;
+        self.drops = self.drops.wrapping_add(1);
+    }
 }
 
 impl<C: Clone> Clone for Lease<C> {
@@ -2546,9 +2601,29 @@ impl<C: Clock> Lease<C> {
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, LeaseState> {
-        self.state
+        let state = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(all(feature = "test-util", debug_assertions))]
+        let state = {
+            let mut state = state;
+            if state.history.last() != Some(&state.held) {
+                let held = state.held;
+                state.history.push(held);
+            }
+            state
+        };
+        state
+    }
+
+    /// Every value of the lease that any clone could have read so far, in order.
+    ///
+    /// The state is reached only through one lock, and each taking of it notes the value the last
+    /// one left: a value stored and then taken back under another taking of the lock is in here.
+    #[cfg(all(feature = "test-util", debug_assertions))]
+    pub fn history(&self) -> Vec<Option<Held>> {
+        self.state().history.clone()
     }
 
     /// The holder id it sends.
@@ -2556,10 +2631,21 @@ impl<C: Clock> Lease<C> {
         self.holder
     }
 
+    /// What `read` gives of the state and the clock's time, read once, under the state's lock.
+    fn read<T>(&self, read: impl FnOnce(&LeaseState, Duration) -> T) -> T {
+        let state = self.state();
+        let now = self.clock.now();
+        read(&state, now)
+    }
+
     /// The lease while the clock is before its deadline; `None` otherwise.
     pub fn holding(&self) -> Option<Held> {
-        let now = self.clock.now();
-        self.state().held.filter(|held| now < held.deadline)
+        self.read(LeaseState::live)
+    }
+
+    /// Whether `epoch` is the lease's now: not ended, and before its deadline.
+    pub fn holds(&self, epoch: &Epoch) -> bool {
+        self.read(|state, now| state.in_epoch(epoch).is_some() && state.live(now).is_some())
     }
 
     /// The service's clock now.
@@ -2574,18 +2660,19 @@ impl<C: Clock> Lease<C> {
 
     /// The lease left now: the deadline held less the clock; `None` while none is held.
     pub fn left(&self) -> Option<Duration> {
-        let now = self.clock.now();
-        self.holding().map(|held| held.deadline.saturating_sub(now))
+        self.read(|state, now| {
+            let held = state.live(now);
+            held.map(|held| held.deadline.saturating_sub(now))
+        })
     }
 
     /// The bound of an internal call sent now: the deadline held, or `lease_ms` (the custody
     /// lease before any answer) when none is held.
     pub fn bound(&self) -> Duration {
-        let now = self.clock.now();
-        match self.holding() {
+        self.read(|state, now| match state.live(now) {
             Some(held) => held.deadline.saturating_sub(now),
-            None => self.state().length.unwrap_or(FIRST_CALL_BOUND),
-        }
+            None => state.length.unwrap_or(FIRST_CALL_BOUND),
+        })
     }
 
     /// Says `renewal`'s line through `out` when one is due: each change of state, and `lease held`
@@ -2639,9 +2726,7 @@ impl<C: Clock> Lease<C> {
 
     /// Drops the lease at once, as a 409 `lease` on any write does.
     pub fn drop_lease(&mut self) {
-        let mut state = self.state();
-        state.held = None;
-        state.drops = state.drops.wrapping_add(1);
+        self.state().drop_now();
     }
 
     /// Sends `POST lease {holder}` and keeps the answer only if it arrived before
@@ -2661,11 +2746,16 @@ impl<C: Clock> Lease<C> {
             Ok(answer) => {
                 let lease_ms = Duration::from_millis(answer.lease_ms);
                 let deadline = t0.saturating_add(lease_ms);
-                if self.clock.now() >= deadline {
+                let now = self.clock.now();
+                if now >= deadline {
                     state.held = None;
                     return Renewal::Late;
                 }
                 let new = state.held.is_none_or(|held| held.token != answer.token);
+                let live = state.live(now);
+                if live.is_none_or(|held| held.token != answer.token) {
+                    state.epoch = state.epoch.wrapping_add(1);
+                }
                 state.held = Some(Held {
                     token: answer.token,
                     deadline,
@@ -2685,6 +2775,77 @@ impl<C: Clock> Lease<C> {
                 Renewal::Failed(error)
             }
         }
+    }
+
+    /// Takes the lease as [`Lease::renew`] does, for a holder that must never take it again.
+    ///
+    /// # Errors
+    /// The lease was not taken, or was dropped before its epoch was read.
+    pub async fn take(&mut self, exchange: &Exchange) -> Result<Epoch, NotHeld> {
+        let renewal = self.renew(exchange).await;
+        let state = self.state();
+        let number = state.epoch;
+        match renewal {
+            Renewal::Taken { token, .. } if state.held.is_some_and(|held| held.token == token) => {
+                Ok(Epoch { number, token })
+            }
+            Renewal::Taken { .. } | Renewal::Superseded => Err(NotHeld::Superseded),
+            Renewal::Standby => Err(NotHeld::Standby),
+            Renewal::Late => Err(NotHeld::Late),
+            Renewal::Failed(error) => Err(NotHeld::Failed(error)),
+        }
+    }
+
+    /// Renews `epoch`, which one failure ends for good.
+    ///
+    /// Everything is checked under the one taking of the lock that then publishes the new deadline
+    /// or ends the epoch, so no clone can read a lease that this call takes back. An epoch already
+    /// over sends no request; an answer for one that ended meanwhile leaves the lease as it is.
+    ///
+    /// # Errors
+    /// Why the epoch has ended.
+    pub async fn renew_epoch(
+        &mut self,
+        exchange: &Exchange,
+        epoch: &Epoch,
+    ) -> Result<Held, NotHeld> {
+        let (t0, bound) = {
+            let mut state = self.state();
+            let now = self.clock.now();
+            let held = state.in_epoch(epoch).ok_or(NotHeld::Over)?;
+            if now >= held.deadline {
+                state.drop_now();
+                return Err(NotHeld::Over);
+            }
+            (now, held.deadline.saturating_sub(now))
+        };
+        let answer = exchange.lease(self.holder, bound).await;
+        let mut state = self.state();
+        let now = self.clock.now();
+        let held = state.in_epoch(epoch).ok_or(NotHeld::Superseded)?;
+        let renewed = match answer {
+            Ok(answer) => {
+                let length = Duration::from_millis(answer.lease_ms);
+                let deadline = t0.saturating_add(length);
+                if now >= deadline {
+                    Err(NotHeld::Late)
+                } else if answer.token != held.token {
+                    Err(NotHeld::Token(answer.token))
+                } else if now >= held.deadline {
+                    Err(NotHeld::PreviousDeadline)
+                } else {
+                    state.length = Some(length);
+                    Ok(Held { deadline, ..held })
+                }
+            }
+            Err(error) if error.is(409, "held") => Err(NotHeld::Standby),
+            Err(error) => Err(NotHeld::Failed(error)),
+        };
+        match &renewed {
+            Ok(held) => state.held = Some(*held),
+            Err(_) => state.drop_now(),
+        }
+        renewed
     }
 }
 

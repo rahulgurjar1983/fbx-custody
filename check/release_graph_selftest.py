@@ -10,6 +10,8 @@ DAEMON = (HERE / "release_graph" / "daemon.jsonl").read_text()
 DRILL = (HERE / "release_graph" / "drill.jsonl").read_text()
 API, NODE, SERVICE, LIBRARY, BINARY, FINISHED = DAEMON.splitlines(keepends=True)
 KEYLESS = b"!<arch>\ntestmempoolaccept"
+RLIBS = {unit["package"]: Path(unit["filenames"][0]).name for unit in check.read(DAEMON)[0] if unit["kind"] == ["lib"]}
+ARCHIVES = dict.fromkeys(RLIBS, b"!<arch>\n") | {check.NODE: KEYLESS, "fbx-custody-api": KEYLESS}
 
 
 def third_party(name):
@@ -30,32 +32,37 @@ STREAMS = {
     "another package's binary": (DAEMON.replace(BINARY, BINARY.replace("fbx-custody-manual#", "fbx-custody-service#")), ["the one executable"]),
     "an executable outside the target directory": (DAEMON.replace('"executable":"/TARGET', '"executable":"/elsewhere'), ["the one executable"]),
     "an empty stream": ("", ["build-finished", "names no compiled unit", "is not in the build", "the one executable", "rlib must be under"]),
+    "a workspace crate named without the prefix, with a feature": (API.replace("fbx-custody-api", "fbx-keys").replace('"features":[]', '"features":["hot-wallet"]') + DAEMON, ["fbx-keys is in the build", "fbx-keys has the features hot-wallet"]),
+    "a path crate outside crates/": (API.replace("crates/fbx-custody-api", "vendor/signer") + DAEMON, ["signer is in the build"]),
+    "a registry crate under a first-party name": (DAEMON.replace(API, third_party("fbx-custody-api")), ["fbx-custody-api is not in the build"]),
+    "a second path crate under a first-party name": (SERVICE.replace("crates/fbx-custody-service#0.1.0", "vendor/copy#fbx-custody-service@0.1.0") + DAEMON, ["the one fbx-custody-service rlib must be under"]),
     "a stream cut before its end": (DAEMON.replace(FINISHED, ""), ["build-finished"]),
     "a stream cut inside its last line": (DAEMON[:-10], ["line 6 is not a cargo message", "build-finished"]),
     "a failed build": (DAEMON.replace('"success":true', '"success":false'), ["build-finished"]),
     "a unit with no features field": (DAEMON.replace(NODE, NODE.replace('"features":[],', "")), ["line 2 is not a cargo message", "fbx-custody-node is not in the build", "rlib must be under"]),
 }
-FILES = {f"a node rlib that names {command}": (KEYLESS + command.encode(), b"", ["the linked rlib"]) for command in check.COMMANDS}
+FILES = {f"the {crate} rlib names {command}": ({crate: KEYLESS + command.encode()}, b"", [f"the linked rlib {RLIBS[crate]}"]) for crate in RLIBS for command in check.COMMANDS}
+FILES |= {f"no {crate} rlib on disk": ({crate: None}, b"", [f"the one {crate} rlib must be under"]) for crate in RLIBS}
 FILES |= {
-    "a node rlib the scan reads nothing from": (b"!<arch>\n", b"", ["the linked rlib"]),
-    "no node rlib on disk": (None, b"", ["rlib must be under"]),
-    "an executable that names walletprocesspsbt": (KEYLESS, b"walletprocesspsbt", ["the executable fbx-custody-daemon names"]),
-    "no executable on disk": (KEYLESS, None, ["the one executable"]),
+    "a node rlib the scan reads nothing from": ({check.NODE: b"!<arch>\n"}, b"", ["the linked rlib"]),
+    "an executable that names walletprocesspsbt": ({}, b"walletprocesspsbt", ["the executable fbx-custody-daemon names"]),
+    "no executable on disk": ({}, None, ["the one executable"]),
 }
 
 
 def main():
-    cases = {"the daemon's recorded stream": (DAEMON, KEYLESS, b"", [])}
-    cases |= {what: (stream, KEYLESS, b"", texts) for what, (stream, texts) in STREAMS.items()}
-    cases |= {what: (DAEMON, rlib, executable, texts) for what, (rlib, executable, texts) in FILES.items()}
+    cases = {"the daemon's recorded stream": (DAEMON, {}, b"", [])}
+    cases |= {what: (stream, {}, b"", texts) for what, (stream, texts) in STREAMS.items()}
+    cases |= {what: (DAEMON, planted, executable, texts) for what, (planted, executable, texts) in FILES.items()}
     fails = 0
-    for what, (stream, rlib, executable, texts) in cases.items():
+    for what, (stream, planted, executable, texts) in cases.items():
         with tempfile.TemporaryDirectory() as tmp:
             release = Path(tmp).resolve() / check.TRIPLE / "release"
             (release / "deps").mkdir(parents=True)
-            for path, data in ((release / "deps" / "libfbx_custody_node-b06c5f9048891b63.rlib", rlib), (release / "fbx-custody-daemon", executable)):
+            files = {f"deps/{RLIBS[crate]}": data for crate, data in (ARCHIVES | planted).items()} | {"fbx-custody-daemon": executable}
+            for name, data in files.items():
                 if data is not None:
-                    path.write_bytes(data)
+                    (release / name).write_bytes(data)
             units, found = check.read(stream.replace("/TARGET", str(Path(tmp).resolve())))
             found += check.judge(units, "fbx-custody-daemon", Path(tmp).resolve())
         strange = [f for f in found if not any(text in f for text in texts)]

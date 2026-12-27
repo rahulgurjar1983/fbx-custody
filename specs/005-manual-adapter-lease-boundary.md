@@ -132,10 +132,9 @@ is cancelled once sent (the post has only its own bound, step 9); what keeps tha
   only from a failure that relates") governs it: a cancel is taken from `ambiguous` and the hold is
   returned only by a failure that relates or both operators' resolution.
 
-**The token window.** A renewal that answers another token is published into the lease's shared
-state (`Lease::renew`, in the shared crate) before the renewal task drops it. No fenced call can
-carry that token: `fenced()` sends only the token pinned at the grant, and only while the shared
-state holds exactly that token. So the window exposes nothing, and the shared crate is unchanged.
+**No token window** (closed by spec 6 slice S6a part 3a). A renewal that answers another token, or
+answers late, is never published: `Lease::renew_epoch` ends the epoch instead. `fenced()` sends
+only the token of the epoch pinned at the grant, and only while the lease holds that very epoch.
 
 ## An authorization this adapter made but never prepared
 

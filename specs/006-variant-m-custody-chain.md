@@ -540,7 +540,7 @@ lines, its owner red first on hosted CI):
 | 1b | Node: signing implementation and signing calls behind `hot-wallet` | `a_keyless_node_cannot_sign` (built: `check/test_hooks.py`, `UNSIGNED`) |
 | 2a | Service: hot policy, settings, `pass` and `tick`, `hot_prepared`; shared private serializer; remove the service library's unconditional selection of the node's `hot-wallet` (part 1a made the hot binary and Dockerfile opt in; until 2a every service and manual build is hot) | `the_keyless_service_has_no_hot_pass` (built: `check/test_hooks.py`, `KEYLESS_SERVICE`) |
 | 2b | Daemon and laptop targets (closed start-up) and the release artifact checker | `the_money_release_cannot_open_or_sign_with_the_hot_wallet` (built: `check/release_graph.py`, `manual/tests/closed_start.rs`) |
-| 3a | Atomic renewal; a dead epoch never comes back | `a_late_renewal_cannot_republish_a_dead_epoch` |
+| 3a | Atomic renewal; a dead epoch never comes back | `a_late_renewal_cannot_republish_a_dead_epoch` (built: `service/tests/service.rs`) |
 | 3b | Supervisor on its own thread; bounded monitor progress | `a_blocked_device_cannot_keep_a_dead_monitor_alive` |
 | 3c | Incomplete passes, fenced pause, takeover | `an_overrun_never_pauses_under_a_lost_lease`, `a_second_holder_acquires_while_the_device_is_blocked` |
 | 4a | Serialized authorization, first-write restriction, one-use offers | `a_reconnect_or_replacement_invalidates_the_old_offer` |
@@ -555,6 +555,11 @@ runs again when each binary opens, and in S7a, which adds Ethereum. It builds fo
 `x86_64-unknown-linux-gnu`; Linux evidence does not certify a laptop on another platform, whose own
 check is owed before it ships. The keyless daemon keeps `FBX_BITCOIN_FEE_CAP`: it plans each attempt
 under that cap (`Session::new`), though only the hot pass has `Service::fee_cap`.
+
+The window slice 3a closes is small. A renewal's call is cut at the time left on the old lease, so
+an answer is late only if the call's timer and the boot clock disagree (a suspended host) or its
+task runs late after the answer came. Before 3a such an answer was published, and the session
+dropped it a moment later.
 
 **Can start now against today's exchange:** S5a, S5b, S5c, S6-18 (review in parts), S6a0,
 S6a (transport and lease; explicit profile and journal read for money launch waits in S6f1),
