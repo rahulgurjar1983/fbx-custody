@@ -2712,10 +2712,10 @@ impl<C: Clock> Lease<C> {
     /// stops the caller and the other lines, never a drop, a check or a renewal by another clone.
     pub fn say(&self, renewal: &Renewal, out: impl FnOnce(&'static str)) {
         let mut lines = self.lines();
-        let (live, now) = self.read(|state, now| (state.live(now), now));
+        let (held, now) = self.read(|state, now| (state.live(now), now));
         let line = match renewal {
             Renewal::Taken { token, .. } => {
-                if live.map(|held| held.token) != Some(*token) {
+                if held.map(|held| held.token) != Some(*token) {
                     return;
                 }
                 "lease held"
@@ -2740,8 +2740,8 @@ impl<C: Clock> Lease<C> {
     /// does not delay the line. `out` runs as [`Lease::say`]'s does, after that lock is released.
     pub fn say_held(&self, out: impl FnOnce(&'static str)) {
         let mut lines = self.lines();
-        let (live, now) = self.read(|state, now| (state.live(now), now));
-        if live.is_some()
+        let (held, now) = self.read(|state, now| (state.live(now), now));
+        if held.is_some()
             && lines.said == Some("lease held")
             && now.saturating_sub(lines.at) >= HELD_LINE_EVERY
         {
