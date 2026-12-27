@@ -17,6 +17,7 @@ OWNER = "the_money_release_cannot_open_or_sign_with_the_hot_wallet"
 PACKAGE = "fbx-custody-manual"
 NODE = "fbx-custody-node"
 FIRST_PARTY = {"fbx-custody-api", PACKAGE, NODE, "fbx-custody-service"}
+INDEX = "registry+https://github.com/rust-lang/crates.io-index"
 MNEMONIC = re.compile(r"bip[-_]?0*39|mnemonic", re.IGNORECASE)
 COMMANDS = ["walletprocesspsbt", "psbtbumpfee", "signrawtransactionwithwallet", "walletpassphrase", "loadwallet", "createwallet"]
 KEYLESS_COMMAND = "testmempoolaccept"
@@ -41,7 +42,7 @@ def read(stream):
             last = json.loads(line)
             if last["reason"] == "compiler-artifact":
                 unit = {key: last[key] for key in ("features", "filenames", "executable")}
-                units.append({**unit, "package": package(last["package_id"]), "path": last["package_id"].startswith("path+file://"), "target": last["target"]["name"], "kind": last["target"]["kind"]})
+                units.append({**unit, "package": package(last["package_id"]), "path": last["package_id"].startswith("path+file://"), "source": last["package_id"].partition("#")[0], "target": last["target"]["name"], "kind": last["target"]["kind"]})
         except (ValueError, KeyError, TypeError) as e:
             problems.append(f"line {number} is not a cargo message this check can read ({type(e).__name__})")
             last = None
@@ -58,6 +59,8 @@ def graph(units):
     found = {f"{name} is not in the build" for name in FIRST_PARTY - placed} | {f"{name} is in the build" for name in ours - FIRST_PARTY}
     for unit in units:
         name = unit["package"]
+        if not unit["path"] and unit["source"] != INDEX:
+            found.add(f"{name} comes from {unit['source']}, not crates.io's index")
         if name in ours and unit["features"]:
             found.add(f"{name} has the features {', '.join(sorted(unit['features']))}")
         if MNEMONIC.search(name) or MNEMONIC.search(unit["target"]):
@@ -172,7 +175,7 @@ def main():
     print(f"{time.monotonic() - started:.0f} s in all")
     if failed:
         sys.exit("\n".join(f"FAIL {OWNER}: {f}" for f in failed))
-    print(f"PASS {OWNER}: each binary built alone in release has no hot-wallet, test or image feature, no drill, no Ethereum crate, no mnemonic parser and no signing or wallet-opening command; each contaminated build is refused, and the scan finds every command in the hot service")
+    print(f"PASS {OWNER}: each binary built alone in release has no hot-wallet, test or image feature, no drill, no Ethereum crate, no package that is neither ours nor from crates.io's index, no mnemonic parser and no signing or wallet-opening command; each contaminated build is refused, and the scan finds every command in the hot service")
 
 
 if __name__ == "__main__":
