@@ -71,7 +71,7 @@ fn main() {
     let _probe = skips::<fbx_custody_node::BitcoinNode>;
 }
 """,
-        ["error[E0308]: mismatched types", "Gated`"],
+        (["error[E0308]"], ["error[E0308]: mismatched types", "Gated`"]),
     ),
     (
         "fbx-custody-manual",
@@ -87,7 +87,7 @@ fn main() {
     let _probe = forged;
 }
 """,
-        ["error[E0451]", "Gated`"],
+        (["error[E0451]"], ["error[E0451]", "Gated`"]),
     ),
 ]
 GATE_CONTROL = (
@@ -147,7 +147,7 @@ fn main() {
     let _probe = paired;
 }
 """,
-        ["error[E0308]: mismatched types", "expected `&Prepared`, found `&Learned`"],
+        (["error[E0308]"], ["error[E0308]: mismatched types", "expected `&Prepared`, found `&Learned`"]),
     ),
     (
         "fbx-custody-manual",
@@ -170,7 +170,7 @@ fn main() {
     let _probe = forged;
 }
 """,
-        ["error[E0451]", "Prepared` are private"],
+        (["error[E0451]", "error"], ["error[E0451]", "Prepared` are private", "error: type `fbx_custody_service::provenance::Link` is private"]),
     ),
     (
         "fbx-custody-manual",
@@ -192,12 +192,15 @@ fn main() {
     let _probe = made;
 }
 """,
-        [
-            "the trait bound `Gated: Clone` is not satisfied",
-            "expected `Gated`, found `Signed`",
-            "named `new` found for struct `Gated`",
-            "named `default` found for struct `Gated`",
-        ],
+        (
+            ["error[E0277]", "error[E0308]", "error[E0599]", "error[E0599]"],
+            [
+                "the trait bound `Gated: Clone` is not satisfied",
+                "expected `Gated`, found `Signed`",
+                "named `new` found for struct `Gated`",
+                "named `default` found for struct `Gated`",
+            ],
+        ),
     ),
 ]
 SPLIT = "a_custody_write_bound_alone_reaches_no_signing_method"
@@ -279,7 +282,7 @@ fn main() {
     let _probe = forged;
 }
 """,
-        ["error[E0451]: field `signed` of struct `CheckedSigned` is private"],
+        (["error[E0451]"], ["error[E0451]: field `signed` of struct `CheckedSigned` is private"]),
     ),
     (
         "fbx-custody-manual",
@@ -305,12 +308,15 @@ fn main() {
     let _probe = made;
 }
 """,
-        [
-            "the trait bound `CheckedSigned: Clone` is not satisfied",
-            "expected `CheckedSigned`, found `Signed`",
-            "named `new` found for struct `CheckedSigned`",
-            "named `default` found for struct `CheckedSigned`",
-        ],
+        (
+            ["error[E0277]", "error[E0308]", "error[E0599]", "error[E0599]"],
+            [
+                "the trait bound `CheckedSigned: Clone` is not satisfied",
+                "expected `CheckedSigned`, found `Signed`",
+                "named `new` found for struct `CheckedSigned`",
+                "named `default` found for struct `CheckedSigned`",
+            ],
+        ),
     ),
 ]
 CHECKED_CONTROL = (
@@ -349,7 +355,7 @@ fn main() {
 """,
 )
 PLAN = "a_verified_plan_cannot_be_changed_by_hand"
-PLAN_FIELDS = ["withdrawal", "attempt", "psbt", "txid", "fee", "change", "inputs"]
+PLAN_FIELDS = ["withdrawal", "attempt", "psbt", "txid", "fee", "change", "inputs", "scripts", "values"]
 PLAN_PROBE = (
     "fbx-custody-manual",
     "fbx-plan-tamper-probe",
@@ -364,6 +370,8 @@ fn tampered(planned: &mut fbx_custody_node::Planned) {
     planned.fee = 0;
     planned.change = None;
     planned.inputs = Vec::new();
+    planned.scripts = Vec::new();
+    planned.values = Vec::new();
 }
 
 fn main() {
@@ -874,19 +882,23 @@ with tempfile.TemporaryDirectory() as tmp:
     if failed:
         sys.exit(f"FAIL {POSTED}, {READBACK} and {INCRATE}: {'; '.join(failed)}")
 
-    for crate, what, name, _, errors in GATE_PROBES:
+    for crate, what, name, _, (codes, errors) in GATE_PROBES:
         r = check(crate, name)
-        if r.returncode == 0 or not all(e in r.stderr for e in errors):
-            sys.exit(f"FAIL {GATE}: {what} builds, or fails for another reason (exit {r.returncode}): expected errors: {', '.join(errors)}\n{r.stderr}")
-        print(f"{GATE}: {what}: exit {r.returncode}, {', '.join(errors)}")
+        got = sorted(line.split(":", 1)[0] for line in r.stderr.splitlines() if line.startswith("error") and not line.startswith("error: could not compile"))
+        due = "due to 1 previous error" if len(codes) == 1 else f"due to {len(codes)} previous errors"
+        if r.returncode == 0 or got != sorted(codes) or due not in r.stderr or not all(e in r.stderr for e in errors):
+            sys.exit(f"FAIL {GATE}: {what} builds, or fails for another reason (exit {r.returncode}): expected exactly {', '.join(codes)} and the texts {', '.join(errors)}\n{r.stderr}")
+        print(f"{GATE}: {what}: exit {r.returncode}, exactly {', '.join(codes)}: {', '.join(errors)}")
     failed = []
-    for crate, what, name, _, errors in PAIR_PROBES:
+    for crate, what, name, _, (codes, errors) in PAIR_PROBES:
         r = check(crate, name)
-        if r.returncode == 0 or not all(e in r.stderr for e in errors):
+        got = sorted(line.split(":", 1)[0] for line in r.stderr.splitlines() if line.startswith("error") and not line.startswith("error: could not compile"))
+        due = "due to 1 previous error" if len(codes) == 1 else f"due to {len(codes)} previous errors"
+        if r.returncode == 0 or got != sorted(codes) or due not in r.stderr or not all(e in r.stderr for e in errors):
             failed.append(what)
-            print(f"FAIL {PAIR}: {what} builds, or fails for another reason (exit {r.returncode}): expected errors: {', '.join(errors)}\n{r.stderr}")
+            print(f"FAIL {PAIR}: {what} builds, or fails for another reason (exit {r.returncode}): expected exactly {', '.join(codes)} and the texts {', '.join(errors)}\n{r.stderr}")
         else:
-            print(f"{PAIR}: {what}: exit {r.returncode}, {', '.join(errors)}")
+            print(f"{PAIR}: {what}: exit {r.returncode}, exactly {', '.join(codes)}: {', '.join(errors)}")
     if failed:
         sys.exit(f"FAIL {PAIR}: {'; '.join(failed)}")
     crate, name, _ = GATE_CONTROL
@@ -917,13 +929,15 @@ with tempfile.TemporaryDirectory() as tmp:
         sys.exit(f"FAIL {OUTCOMES}: the hot pass runs over a backend known only to implement CustodyWrite, or the probe fails for another reason (exit {r.returncode}): expected errors: {', '.join(OUTCOMES_HOT_ERRORS)}\n{r.stderr}")
     print(f"{OUTCOMES}: pass over the same CustodyWrite bound alone: exit {r.returncode}, {', '.join(OUTCOMES_HOT_ERRORS)}")
     failed = []
-    for crate, what, name, _, errors in CHECKED_PROBES:
+    for crate, what, name, _, (codes, errors) in CHECKED_PROBES:
         r = check(crate, name)
-        if r.returncode == 0 or not all(e in r.stderr for e in errors):
+        got = sorted(line.split(":", 1)[0] for line in r.stderr.splitlines() if line.startswith("error") and not line.startswith("error: could not compile"))
+        due = "due to 1 previous error" if len(codes) == 1 else f"due to {len(codes)} previous errors"
+        if r.returncode == 0 or got != sorted(codes) or due not in r.stderr or not all(e in r.stderr for e in errors):
             failed.append(what)
-            print(f"FAIL {CHECKED}: {what} builds, or fails for another reason (exit {r.returncode}): expected errors: {', '.join(errors)}\n{r.stderr}")
+            print(f"FAIL {CHECKED}: {what} builds, or fails for another reason (exit {r.returncode}): expected exactly {', '.join(codes)} and the texts {', '.join(errors)}\n{r.stderr}")
         else:
-            print(f"{CHECKED}: {what}: exit {r.returncode}, {', '.join(errors)}")
+            print(f"{CHECKED}: {what}: exit {r.returncode}, exactly {', '.join(codes)}: {', '.join(errors)}")
     crate, name, _ = CHECKED_CONTROL
     r = check(crate, name)
     if r.returncode != 0:
@@ -968,7 +982,7 @@ with tempfile.TemporaryDirectory() as tmp:
     if failed:
         sys.exit(f"FAIL {PROVENANCE} and {SEALED}: {'; '.join(failed)}")
 print(f"PASS {GATE}: the manual node broadcasts only gated bytes, and only the gate makes them")
-print(f"PASS {PAIR}: the gate takes only a prepared record, which only Gate::prepared makes, and gated bytes are never copied")
+print(f"PASS {PAIR}: the gate takes only a prepared record, which only Posted::read_back makes, and gated bytes are never copied")
 print(f"PASS {SPLIT}: a method that makes a signature needs CustodySign; CustodyWrite alone reaches none")
 print(f"PASS {OUTCOMES}: the outcome pass runs over a backend without signing, and only the hot pass needs CustodySign")
 print(f"PASS {CHECKED}: only BitcoinNode::signed_as_planned makes CheckedSigned, which has no other constructor and no Clone, and its bytes still reach the post")
