@@ -3284,6 +3284,42 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_prepared_record_is_gated_only_through_the_client_it_was_posted_through() {
+        let exchange = exchange();
+        let other = exchange();
+        let posted = Posted {
+            learned: Gate::learned(
+                Position {
+                    generation: Generation(7),
+                    seq: 41,
+                },
+                Some(Generation(7)),
+            ),
+            withdrawal: "12".to_owned(),
+            attempt: 1,
+            txid: "journaled id".to_owned(),
+            link: exchange.link,
+        };
+        let prepared = posted
+            .read_back(
+                &exchange,
+                &restored(&watch(exchange.link), 12, 1, exchange.link),
+            )
+            .expect("the journal's bytes of the attempt posted");
+        let mut gate = Gate::new();
+        let elsewhere = gate.gated(&other, &prepared, TICK).await;
+        assert!(
+            matches!(&elsewhere, Err(CallError::Unsent(why)) if why.contains("another exchange client")),
+            "a record posted and read back through one client is not gated through another: {elsewhere:?}"
+        );
+        let unrefused = gate.gated(&exchange, &prepared, TICK).await;
+        assert!(
+            matches!(&unrefused, Err(CallError::Unreachable(_))),
+            "the control: the same client asks for the verified run: {unrefused:?}"
+        );
+    }
+
     #[test]
     fn only_bytes_that_decode_as_their_journal_row_are_restored() {
         let link = Link::fresh();
