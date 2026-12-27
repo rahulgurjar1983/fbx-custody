@@ -74,6 +74,7 @@ jobs:
           python3 check/ci_jobs.py
           python3 check/ci_jobs_selftest.py
           python3 check/test_inventory_selftest.py
+          python3 check/release_graph_selftest.py
           check/ci_changes_selftest.sh
       - name: shellcheck 0.11.0 from the hash-checked shellcheck-py finds nothing at warning level in this repo's scripts
         run: |
@@ -100,18 +101,25 @@ jobs:
         run: cargo +1.96.0 fmt --all --check
       - name: clippy
         if: ${{ steps.changes.outputs.scope != 'docs' }}
-        run: cargo +1.96.0 clippy --workspace --all-targets --locked -- -D warnings
+        run: |
+          cargo +1.96.0 clippy --workspace --all-targets --locked -- -D warnings
+          cargo +1.96.0 clippy -p fbx-custody-service -p fbx-custody-manual --lib --no-default-features --locked -- -D warnings
       - name: docs
         if: ${{ steps.changes.outputs.scope != 'docs' }}
-        run: cargo +1.96.0 doc --workspace --no-deps --locked
+        run: |
+          cargo +1.96.0 doc --workspace --no-deps --locked
+          cargo +1.96.0 doc --workspace --no-deps --locked --features fbx-custody-service/hot-wallet
         env:
           RUSTDOCFLAGS: -D warnings
       - name: lints stop a plain local build
         if: ${{ steps.changes.outputs.scope != 'docs' }}
         run: python3 check/lints_deny.py
-      - name: the stop point, the test clock and the device emulator exist only in a debug build with the feature test-util, and restored bytes cannot skip the manual broadcast gate (spec 3a-3 slice 3, spec 5, spec 6 S5c)
+      - name: the stop point, the test clock and the device emulator exist only in a debug build with the feature test-util, the emulator with hot-wallet too, and restored bytes cannot skip the manual broadcast gate (spec 3a-3 slice 3, spec 5, spec 6 S5c)
         if: ${{ steps.changes.outputs.scope != 'docs' }}
         run: python3 check/test_hooks.py
+      - name: the daemon and laptop release binaries cannot open or sign with the hot wallet, read from the compiler's own record of each build (spec 6 S6a part 2b)
+        if: ${{ steps.changes.outputs.scope != 'docs' }}
+        run: python3 check/release_graph.py
       - name: Bitcoin Core 30.2, hash-checked
         run: |
           out="$(check/bitcoind.sh)"

@@ -112,6 +112,7 @@ PLANTS = {
     "a Rust step without the condition": GOOD.replace("      - name: a Rust step\n" + IF_LINE, "      - name: a Rust step\n"),
     "a Rust step whose condition runs it on a docs-only pull request": GOOD.replace(IF_LINE, "        if: ${{ steps.changes.outputs.scope == 'full' }}\n"),
     "a Rust step that runs always": GOOD.replace(IF_LINE, "        if: always()\n"),
+    "the release graph check without the condition": GOOD + "      - run: python3 check/release_graph.py\n",
     "a document step with the full-run condition": GOOD.replace("      - name: a document check\n", "      - name: a document check\n" + IF_LINE),
     "a checkout without fetch-depth 0": GOOD.replace("          fetch-depth: 0\n", ""),
     "a changes step without its id": GOOD.replace("      - id: changes\n", "      - name: changes\n"),

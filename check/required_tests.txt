@@ -3,6 +3,7 @@ tests/amounts.rs
 tests/bitcoin_amounts.rs
 tests/cancel.rs
 tests/clock.rs
+tests/closed_start.rs
 tests/cut_and_reservations.rs
 tests/deposits.rs
 tests/harness.rs
