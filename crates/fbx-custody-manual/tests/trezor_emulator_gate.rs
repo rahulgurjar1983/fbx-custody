@@ -56,8 +56,8 @@ fn refused(command: &mut Command, why: &str) {
 }
 
 fn probe(script: &Path, dir: &Path) -> Command {
-    let mut command = Command::new(script);
-    command.arg("probe").env("FBX_TREZOR_DIR", dir);
+    let mut command = Command::new("bash");
+    command.arg(script).arg("probe").env("FBX_TREZOR_DIR", dir);
     command
 }
 
@@ -154,7 +154,8 @@ fn a_missing_emulator_fails_the_device_gate() {
     );
 
     refused(
-        Command::new(&gate)
+        Command::new("bash")
+            .arg(&gate)
             .arg("probe")
             .env_remove("FBX_TREZOR_DIR"),
         "FBX_TREZOR_DIR is required",
@@ -181,7 +182,9 @@ fn a_missing_emulator_fails_the_device_gate() {
             .expect("a copy of the fetched emulator");
     }
     refused(
-        Command::new(&edited).env("FBX_TREZOR_DIR", &target),
+        Command::new("bash")
+            .arg(&edited)
+            .env("FBX_TREZOR_DIR", &target),
         &format!(
             "{} does not have the pinned SHA-256 {one_off}",
             emulator(&target, "T3T1").display()
