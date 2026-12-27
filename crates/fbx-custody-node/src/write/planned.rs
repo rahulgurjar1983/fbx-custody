@@ -325,7 +325,7 @@ impl BitcoinNode {
     ///
     /// # Errors
     /// The wallet could not sign every input, or the node's error.
-    #[cfg(feature = "test-util")]
+    #[cfg(all(feature = "test-util", feature = "hot-wallet"))]
     pub async fn sign_planned(&self, planned: &Planned) -> Result<String, CustodyError> {
         self.sign_psbt(planned.psbt.clone()).await
     }

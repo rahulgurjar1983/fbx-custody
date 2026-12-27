@@ -212,6 +212,20 @@ and without the feature, now builds no service binary.
   `test-util`, and four inside the crate; the same programs build with `hot-wallet`; the keyless
   control builds; `cargo tree` shows `test-util` without `hot-wallet`).
 
+## A keyless node build cannot sign (spec 6 slice S6a part 1b)
+
+Only with `hot-wallet` does `fbx-custody-node` implement `CustodySign` for `BitcoinNode` and
+have the wallet calls that need the keys (`walletprocesspsbt`, `psbtbumpfee`,
+`signrawtransactionwithwallet`) and the helpers only signing uses; `sign_planned` needs
+`hot-wallet` and `test-util`. Without it `CustodyWrite`, unsigned planning, the verifier, restore,
+relay and reads stay. Every user of `CustodySign` builds the node with `hot-wallet` today, so
+none behaves differently.
+
+- Verify: `python3 check/test_hooks.py`: `PASS a_keyless_node_cannot_sign` (the node built alone
+  with `--no-default-features`, with no feature and with `test-util`: exactly two errors, the
+  unsatisfied `CustodySign` bound and no `sign_planned`; inside the crate exactly three, no
+  `signing`, `plain` or `sign_psbt`; the same programs build with `test-util,hot-wallet`).
+
 ## The token's own decode (spec 6 slice S5c part 2e-2b)
 
 `JournaledAttempt::restored` takes the backend, as `&dyn Restore`, not decoded bytes. It hands the
