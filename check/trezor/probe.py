@@ -1,9 +1,17 @@
 import importlib.metadata
 import json
 import sys
+import types
 
-from trezorlib import debuglink
+from trezorlib import debuglink, messages
 from trezorlib.transport.udp import UdpTransport
+
+
+def capability(value):
+    try:
+        return messages.Capability(value)
+    except ValueError:
+        return types.SimpleNamespace(name=f"unknown {value}")
 
 
 def main() -> int:
@@ -12,6 +20,7 @@ def main() -> int:
     ctx = debuglink.TrezorTestContext(transport)
     ctx.get_seedless_session()
     f = ctx.client.refresh_features()
+    f.capabilities = [capability(c) for c in f.capabilities]
     print(json.dumps({
         "model": f.internal_model,
         "version": f"{f.major_version}.{f.minor_version}.{f.patch_version}",
