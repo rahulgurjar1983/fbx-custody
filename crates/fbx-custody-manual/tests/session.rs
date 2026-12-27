@@ -1612,6 +1612,83 @@ async fn broadcasts_the_journal_bytes_not_the_device_bytes() {
     assert_eq!(broadcast["body"]["result"], json!("refused"));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn the_session_never_posts_a_journal_row_whose_txid_is_not_its_bytes() {
+    let world = World::new().await;
+    let unanswered = Rewriter::start(&world.pki, world.server.custody_port).await;
+    unanswered.answer_status(PREPARED_PATH, 500);
+    let clock = TestClock::default();
+    let lease = Lease::new(world.holder, clock.clone());
+    let driver = Driver::start(&clock, &lease);
+    let owner = Owner::reads(&world.chain, &clock, Duration::ZERO).await;
+    let first = world
+        .session(world.pki.client_of(unanswered.port), lease, owner)
+        .await;
+    let steps = async {
+        verify_record(&world, &driver, "attempt_authorized").await;
+        journaled(&world, &driver, "withdrawal_prepared").await
+    };
+    let (ended, prepared) = driver.both(first.withdraw(world.id), steps).await;
+    drop(driver);
+    assert!(
+        ended
+            .to_string()
+            .contains("prepared was sent and its outcome is not known"),
+        "the first holder's preparation is journaled and left unbroadcast: {ended:?}"
+    );
+    let txid = prepared["body"]["txid"]
+        .as_str()
+        .expect("a txid")
+        .to_owned();
+    tokio::time::sleep(LAPSED).await;
+
+    let rewriter = Rewriter::start(&world.pki, world.server.custody_port).await;
+    rewriter.rewrite("/internal/v1/withdrawals", |answer| {
+        for withdrawal in answer["withdrawals"].as_array_mut().into_iter().flatten() {
+            for attempt in withdrawal["attempts"].as_array_mut().into_iter().flatten() {
+                attempt["txid"] = json!("00".repeat(32));
+            }
+        }
+    });
+    let posts = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&posts);
+    rewriter.rewrite(PREPARED_PATH, move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+    let clock = TestClock::default();
+    let lease = Lease::new(Holder::random(), clock.clone());
+    let driver = Driver::start(&clock, &lease);
+    let owner = Owner::new(
+        &world.chain,
+        &clock,
+        Release::After(Duration::ZERO),
+        How::Forbidden,
+    )
+    .await;
+    let second = world
+        .session(world.pki.client_of(rewriter.port), lease, owner)
+        .await;
+    let (ended, ()) = driver.both(second.withdraw(world.id), async {}).await;
+    assert_eq!(
+        posts.load(Ordering::SeqCst),
+        0,
+        "the second holder sends no prepared call for a row whose txid is not its bytes: {ended:?}"
+    );
+    let refusal = format!(
+        "withdrawal {}: the journal's attempt 1 is not its row's bytes",
+        world.id
+    );
+    assert!(
+        matches!(&ended, Ended::Refused(why) if why.contains(&refusal)),
+        "the second holder's resume refuses the row before any post: {ended:?}"
+    );
+    assert!(!world.seen(&txid), "the node never has the journal's bytes");
+    assert!(
+        world.record("withdrawal_broadcast").await.is_none(),
+        "nothing is broadcast"
+    );
+}
+
 /// A session whose device signs as `how`, its authorization's checkpoint posted; how it ended,
 /// and what the device signed.
 async fn signed_as(how: How) -> (World, Ended, Vec<String>) {

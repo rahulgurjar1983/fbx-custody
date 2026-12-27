@@ -82,8 +82,9 @@ def write_required(tmp, name, text):
 def stand_in_log(binaries):
     blocks = []
     for name in binaries:
-        stem = Path(name).stem
-        blocks.append(f"     Running {name} (target/debug/deps/{stem}-0123456789abcdef)\n\nrunning 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n")
+        crate, _, source = name.partition(": ")
+        head = f"unittests {source} (target/debug/deps/{crate}-0123456789abcdef)" if source else f"{name} (target/debug/deps/{Path(name).stem}-0123456789abcdef)"
+        blocks.append(f"     Running {head}\n\nrunning 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n")
     return "\n".join(blocks)
 
 

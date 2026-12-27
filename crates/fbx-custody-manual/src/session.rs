@@ -21,8 +21,8 @@ use fbx_custody_api::{
 use fbx_custody_node::{BitcoinNode, CheckedSigned, Planned};
 use fbx_custody_service::{
     Attempt, CallError, Clock, Exchange, FIRST_CALL_BOUND, Fenced, Gate, Gated, JournaledAttempt,
-    Learned, Lease, Posted, Prepared, RailState, Renewal, Restored, Sealed, Verdict, VerifiedRun,
-    Watch, Withdrawal, WithdrawalState,
+    Learned, Lease, Posted, Prepared, RailState, Renewal, Restore, Restored, Sealed, Verdict,
+    VerifiedRun, Watch, Withdrawal, WithdrawalState,
 };
 use tokio::sync::watch;
 
@@ -425,6 +425,22 @@ fn refused(what: &str, error: &CallError) -> Ended {
     }
 }
 
+/// The session's refusal of a journaled attempt whose bytes do not decode.
+fn undecodable(id: u64, number: u32) -> Ended {
+    Ended::Refused(format!(
+        "withdrawal {id}: the journal's attempt {number} does not decode as a transaction of the rail"
+    ))
+}
+
+/// The session's node as the reader of a journaled attempt's bytes.
+struct Decoder<'n, N>(&'n N);
+
+impl<N: Node> Restore for Decoder<'_, N> {
+    fn restore_row(&self, withdrawal: u64, row: &Attempt) -> Result<Signed, CustodyError> {
+        self.0.restore(withdrawal, row)
+    }
+}
+
 fn detail(error: &CustodyError) -> String {
     match error {
         CustodyError::Decode { detail, .. } => detail.clone(),
@@ -458,21 +474,19 @@ where
     }
 
     fn journaled(&self, attempt: &Attempt, id: u64) -> Result<Signed, Ended> {
-        self.session.node.restore(id, attempt).map_err(|_e| {
-            Ended::Refused(format!(
-                "withdrawal {id}: the journal's attempt {} does not decode as a transaction of the rail",
-                attempt.attempt
-            ))
-        })
+        self.session
+            .node
+            .restore(id, attempt)
+            .map_err(|_e| undecodable(id, attempt.attempt))
     }
 
-    /// The journal's bytes of `journaled` as the node restores them, only when they are its row's
-    /// in every field the row names, from the session's exchange client.
+    /// The journal's bytes of `journaled` as the node restores them from its row, only when they
+    /// are its row's in every field the row names, from the session's exchange client.
     fn restored(&self, journaled: &JournaledAttempt) -> Result<Restored, Ended> {
         let id = journaled.withdrawal();
-        let decoded = self.journaled(journaled, id)?;
         journaled
-            .restored(&self.session.exchange, decoded)
+            .restored(&self.session.exchange, &Decoder(&self.session.node))
+            .map_err(|_e| undecodable(id, journaled.attempt))?
             .ok_or_else(|| {
                 Ended::Refused(format!(
                     "withdrawal {id}: the journal's attempt {} is not its row's bytes",

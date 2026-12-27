@@ -2837,22 +2837,21 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         }
     }
 
-    /// The journal's bytes of `journaled` as the backend restores them, only when they are its
-    /// row's in every field the row names, from the pass's exchange client.
+    /// The journal's bytes of `journaled` as the backend restores them from its row, only when
+    /// they are its row's in every field the row names, from the pass's exchange client.
     fn restored(&mut self, journaled: &JournaledAttempt) -> Result<Restored, End> {
         let id = journaled.withdrawal();
-        let decoded = self.restore(id, journaled)?;
-        journaled
-            .restored(self.exchange, decoded)
-            .ok_or_else(|| {
-                self.refuse(
-                    "exchange",
-                    format!(
-                        "withdrawal {id}: the journal's attempt {} is not its row's bytes; nothing is broadcast",
-                        journaled.attempt
-                    ),
-                )
-            })
+        match journaled.restored(self.exchange, &self.rail.backend) {
+            Ok(Some(restored)) => Ok(restored),
+            Ok(None) => Err(self.refuse(
+                "exchange",
+                format!(
+                    "withdrawal {id}: the journal's attempt {} is not its row's bytes; nothing is broadcast",
+                    journaled.attempt
+                ),
+            )),
+            Err(e) => Err(self.node_failed(Step::Withdrawals, &e)),
+        }
     }
 
     fn refuse(&mut self, cause: &str, detail: String) -> End {

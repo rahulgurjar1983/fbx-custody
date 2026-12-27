@@ -19,7 +19,9 @@ pub mod pass;
 /// can make by hand.
 mod provenance;
 
-pub use provenance::{Exchange, Gated, JournaledAttempt, Posted, Prepared, Restored, Sealed};
+pub use provenance::{
+    Exchange, Gated, JournaledAttempt, Posted, Prepared, Restore, Restored, Sealed,
+};
 
 use fbx_custody_api::{
     AccountId, Address, Amount, AttemptKind, BlockRef, Broadcast, Deposit, Outpoint, Pending,
@@ -864,7 +866,7 @@ impl Exchange {
     }
 
     fn at(&self, path: &str) -> reqwest::Url {
-        let mut url = self.base.clone();
+        let mut url = self.base().clone();
         url.set_path(path);
         url
     }
@@ -875,7 +877,7 @@ impl Exchange {
     /// No answer within `bound`, an answer other than 200, or one that does not decode.
     pub async fn journal(&self, bound: Duration) -> Result<Journal, CallError> {
         let body = self
-            .call(self.http.get(self.at("/internal/v1/journal")), bound)
+            .call(self.http().get(self.at("/internal/v1/journal")), bound)
             .await?;
         serde_json::from_value(body).map_err(|e| CallError::Decode(e.to_string()))
     }
@@ -888,7 +890,7 @@ impl Exchange {
     pub async fn lease(&self, holder: Holder, bound: Duration) -> Result<LeaseAnswer, CallError> {
         let body = self
             .call(
-                self.http
+                self.http()
                     .post(self.at("/internal/v1/lease"))
                     .json(&serde_json::json!({ "holder": holder.to_string() })),
                 bound,
@@ -904,7 +906,7 @@ impl Exchange {
     /// does not decode.
     pub async fn verified_run(&self, bound: Duration) -> Result<VerifiedRun, CallError> {
         let body = self
-            .call(self.http.get(self.at("/internal/v1/verified_run")), bound)
+            .call(self.http().get(self.at("/internal/v1/verified_run")), bound)
             .await?;
         let body: VerifiedRunBody =
             serde_json::from_value(body).map_err(|e| CallError::Decode(e.to_string()))?;
@@ -1729,7 +1731,7 @@ impl Exchange {
     ) -> Result<serde_json::Value, CallError> {
         let mut url = self.at(path);
         url.query_pairs_mut().append_pair("rail", rail);
-        self.call(self.http.get(url), bound).await
+        self.call(self.http().get(url), bound).await
     }
 
     async fn write(
@@ -1741,7 +1743,7 @@ impl Exchange {
     ) -> Result<serde_json::Value, CallError> {
         body["holder"] = serde_json::Value::String(fenced.holder.to_string());
         body["token"] = serde_json::Value::from(fenced.token);
-        self.call(self.http.post(self.at(path)).json(&body), bound)
+        self.call(self.http().post(self.at(path)).json(&body), bound)
             .await
     }
 

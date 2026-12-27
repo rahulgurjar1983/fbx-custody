@@ -2,7 +2,7 @@ use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use fbx_custody_api::{Address, Amount, Signed, Spender};
+use fbx_custody_api::{Address, Amount, CustodyError, CustodyWrite, Signed, Spender};
 use fbx_custody_node::CheckedSigned;
 
 use crate::{
@@ -53,13 +53,26 @@ impl JournaledAttempt {
         &self.row
     }
 
-    /// `decoded`, the backend's reading of this row's bytes, as [`Restored`] bytes.
+    /// `backend`'s reading of this row's own bytes, as [`Restored`] bytes.
     ///
-    /// `None` unless this row came through `exchange` or a clone of it, and `decoded` is of this
-    /// withdrawal, attempt number and kind with the row's exact bytes, txid, fee and change.
-    #[must_use]
-    pub fn restored(&self, exchange: &Exchange, decoded: Signed) -> Option<Restored> {
-        self.restored_on(exchange.link, decoded)
+    /// The token hands `backend` its own withdrawal and row, so no caller hands in a decoded
+    /// [`Signed`]. `Ok(None)` unless this row came through `exchange` or a clone of it, and the
+    /// reading is of this withdrawal, attempt number and kind with the row's exact bytes, txid,
+    /// fee and change. Its inputs are not compared. The reading is only as true as `backend`:
+    /// [`Restore`] is public, so an implementation that answers other than its decode of the row
+    /// is believed. With [`fbx_custody_node::BitcoinNode`] six of the eight comparisons are of
+    /// fields the decode echoes from the row; only the txid, read from the bytes, and the client
+    /// can refuse.
+    ///
+    /// # Errors
+    /// `backend`'s error when the row's bytes are not one transaction of the network.
+    pub fn restored(
+        &self,
+        exchange: &Exchange,
+        backend: &dyn Restore,
+    ) -> Result<Option<Restored>, CustodyError> {
+        let decoded = backend.restore_row(self.withdrawal, &self.row)?;
+        Ok(self.restored_on(exchange.link, decoded))
     }
 
     /// As [`JournaledAttempt::restored`], for the exchange client `link`.
@@ -85,6 +98,30 @@ impl Deref for JournaledAttempt {
 
     fn deref(&self) -> &Attempt {
         &self.row
+    }
+}
+
+/// A backend's reading of a journaled attempt's bytes, which [`JournaledAttempt::restored`] asks
+/// for with the row it holds.
+pub trait Restore {
+    /// Attempt `row` of withdrawal `withdrawal` as a [`Signed`], read from the row's own bytes.
+    ///
+    /// # Errors
+    /// The row's bytes are not one transaction of the network, or its fee is one the network
+    /// cannot pay.
+    fn restore_row(&self, withdrawal: u64, row: &Attempt) -> Result<Signed, CustodyError>;
+}
+
+impl<B: CustodyWrite> Restore for B {
+    fn restore_row(&self, withdrawal: u64, row: &Attempt) -> Result<Signed, CustodyError> {
+        self.restore(
+            &withdrawal.to_string(),
+            row.attempt,
+            row.kind,
+            &row.tx,
+            Amount::from(row.network_fee),
+            row.change,
+        )
     }
 }
 
@@ -151,8 +188,8 @@ fn rows(
 /// `watch` or `withdrawals` decodes restores through it alone ([`JournaledAttempt::restored`]).
 #[derive(Debug, Clone)]
 pub struct Exchange {
-    pub(crate) http: reqwest::Client,
-    pub(crate) base: reqwest::Url,
+    http: reqwest::Client,
+    base: reqwest::Url,
     link: Link,
 }
 
@@ -164,6 +201,16 @@ impl Exchange {
             base,
             link: Link::fresh(),
         }
+    }
+
+    /// The mutual-TLS client every call goes through.
+    pub(crate) const fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    /// The custody listener's URL, on which each call sets its path.
+    pub(crate) const fn base(&self) -> &reqwest::Url {
+        &self.base
     }
 
     /// `GET watch?rail=`: every disposition of the rail's deposits.
