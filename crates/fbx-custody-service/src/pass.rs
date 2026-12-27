@@ -15,9 +15,9 @@ use fbx_custody_api::{
 };
 
 use crate::{
-    Attempt, CallError, Clock, Dispatch, Disposition, Evidence, Exchange, Fenced, Gate, Landing,
-    Lease, Prepared, Proven, Reading, Recorded, Renewal, Reversal, Standing, Verdict, Watch,
-    Watched, Withdrawal, WithdrawalState, dispatch,
+    Attempt, CallError, Clock, Dispatch, Disposition, Evidence, Exchange, Fenced, Gate,
+    JournaledAttempt, Landing, Lease, Prepared, Proven, Reading, Recorded, Renewal, Restored,
+    Reversal, Standing, Verdict, Watch, Watched, Withdrawal, WithdrawalState, dispatch,
 };
 
 /// Confirmations that make a block final (spec 3, "Finality").
@@ -775,8 +775,8 @@ trait NewAttempt<C, B>: Sized {
     async fn bump(
         run: &mut Run<'_, C, B, Self>,
         withdrawal: &Withdrawal,
-        mine: &[&(u64, &Attempt, Signed, Status)],
-        newest: &(u64, &Attempt, Signed, Status),
+        mine: &[&(u64, &JournaledAttempt, Signed, Status)],
+        newest: &(u64, &JournaledAttempt, Signed, Status),
         next: u32,
         live: &mut Vec<Outpoint>,
     ) -> Result<(), End>;
@@ -785,7 +785,7 @@ trait NewAttempt<C, B>: Sized {
     async fn give_up(
         run: &mut Run<'_, C, B, Self>,
         withdrawal: &Withdrawal,
-        mine: &[&(u64, &Attempt, Signed, Status)],
+        mine: &[&(u64, &JournaledAttempt, Signed, Status)],
         live: &mut Vec<Outpoint>,
         why: &str,
     ) -> Result<(), End>;
@@ -794,8 +794,8 @@ trait NewAttempt<C, B>: Sized {
     async fn ambiguous_cancel(
         run: &mut Run<'_, C, B, Self>,
         withdrawal: &Withdrawal,
-        live: &[&(u64, &Attempt, Signed, Status)],
-        mine: &[&(u64, &Attempt, Signed, Status)],
+        live: &[&(u64, &JournaledAttempt, Signed, Status)],
+        mine: &[&(u64, &JournaledAttempt, Signed, Status)],
         watch: &Watch,
     ) -> Result<(), End>;
 }
@@ -817,8 +817,8 @@ impl<C: Clock, B: CustodySign + Sync> NewAttempt<C, B> for Hot {
     async fn bump(
         run: &mut Run<'_, C, B, Self>,
         withdrawal: &Withdrawal,
-        mine: &[&(u64, &Attempt, Signed, Status)],
-        newest: &(u64, &Attempt, Signed, Status),
+        mine: &[&(u64, &JournaledAttempt, Signed, Status)],
+        newest: &(u64, &JournaledAttempt, Signed, Status),
         next: u32,
         live: &mut Vec<Outpoint>,
     ) -> Result<(), End> {
@@ -828,7 +828,7 @@ impl<C: Clock, B: CustodySign + Sync> NewAttempt<C, B> for Hot {
     async fn give_up(
         run: &mut Run<'_, C, B, Self>,
         withdrawal: &Withdrawal,
-        mine: &[&(u64, &Attempt, Signed, Status)],
+        mine: &[&(u64, &JournaledAttempt, Signed, Status)],
         live: &mut Vec<Outpoint>,
         why: &str,
     ) -> Result<(), End> {
@@ -838,8 +838,8 @@ impl<C: Clock, B: CustodySign + Sync> NewAttempt<C, B> for Hot {
     async fn ambiguous_cancel(
         run: &mut Run<'_, C, B, Self>,
         withdrawal: &Withdrawal,
-        live: &[&(u64, &Attempt, Signed, Status)],
-        mine: &[&(u64, &Attempt, Signed, Status)],
+        live: &[&(u64, &JournaledAttempt, Signed, Status)],
+        mine: &[&(u64, &JournaledAttempt, Signed, Status)],
         watch: &Watch,
     ) -> Result<(), End> {
         run.ambiguous_cancel(withdrawal, live, mine, watch).await
@@ -865,8 +865,8 @@ impl<C: Clock, B: CustodyWrite + Sync> NewAttempt<C, B> for Outcomes {
     async fn bump(
         run: &mut Run<'_, C, B, Self>,
         withdrawal: &Withdrawal,
-        _mine: &[&(u64, &Attempt, Signed, Status)],
-        newest: &(u64, &Attempt, Signed, Status),
+        _mine: &[&(u64, &JournaledAttempt, Signed, Status)],
+        newest: &(u64, &JournaledAttempt, Signed, Status),
         next: u32,
         _live: &mut Vec<Outpoint>,
     ) -> Result<(), End> {
@@ -881,7 +881,7 @@ impl<C: Clock, B: CustodyWrite + Sync> NewAttempt<C, B> for Outcomes {
     async fn give_up(
         run: &mut Run<'_, C, B, Self>,
         withdrawal: &Withdrawal,
-        mine: &[&(u64, &Attempt, Signed, Status)],
+        mine: &[&(u64, &JournaledAttempt, Signed, Status)],
         _live: &mut Vec<Outpoint>,
         why: &str,
     ) -> Result<(), End> {
@@ -898,8 +898,8 @@ impl<C: Clock, B: CustodyWrite + Sync> NewAttempt<C, B> for Outcomes {
     async fn ambiguous_cancel(
         run: &mut Run<'_, C, B, Self>,
         withdrawal: &Withdrawal,
-        live: &[&(u64, &Attempt, Signed, Status)],
-        mine: &[&(u64, &Attempt, Signed, Status)],
+        live: &[&(u64, &JournaledAttempt, Signed, Status)],
+        mine: &[&(u64, &JournaledAttempt, Signed, Status)],
         watch: &Watch,
     ) -> Result<(), End> {
         let attempts: Vec<u32> = cancel_terms(withdrawal, live, mine, watch)
@@ -1375,7 +1375,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
             Err(e) => return Err(self.exchange_failed(Step::Withdrawals, &e)),
         };
         for withdrawal in listed {
-            let mut mine: Vec<&(u64, &Attempt, Signed, Status)> = journaled
+            let mut mine: Vec<&(u64, &JournaledAttempt, Signed, Status)> = journaled
                 .iter()
                 .filter(|(id, _, _, _)| *id == withdrawal.id)
                 .collect();
@@ -1421,7 +1421,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
     async fn ambiguous(
         &mut self,
         withdrawal: &Withdrawal,
-        mine: &[&(u64, &Attempt, Signed, Status)],
+        mine: &[&(u64, &JournaledAttempt, Signed, Status)],
         watch: &Watch,
         pinned: &Tip,
     ) -> Result<(), End> {
@@ -1429,7 +1429,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         let (relates, paid) = self.ambiguous_proof(withdrawal, mine, &legs, watch).await?;
         let evidence: Vec<Evidence> = mine
             .iter()
-            .map(|(_, attempt, _, status)| ((*attempt).clone(), status.clone()))
+            .map(|(_, attempt, _, status)| (attempt.row().clone(), status.clone()))
             .chain(
                 legs.iter()
                     .map(|leg| (leg.attempt.clone(), leg.status.clone())),
@@ -1503,7 +1503,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
     async fn cancel_ambiguous(
         &mut self,
         withdrawal: &Withdrawal,
-        mine: &[&(u64, &Attempt, Signed, Status)],
+        mine: &[&(u64, &JournaledAttempt, Signed, Status)],
         watch: &Watch,
     ) -> Result<(), End> {
         let id = withdrawal.id;
@@ -1516,12 +1516,12 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
             let unrecorded = matches!(status, Status::InFlight { .. })
                 && attempt.newest() != Some(Recorded::Broadcast);
             if matches!(status, Status::NotSent) || unrecorded {
-                self.broadcast(id, attempt, signed).await?;
+                self.broadcast(attempt).await?;
             }
             self.stuck_cancel(id, attempt, signed, status).await?;
             return Ok(());
         }
-        let live: Vec<&(u64, &Attempt, Signed, Status)> = mine
+        let live: Vec<&(u64, &JournaledAttempt, Signed, Status)> = mine
             .iter()
             .copied()
             .filter(|(_, a, _, s)| a.kind != AttemptKind::Cancel && open(s))
@@ -1542,8 +1542,8 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
     async fn ambiguous_cancel(
         &mut self,
         withdrawal: &Withdrawal,
-        live: &[&(u64, &Attempt, Signed, Status)],
-        mine: &[&(u64, &Attempt, Signed, Status)],
+        live: &[&(u64, &JournaledAttempt, Signed, Status)],
+        mine: &[&(u64, &JournaledAttempt, Signed, Status)],
         watch: &Watch,
     ) -> Result<(), End> {
         let id = withdrawal.id;
@@ -1613,7 +1613,7 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
                 signed.attempt, signed.txid, signed.fee
             ),
         );
-        self.broadcast(id, &attempt, &journaled).await?;
+        self.broadcast(&attempt).await?;
         Ok(())
     }
 
@@ -1625,8 +1625,8 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
     async fn cancel_planned(
         &mut self,
         withdrawal: &Withdrawal,
-        live: &[&(u64, &Attempt, Signed, Status)],
-        mine: &[&(u64, &Attempt, Signed, Status)],
+        live: &[&(u64, &JournaledAttempt, Signed, Status)],
+        mine: &[&(u64, &JournaledAttempt, Signed, Status)],
         watch: &Watch,
     ) -> Result<Option<Terms>, End> {
         let id = withdrawal.id;
@@ -1931,7 +1931,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
     async fn legs(
         &mut self,
         id: u64,
-        mine: &[&(u64, &Attempt, Signed, Status)],
+        mine: &[&(u64, &JournaledAttempt, Signed, Status)],
         watch: &Watch,
         live_only: bool,
     ) -> Result<Vec<Leg>, End> {
@@ -1993,7 +1993,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
     async fn ambiguous_proof(
         &mut self,
         withdrawal: &Withdrawal,
-        mine: &[&(u64, &Attempt, Signed, Status)],
+        mine: &[&(u64, &JournaledAttempt, Signed, Status)],
         legs: &[Leg],
         watch: &Watch,
     ) -> Result<(bool, HashSet<u32>), End> {
@@ -2031,7 +2031,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         let mut paid = HashSet::new();
         let entries: Vec<(&Attempt, &[Outpoint], &Status)> = mine
             .iter()
-            .map(|(_, attempt, signed, status)| (*attempt, signed.inputs.as_slice(), status))
+            .map(|(_, attempt, signed, status)| (attempt.row(), signed.inputs.as_slice(), status))
             .chain(
                 legs.iter()
                     .map(|leg| (&leg.attempt, leg.coins.as_slice(), &leg.status)),
@@ -2078,7 +2078,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
     async fn withdrawal(
         &mut self,
         withdrawal: &Withdrawal,
-        mine: &[&(u64, &Attempt, Signed, Status)],
+        mine: &[&(u64, &JournaledAttempt, Signed, Status)],
         watch: &Watch,
         live: &mut Vec<Outpoint>,
         pinned: &Tip,
@@ -2102,7 +2102,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
             );
             return Ok(());
         }
-        let paying: Vec<&(u64, &Attempt, Signed, Status)> = mine
+        let paying: Vec<&(u64, &JournaledAttempt, Signed, Status)> = mine
             .iter()
             .copied()
             .filter(|(_, a, _, _)| a.kind != AttemptKind::Cancel)
@@ -2120,7 +2120,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         {
             return self.fail(withdrawal.id, mine, &legs).await;
         }
-        let open: Vec<&(u64, &Attempt, Signed, Status)> = mine
+        let open: Vec<&(u64, &JournaledAttempt, Signed, Status)> = mine
             .iter()
             .copied()
             .filter(|(_, _, _, s)| !matches!(s, Status::Final { .. } | Status::Dead { .. }))
@@ -2185,8 +2185,8 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
     async fn patience(
         &mut self,
         withdrawal: &Withdrawal,
-        mine: &[&(u64, &Attempt, Signed, Status)],
-        newest: &(u64, &Attempt, Signed, Status),
+        mine: &[&(u64, &JournaledAttempt, Signed, Status)],
+        newest: &(u64, &JournaledAttempt, Signed, Status),
         live: &mut Vec<Outpoint>,
     ) -> Result<(), End> {
         let (_, attempt, _, status) = newest;
@@ -2227,8 +2227,8 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
     async fn bump(
         &mut self,
         withdrawal: &Withdrawal,
-        mine: &[&(u64, &Attempt, Signed, Status)],
-        newest: &(u64, &Attempt, Signed, Status),
+        mine: &[&(u64, &JournaledAttempt, Signed, Status)],
+        newest: &(u64, &JournaledAttempt, Signed, Status),
         next: u32,
         live: &mut Vec<Outpoint>,
     ) -> Result<(), End> {
@@ -2265,13 +2265,13 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
     async fn fail(
         &mut self,
         id: u64,
-        mine: &[&(u64, &Attempt, Signed, Status)],
+        mine: &[&(u64, &JournaledAttempt, Signed, Status)],
         legs: &[Leg],
     ) -> Result<(), End> {
         let mut proof = Vec::new();
         let entries = mine
             .iter()
-            .map(|(_, attempt, _, status)| (*attempt, status))
+            .map(|(_, attempt, _, status)| (attempt.row(), status))
             .chain(legs.iter().map(|leg| (&leg.attempt, &leg.status)));
         for (attempt, status) in entries {
             if attempt.kind == AttemptKind::Cancel {
@@ -2298,7 +2298,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         &mut self,
         id: u64,
         proof: &[Proven],
-        mine: &[&(u64, &Attempt, Signed, Status)],
+        mine: &[&(u64, &JournaledAttempt, Signed, Status)],
     ) -> Result<(), End> {
         let spent: BTreeSet<String> = proof
             .iter()
@@ -2656,7 +2656,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
     async fn spenders_first(
         &mut self,
         withdrawal: &Withdrawal,
-        mine: &[&(u64, &Attempt, Signed, Status)],
+        mine: &[&(u64, &JournaledAttempt, Signed, Status)],
         watch: &Watch,
     ) -> Result<(bool, Option<String>), End> {
         let ours: HashSet<&str> = mine.iter().map(|(_, _, s, _)| s.txid.as_str()).collect();
@@ -2697,11 +2697,11 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
     async fn after_dead(
         &mut self,
         withdrawal: &Withdrawal,
-        newest: &(u64, &Attempt, Signed, Status),
+        newest: &(u64, &JournaledAttempt, Signed, Status),
         attempts: usize,
         live: &mut Vec<Outpoint>,
     ) -> Result<(), End> {
-        let (_, attempt, signed, status) = newest;
+        let (_, attempt, _, status) = newest;
         if let Status::Dead { spenders } = status {
             self.page(
                 "dead",
@@ -2723,7 +2723,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
             return P::send(self, withdrawal, next, live, "every attempt is dead").await;
         }
         if attempt.newest() != Some(Recorded::Refused) {
-            self.broadcast(withdrawal.id, attempt, signed).await?;
+            self.broadcast(attempt).await?;
         }
         Ok(())
     }
@@ -2830,6 +2830,24 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         }
     }
 
+    /// The journal's bytes of `journaled` as the backend restores them, only when they are its
+    /// row's in every field the row names, from the pass's exchange client.
+    fn restored(&mut self, journaled: &JournaledAttempt) -> Result<Restored, End> {
+        let id = journaled.withdrawal();
+        let decoded = self.restore(id, journaled)?;
+        journaled
+            .restored(self.exchange, decoded)
+            .ok_or_else(|| {
+                self.refuse(
+                    "exchange",
+                    format!(
+                        "withdrawal {id}: the journal's attempt {} is not its row's bytes; nothing is broadcast",
+                        journaled.attempt
+                    ),
+                )
+            })
+    }
+
     fn refuse(&mut self, cause: &str, detail: String) -> End {
         self.page(cause, detail.clone());
         End::Failed {
@@ -2905,7 +2923,7 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
     async fn give_up(
         &mut self,
         withdrawal: &Withdrawal,
-        mine: &[&(u64, &Attempt, Signed, Status)],
+        mine: &[&(u64, &JournaledAttempt, Signed, Status)],
         live: &mut Vec<Outpoint>,
         why: &str,
     ) -> Result<(), End> {
@@ -2924,7 +2942,7 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
             Ok(house) => house,
             Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
         };
-        let open: Vec<&(u64, &Attempt, Signed, Status)> = mine
+        let open: Vec<&(u64, &JournaledAttempt, Signed, Status)> = mine
             .iter()
             .copied()
             .filter(|(_, _, _, s)| !matches!(s, Status::Final { .. } | Status::Dead { .. }))
@@ -3062,7 +3080,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
     async fn settle(
         &mut self,
         id: u64,
-        attempt: &Attempt,
+        attempt: &JournaledAttempt,
         signed: &Signed,
         status: Status,
         sending: bool,
@@ -3085,7 +3103,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
             Status::InFlight { .. } => {
                 self.retries.remove(&(id, attempt.attempt));
                 if attempt.newest() != Some(Recorded::Broadcast) {
-                    self.broadcast(id, attempt, signed).await?;
+                    self.broadcast(attempt).await?;
                 }
                 if sent {
                     self.sent(id, attempt, signed).await?;
@@ -3093,7 +3111,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
                 Ok(())
             }
             Status::NotSent => {
-                if self.retry(id, attempt, signed).await? != Some(Broadcast::Broadcast) {
+                if self.retry(id, attempt).await? != Some(Broadcast::Broadcast) {
                     return Ok(());
                 }
                 match self.rail.backend.status(signed).await {
@@ -3111,8 +3129,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
     async fn retry(
         &mut self,
         id: u64,
-        attempt: &Attempt,
-        signed: &Signed,
+        attempt: &JournaledAttempt,
     ) -> Result<Option<Broadcast>, End> {
         let key = (id, attempt.attempt);
         let tip = match self.rail.backend.tip().await {
@@ -3126,7 +3143,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         if per_block && self.retries.get(&key).and_then(|r| r.at.as_ref()) == Some(&tip) {
             return Ok(None);
         }
-        let Some(answer) = self.broadcast(id, attempt, signed).await? else {
+        let Some(answer) = self.broadcast(attempt).await? else {
             return Ok(None);
         };
         let retry = self.retries.entry(key).or_default();
@@ -3139,27 +3156,31 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         Ok(Some(answer))
     }
 
-    /// Points 6 to 8: the journal's bytes, once their `prepared` record is inside the verified
-    /// run; then `watch`, and a `broadcast` record only when the result differs from the newest.
-    async fn broadcast(
-        &mut self,
-        id: u64,
-        attempt: &Attempt,
-        signed: &Signed,
-    ) -> Result<Option<Broadcast>, End> {
+    /// Points 6 to 8: the journal's bytes, restored from `attempt`'s row, once their `prepared`
+    /// record is inside the verified run; then `watch`, and a `broadcast` record only when the
+    /// result differs from the newest.
+    async fn broadcast(&mut self, attempt: &JournaledAttempt) -> Result<Option<Broadcast>, End> {
+        let id = attempt.withdrawal();
+        let restored = self.restored(attempt)?;
         let read_back = if let Some(prepared) = self.prepared.get(&(id, attempt.attempt)) {
-            prepared.read_back(signed)
+            prepared.read_back(restored.signed())
         } else {
             let fenced = self.fenced()?;
             let prepared = match self
                 .gate
-                .prepared(self.exchange, fenced, id, signed, self.lease.bound())
+                .prepared(
+                    self.exchange,
+                    fenced,
+                    id,
+                    restored.signed(),
+                    self.lease.bound(),
+                )
                 .await
             {
                 Ok(prepared) => prepared,
                 Err(e) => return Err(self.exchange_failed(Step::Withdrawals, &e)),
             };
-            let read_back = prepared.read_back(signed);
+            let read_back = prepared.read_back(restored.signed());
             self.prepared.insert((id, attempt.attempt), prepared);
             read_back
         };
@@ -3198,7 +3219,10 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
             .await?;
         self.stop(Point::Broadcast)?;
         let newest = match self.exchange.watch(&self.rail.id, self.lease.bound()).await {
-            Ok(watch) => watch.attempt(id, attempt.attempt).and_then(Attempt::newest),
+            Ok(watch) => watch
+                .attempt(id, attempt.attempt)
+                .map(JournaledAttempt::row)
+                .and_then(Attempt::newest),
             Err(e) => return Err(self.exchange_failed(Step::Withdrawals, &e)),
         };
         if newest != Some(Recorded::of(&answer)) {
@@ -3283,8 +3307,8 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
 /// Empty when there is nothing to cancel.
 fn cancel_terms(
     withdrawal: &Withdrawal,
-    live: &[&(u64, &Attempt, Signed, Status)],
-    mine: &[&(u64, &Attempt, Signed, Status)],
+    live: &[&(u64, &JournaledAttempt, Signed, Status)],
+    mine: &[&(u64, &JournaledAttempt, Signed, Status)],
     watch: &Watch,
 ) -> Vec<Terms> {
     let id = withdrawal.id;

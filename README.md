@@ -132,6 +132,25 @@ checked bytes as before.
   other, and its control builds). Then `eval "$(check/bitcoind.sh)" && eval
   "$(check/exchange.sh)"` and `cargo test -p fbx-custody-manual --locked --test session`: `PASS`.
 
+## Journal provenance (spec 6 slice S5c part 2d)
+
+The exchange client's `watch` and `withdrawals` answer each attempt as a `JournaledAttempt`: the
+withdrawal's id and the journal's row, read only, bound to the `Exchange` client that read it.
+Only `JournaledAttempt::restored` makes `Restored` bytes, and only when the backend's reading of
+the row's bytes has the row's withdrawal, attempt, kind, bytes, txid, fee and change, through the
+same client. The service's pass and the manual session restore the bytes they post and broadcast
+this way. A row whose txid is not its bytes pages `exchange`, and nothing is broadcast.
+
+- Verify: `python3 check/test_hooks.py`: `PASS
+  a_raw_restore_or_a_hand_built_attempt_is_no_journal_provenance` (its probe fails with three
+  E0308 errors and no other, and its control builds) and `PASS
+  journal_provenance_cannot_be_made_or_changed_by_hand` (its probes fail with exactly two E0451;
+  three E0616 and one E0277; one E0596 and three E0594). Then `cargo test -p fbx-custody-service
+  --locked --lib only_bytes_that_decode_as_their_journal_row_are_restored`: `1 passed`, and
+  `eval "$(check/bitcoind.sh)" && eval "$(check/exchange.sh)"` and `cargo test -p
+  fbx-custody-service --locked --test withdrawals
+  a_journal_row_whose_txid_is_not_its_bytes_is_never_broadcast`: `PASS`.
+
 ## The node backend (specs 3a-1, 3a-2 and 3a-3 slice 5)
 
 `fbx-custody-node` keeps one Bitcoin rail's keys in a Bitcoin Core descriptor wallet. For a test
