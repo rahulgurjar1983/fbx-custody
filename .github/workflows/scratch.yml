@@ -1,0 +1,60 @@
+name: scratch
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        tree: [red, green]
+        what: [hooks, graph, start, lint]
+    env:
+      WHAT: ${{ matrix.what }}
+      TREE: ${{ matrix.tree }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.96.0
+          components: rustfmt, clippy
+      - run: |
+          if [ "$TREE" = red ]; then
+            git checkout origin/main -- crates/fbx-custody-service/src/lib.rs
+            rm -r crates/fbx-custody-manual/src/bin
+          fi
+          git status --short
+      - run: |
+          set -o pipefail
+          case "$WHAT" in
+            hooks) time python3 check/test_hooks.py ;;
+            graph)
+              time python3 check/release_graph.py
+              ;;
+            start)
+              eval "$(check/bitcoind.sh)"
+              cargo +1.96.0 test -p fbx-custody-manual --locked --test closed_start
+              ;;
+            lint)
+              time cargo +1.96.0 clippy -p fbx-custody-service -p fbx-custody-manual --lib --no-default-features --locked -- -D warnings
+              time cargo +1.96.0 clippy -p fbx-custody-service -p fbx-custody-manual --lib --bins --no-default-features --locked -- -D warnings || true
+              time cargo +1.96.0 clippy -p fbx-custody-manual --all-targets --locked -- -D warnings
+              export RUSTDOCFLAGS="-D warnings"
+              time cargo +1.96.0 doc --workspace --no-deps --locked
+              time cargo +1.96.0 doc --workspace --no-deps --locked --features fbx-custody-service/hot-wallet
+              ;;
+          esac
+      - if: ${{ always() && matrix.what == 'graph' && matrix.tree == 'green' }}
+        run: |
+          cargo +1.96.0 check --locked --no-default-features -p fbx-custody-manual -p fbx-custody-drill --message-format=json-render-diagnostics > drill.jsonl
+          CARGO_TARGET_DIR="$RUNNER_TEMP/money" cargo +1.96.0 build --locked --release --target x86_64-unknown-linux-gnu --no-default-features -p fbx-custody-manual --bin fbx-custody-daemon --message-format=json-render-diagnostics > money.jsonl
+          wc drill.jsonl money.jsonl
+          echo DRILL; grep -E 'fbx-custody|build-finished' drill.jsonl
+          echo MONEY; grep -E 'fbx-custody|build-finished' money.jsonl
+          echo SAMPLE; grep -E 'proc-macro|custom-build|build-script-executed' money.jsonl | head -3

@@ -38,7 +38,7 @@ REQUIRE_FLAG = re.compile(r"(?<!\S)--require(?![\w-])")
 HEAVY_RUN = re.compile(
     r"\bcargo\s+(?:\+[^\s]+|(?:audit|deny|build|check|clippy|doc|fmt|hack|metadata|run|test|udeps)\b)"
     r"|\bdocker\b"
-    r"|check/(?:lints_deny\.py|test_hooks\.py|exchange_selftest\.sh|exchange\.sh|docker_build\.sh|image_run\.sh)\b"
+    r"|check/(?:lints_deny\.py|test_hooks\.py|release_graph\.py|exchange_selftest\.sh|exchange\.sh|docker_build\.sh|image_run\.sh)\b"
 )
 
 

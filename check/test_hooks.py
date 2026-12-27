@@ -770,11 +770,11 @@ fn forged_in_the_pass(signed: fbx_custody_api::Signed) -> crate::Gated {
         ["error[E0451]: field `signed` of struct `Gated` is private"],
     ),
     (
-        "a read-back record's bytes or a posted record's attempt changed, the raw serializer called, the client's link read, its HTTP client or base URL assigned on a clone and the journal decoders named, in the pass",
+        "a read-back record's bytes or a posted record's attempt changed, the raw serializer and the gate's bare post named, the client's link read, its HTTP client or base URL assigned on a clone and the journal decoders named, in the pass",
         """
 /// Probe: a read-back record's bytes or a posted record's attempt changed, the raw serializer
-/// called, the client's link read, its HTTP client or base URL assigned on a clone and the
-/// journal decoders named, in the pass.
+/// called, the gate's bare post named, the client's link read, its HTTP client or base URL
+/// assigned on a clone and the journal decoders named, in the pass.
 #[allow(dead_code, reason = "a compile probe")]
 async fn reached_from_the_pass(
     exchange: &crate::Exchange,
@@ -788,6 +788,7 @@ async fn reached_from_the_pass(
     let _raw = exchange
         .prepared(fenced, 1, &signed, std::time::Duration::from_secs(1))
         .await;
+    let _posted = crate::Gate::posted;
     let _link = exchange.link;
     let mut moved = exchange.clone();
     moved.base = reqwest::Url::parse("https://localhost:1").expect("a URL");
@@ -800,6 +801,7 @@ async fn reached_from_the_pass(
             "error[E0616]: field `signed` of struct `Prepared` is private",
             "error[E0616]: field `attempt` of struct `Posted` is private",
             "error[E0624]: method `prepared` is private",
+            "error[E0624]: method `posted` is private",
             "error[E0616]: field `link` of struct `Exchange` is private",
             "error[E0616]: field `base` of struct `Exchange` is private",
             "error[E0616]: field `http` of struct `Exchange` is private",
@@ -1056,6 +1058,21 @@ fn main() {
 """,
 )
 
+KEYLESS_SETTINGS = "a_keyless_service_refuses_the_hot_wallet_settings"
+KEYLESS_SETTINGS_PROBE = (
+    "fbx-custody-service",
+    "fbx-keyless-settings-probe",
+    """//! Probe: the service's settings read from the environment, their refusal printed.
+
+fn main() {
+    if let Err(refused) = fbx_custody_service::Settings::from_env() {
+        println!("{refused}");
+    }
+}
+""",
+)
+HOT_SETTINGS = ["FBX_BITCOIN_PILOT", "FBX_BITCOIN_PASSPHRASE_FILE"]
+
 env = {k: v for k, v in os.environ.items() if not (k.startswith("CARGO_") and k != "CARGO_HOME") and k not in {"RUSTFLAGS", "RUSTDOCFLAGS"}}
 env["CARGO_TARGET_DIR"] = str(TARGET)
 with tempfile.TemporaryDirectory() as tmp:
@@ -1065,7 +1082,7 @@ with tempfile.TemporaryDirectory() as tmp:
     probes += [("fbx-custody-manual", name, source) for _, _, name, source, _, _ in PROVENANCE_PROBES + SEAL_PROBES] + [PROVENANCE_CONTROL, FIXTURE_POST[:3]]
     probes += [KEYLESS_PROBE, KEYLESS_CONTROL]
     probes += [UNSIGNED_PROBE]
-    probes += [KEYLESS_SERVICE_PROBE, KEYLESS_SERVICE_CONTROL]
+    probes += [KEYLESS_SERVICE_PROBE, KEYLESS_SERVICE_CONTROL, KEYLESS_SETTINGS_PROBE]
     for crate, name, source in probes:
         bins = work / "crates" / crate / "src" / "bin"
         bins.mkdir(exist_ok=True)
@@ -1235,6 +1252,23 @@ with tempfile.TemporaryDirectory() as tmp:
             print(f"control: `{cmd}`: fbx-custody-node features {sorted(hot)}, {crate}'s hot-wallet turns the node's on")
     if failed:
         sys.exit(f"FAIL {KEYLESS_SERVICE}: {'; '.join(failed)}")
+    crate, name, _ = KEYLESS_SETTINGS_PROBE
+    for features in ((), ("--features", "hot-wallet")):
+        cmd = [*CARGO, "build", "-p", crate, "--no-default-features", *features, "--bin", name, "--locked", "--color", "never"]
+        r = subprocess.run(cmd, cwd=work, env=env, capture_output=True, text=True)
+        if r.returncode != 0:
+            sys.exit(f"FAIL {KEYLESS_SETTINGS}: the probe must build: `{' '.join(cmd[1:])}` (exit {r.returncode})\n{r.stderr}")
+        for given in [{}] + [{setting: value} for setting in HOT_SETTINGS for value in ("", "/poison/value")]:
+            r = subprocess.run([TARGET / "debug" / name], env=given, capture_output=True, text=True)
+            refused = [f"{setting}: is set: only the hot service takes it" for setting in given if not features]
+            expected = "".join(refused or ["FBX_CUSTODY_JOURNAL: must be set"]) + "\n"
+            if (r.returncode, r.stdout, r.stderr) != (0, expected, ""):
+                failed.append(f"{given} {features}")
+                print(f"FAIL {KEYLESS_SETTINGS}: Settings::from_env built with {' '.join(features) or 'no feature'} and given {given} must answer exactly {expected!r}: exit {r.returncode}, {r.stdout!r}{r.stderr}")
+            else:
+                print(f"{KEYLESS_SETTINGS}: Settings::from_env built with {' '.join(features) or 'no feature'} and given {given}: {expected.strip()}")
+    if failed:
+        sys.exit(f"FAIL {KEYLESS_SETTINGS}: {'; '.join(failed)}")
 
     def check(crate, name, *profile, features=("--features", "test-util,hot-wallet")):
         return subprocess.run([*CARGO, "check", "-p", crate, *features, "--bin", name, "--locked", "--color", "never", *profile], cwd=work, env=env, capture_output=True, text=True)
@@ -1248,7 +1282,7 @@ with tempfile.TemporaryDirectory() as tmp:
         if r.returncode == 0 or missing not in r.stderr:
             sys.exit(f"FAIL {hook} is reachable in a release build with the feature test-util (exit {r.returncode}): expected error: {missing}\n{r.stderr}")
         print(f"{hook}, release profile, feature test-util: exit {r.returncode}, {missing}")
-    print("PASS the stop point, the test clock and the device emulator exist only in a debug build with the feature test-util")
+    print("PASS the stop point, the test clock and the device emulator exist only in a debug build with the feature test-util, the emulator with hot-wallet too")
 
     failed = []
     for owner, what, name, _, codes, texts in SEAL_PROBES:
@@ -1402,6 +1436,7 @@ with tempfile.TemporaryDirectory() as tmp:
 print(f"PASS {KEYLESS}: a node build without hot-wallet, alone or with test-util, has no connect, connect_pilot, connect_pilot_with_unlock, Passphrase, wallet opening or its supervision; with hot-wallet they build; planning and the verifier build without it; test-util does not turn hot-wallet on")
 print(f"PASS {UNSIGNED}: a node build without hot-wallet, alone or with test-util, does not implement CustodySign and has no sign_planned, signing, plain or sign_psbt; with hot-wallet and test-util they build")
 print(f"PASS {KEYLESS_SERVICE}: a service build without hot-wallet, alone or with test-util, has no Service::pass or tick and no passphrase or pilot settings, and inside the crate no Hot policy, Gate::hot_prepared, pilot_wallet or passphrase; with hot-wallet they build; the outcome pass, the sealed post, its read-back and the gate build without it; neither the service nor the manual crate turns the node's hot-wallet on without its own hot-wallet")
+print(f"PASS {KEYLESS_SETTINGS}: a keyless Settings::from_env refuses each hot-wallet setting, even empty, by name and never its value, before any other; with hot-wallet it reads them where it did")
 print(f"PASS {GATE}: the manual node broadcasts only gated bytes, and only the gate makes them")
 print(f"PASS {PAIR}: the gate takes only a prepared record, which only Posted::read_back makes, and gated bytes are never copied")
 print(f"PASS {SPLIT}: a method that makes a signature needs CustodySign; CustodyWrite alone reaches none")
