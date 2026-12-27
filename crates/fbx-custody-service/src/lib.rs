@@ -195,6 +195,31 @@ pub fn no_core_dumps() -> Result<(), Refused> {
     .map_err(|e| Refused::new("RLIMIT_CORE", format!("is refused: {e}")))
 }
 
+/// Refuses `FBX_BITCOIN_PILOT` and `FBX_BITCOIN_PASSPHRASE_FILE` when set, even to nothing.
+///
+/// [`Listener::from_env`], a keyless [`Settings::from_env`] and [`refuse_closed`] call it first.
+///
+/// # Errors
+/// The first of the two that is set, named, never its value.
+pub fn refuse_hot_settings() -> Result<(), Refused> {
+    for name in ["FBX_BITCOIN_PILOT", "FBX_BITCOIN_PASSPHRASE_FILE"] {
+        if std::env::var_os(name).is_some() {
+            return Err(Refused::new(name, "is set: only the hot service takes it"));
+        }
+    }
+    Ok(())
+}
+
+/// The whole start of a money binary that is not open yet: no core dumps, then the hot wallet's
+/// settings refused, then `closed`, on standard error, with [`EXIT_REFUSED`].
+#[must_use]
+pub fn refuse_closed(binary: &str, closed: &str) -> std::process::ExitCode {
+    let start = no_core_dumps().and_then(|()| refuse_hot_settings());
+    let said = start.map_or_else(|refused| refused.to_string(), |()| closed.to_owned());
+    eprintln!("{binary}: {said}");
+    std::process::ExitCode::from(EXIT_REFUSED)
+}
+
 /// `FBX_BITCOIN_PILOT`, exactly `1` or unset, and the passphrase file it needs, with its text.
 #[cfg(feature = "hot-wallet")]
 fn pilot_wallet() -> Result<(bool, Option<PathBuf>, Option<fbx_custody_node::Passphrase>), Refused>
@@ -306,8 +331,13 @@ impl Listener {
     /// `FBX_CUSTODY_CERT` and `FBX_CUSTODY_KEY` (spec 3a-3 section 3).
     ///
     /// # Errors
-    /// A missing or empty setting, or one section 3 refuses, named.
+    /// As [`refuse_hot_settings`]; a missing or empty setting, or one section 3 refuses, named.
     pub fn from_env() -> Result<Self, Refused> {
+        refuse_hot_settings()?;
+        Self::read()
+    }
+
+    fn read() -> Result<Self, Refused> {
         let journal = required("FBX_CUSTODY_JOURNAL")?;
         if journal.len() != 64
             || !journal
@@ -363,15 +393,20 @@ impl Settings {
     /// Reads and checks every setting that needs no answer from the exchange.
     ///
     /// # Errors
-    /// A missing or empty setting, or one section 3 refuses, named.
+    /// A missing or empty setting, or one section 3 refuses, named; without `hot-wallet`, also as
+    /// [`refuse_hot_settings`].
     pub fn from_env() -> Result<Self, Refused> {
+        #[cfg(feature = "hot-wallet")]
+        let listener = Listener::read()?;
+        #[cfg(not(feature = "hot-wallet"))]
+        let listener = Listener::from_env()?;
         let Listener {
             journal,
             internal_url,
             ca,
             cert,
             key,
-        } = Listener::from_env()?;
+        } = listener;
         let rails: Vec<String> = required("FBX_CUSTODY_RAILS")?
             .split(',')
             .map(|rail| rail.trim().to_owned())
