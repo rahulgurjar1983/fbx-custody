@@ -17,7 +17,8 @@ use chain::Chain;
 use chain::proxy::{Proxy as NodeProxy, Step as NodeStep};
 use common::{Loser, Pki, REGTEST, Rewriter, Server, User, owner_file};
 use fbx_custody_api::{
-    Address, AttemptKind, BlockRef, Broadcast, Custody, CustodyWrite, Signed, Spender, Status,
+    Address, AttemptKind, BlockRef, Broadcast, Custody, CustodySign, CustodyWrite, Signed, Spender,
+    Status,
 };
 use fbx_custody_node::BitcoinNode;
 use fbx_custody_service::pass::{End, Page, Point, Rail, Report, Service};

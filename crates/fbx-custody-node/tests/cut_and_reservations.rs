@@ -7,8 +7,8 @@
 use std::fmt::Debug;
 
 use fbx_custody_api::{
-    Address, Amount, AttemptKind, BlockRef, Custody, CustodyError, CustodyWrite, Reserved, Spender,
-    Terms,
+    Address, Amount, AttemptKind, BlockRef, Custody, CustodyError, CustodySign, CustodyWrite,
+    Reserved, Spender, Terms,
 };
 use fbx_custody_node::BitcoinNode;
 

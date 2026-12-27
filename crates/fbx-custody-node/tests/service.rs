@@ -4,8 +4,8 @@
 use bitcoin::secp256k1::{Secp256k1, SecretKey};
 use bitcoin::{Amount, ScriptBuf};
 use fbx_custody_api::{
-    Address, BlockRef, Custody, CustodyError, CustodyWrite, Deposit, Identity, Network, Outpoint,
-    Reserved, Spender, Tip,
+    Address, BlockRef, Custody, CustodyError, CustodySign, CustodyWrite, Deposit, Identity,
+    Network, Outpoint, Reserved, Spender, Tip,
 };
 use serde_json::{Value, json};
 

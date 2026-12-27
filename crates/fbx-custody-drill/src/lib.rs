@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use bitcoin::hashes::{Hash, sha256};
 use fbx_custody_api::{
-    AccountId, Address, AttemptKind, Broadcast, Cursor, Custody, CustodyWrite, Outpoint, Signed,
-    Status,
+    AccountId, Address, AttemptKind, Broadcast, Cursor, Custody, CustodySign, CustodyWrite,
+    Outpoint, Signed, Status,
 };
 use fbx_custody_node::{BitcoinNode, Rpc, redacted};
 use serde::{Deserialize, Serialize};

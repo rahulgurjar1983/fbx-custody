@@ -93,6 +93,18 @@ constructor but the gate.
   fbx-custody-service --locked --lib a_prepared_record_takes_back_only_its_own_attempts_bytes`:
   `1 passed`.
 
+## The signing methods (spec 6 slice S5c part 2a)
+
+The five backend methods that make a signature, `prepare`, `bump`, `cancel`, `sign` and
+`sign_reserving`, belong to `CustodySign`, which extends `CustodyWrite`. `CustodyWrite` keeps the
+methods that plan, restore, check, broadcast and read. `BitcoinNode` implements both, and the
+service's pass and the drill behave as before.
+
+- Verify: `python3 check/test_hooks.py`: `PASS a_custody_write_bound_alone_reaches_no_signing_method`
+  (its probe fails to build with five E0599 errors and no other, and its control builds). Then
+  `cargo test -p fbx-custody-service --locked --test withdrawals
+  the_test_pilot_still_signs_bumps_and_rebroadcasts`: `PASS`.
+
 ## The node backend (specs 3a-1, 3a-2 and 3a-3 slice 5)
 
 `fbx-custody-node` keeps one Bitcoin rail's keys in a Bitcoin Core descriptor wallet. For a test

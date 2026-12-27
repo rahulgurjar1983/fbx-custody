@@ -563,34 +563,6 @@ pub enum Status {
 /// The write half of a rail's custody backend (spec 3a-2). It keeps nothing: the custody service
 /// passes the journal's signed attempts back to it.
 pub trait CustodyWrite: Custody {
-    /// Builds and signs one sending attempt without broadcasting it. `live` is every coin the
-    /// journal's live attempts spend; the backend's coin locks become exactly that first. An
-    /// amount the network cannot pay is [`CustodyError::Amount`] before any wallet call.
-    fn prepare(
-        &self,
-        withdrawal: &str,
-        attempt: u32,
-        to: &Address,
-        amount: Amount,
-        live: &[Outpoint],
-    ) -> impl Future<Output = Result<Signed, CustodyError>> + Send;
-
-    /// Signs a replacement of `attempt` with a higher fee over exactly its coins, as attempt
-    /// `next`. Not broadcast.
-    fn bump(
-        &self,
-        attempt: &Signed,
-        next: u32,
-    ) -> impl Future<Output = Result<Signed, CustodyError>> + Send;
-
-    /// Signs a cancel of every live attempt in `attempts`: their unspent coins back to the
-    /// house, as attempt `next`. Not broadcast.
-    fn cancel(
-        &self,
-        attempts: &[Signed],
-        next: u32,
-    ) -> impl Future<Output = Result<Signed, CustodyError>> + Send;
-
     /// Chooses and locks the coins of one sending attempt and signs nothing. `live` is every coin
     /// the journal's live attempts spend; the backend's coin locks become exactly that first. An
     /// amount the network cannot pay is [`CustodyError::Amount`] before any wallet call.
@@ -631,17 +603,6 @@ pub trait CustodyWrite: Custody {
     /// outputs other than one payment beside the named change.
     fn payment(&self, signed: &Signed) -> Result<(Address, Amount), CustodyError>;
 
-    /// Signs exactly `terms`: its coins and no other, `to` paid exactly `amount`, any other output
-    /// to the house, and a fee at most `fee_cap` and above each of `replaces` by the BIP 125
-    /// minimum. Any term it cannot meet is an error before the wallet signs, and a fee cap or
-    /// amount the network cannot pay is [`CustodyError::Amount`] before any call. Not broadcast.
-    fn sign(
-        &self,
-        terms: &Terms,
-        replaces: &[Signed],
-        fee_cap: Amount,
-    ) -> impl Future<Output = Result<Signed, CustodyError>> + Send;
-
     /// A journaled attempt as a [`Signed`]: its inputs and transaction id read from `tx`, the
     /// journal's bytes, which name no inputs otherwise.
     ///
@@ -669,31 +630,15 @@ pub trait CustodyWrite: Custody {
         signed: &Signed,
     ) -> impl Future<Output = Result<Acceptance, CustodyError>> + Send;
 
-    /// The fee, in base units, of the cancel [`Self::sign`] signs over `coins` coins replacing
-    /// `replaces`: what a send or a bump must leave under the fee cap (spec 3a-4, the cancel
-    /// reserve).
+    /// The fee, in base units, of the cancel [`CustodySign::sign`] signs over `coins` coins
+    /// replacing `replaces`: what a send or a bump must leave under the fee cap (spec 3a-4, the
+    /// cancel reserve).
     ///
     /// # Errors
     ///
     /// [`CustodyError::Decode`] when the fee does not fit; [`CustodyError::Amount`] when a fee of
     /// `replaces` is one the network cannot pay.
     fn cancel_reserve(&self, coins: usize, replaces: &[Signed]) -> Result<Amount, CustodyError>;
-
-    /// [`Self::sign`] for a send or bump, refusing before the wallet signs when the cancel that
-    /// would replace `replaces` and it, over all their coins, needs a fee above `fee_cap`: the
-    /// reserve from the funded transaction's actual fee and a lower bound on its signed size
-    /// (spec 3a-4, review round 4). A cancel is signed as [`Self::sign`] signs it.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::sign`]; [`CustodyError::Decode`] with method `cancel_reserve` for a reserve
-    /// above the cap, before any signature.
-    fn sign_reserving(
-        &self,
-        terms: &Terms,
-        replaces: &[Signed],
-        fee_cap: Amount,
-    ) -> impl Future<Output = Result<Signed, CustodyError>> + Send;
 
     /// The block height at which the transaction `txid` entered the node's mempool, or `None`
     /// when it is not there (spec 3a-4, review round 3, K3).
@@ -738,4 +683,64 @@ pub trait CustodyWrite: Custody {
         &self,
         reserved: &Reserved,
     ) -> impl Future<Output = Result<Vec<Spender>, CustodyError>> + Send;
+}
+
+/// The signing half of a rail's custody backend: the only methods that make a signature. A
+/// backend that implements [`CustodyWrite`] alone plans, restores, checks and broadcasts, and
+/// signs nothing.
+pub trait CustodySign: CustodyWrite {
+    /// Builds and signs one sending attempt without broadcasting it. `live` is every coin the
+    /// journal's live attempts spend; the backend's coin locks become exactly that first. An
+    /// amount the network cannot pay is [`CustodyError::Amount`] before any wallet call.
+    fn prepare(
+        &self,
+        withdrawal: &str,
+        attempt: u32,
+        to: &Address,
+        amount: Amount,
+        live: &[Outpoint],
+    ) -> impl Future<Output = Result<Signed, CustodyError>> + Send;
+
+    /// Signs a replacement of `attempt` with a higher fee over exactly its coins, as attempt
+    /// `next`. Not broadcast.
+    fn bump(
+        &self,
+        attempt: &Signed,
+        next: u32,
+    ) -> impl Future<Output = Result<Signed, CustodyError>> + Send;
+
+    /// Signs a cancel of every live attempt in `attempts`: their unspent coins back to the
+    /// house, as attempt `next`. Not broadcast.
+    fn cancel(
+        &self,
+        attempts: &[Signed],
+        next: u32,
+    ) -> impl Future<Output = Result<Signed, CustodyError>> + Send;
+
+    /// Signs exactly `terms`: its coins and no other, `to` paid exactly `amount`, any other output
+    /// to the house, and a fee at most `fee_cap` and above each of `replaces` by the BIP 125
+    /// minimum. Any term it cannot meet is an error before the wallet signs, and a fee cap or
+    /// amount the network cannot pay is [`CustodyError::Amount`] before any call. Not broadcast.
+    fn sign(
+        &self,
+        terms: &Terms,
+        replaces: &[Signed],
+        fee_cap: Amount,
+    ) -> impl Future<Output = Result<Signed, CustodyError>> + Send;
+
+    /// [`Self::sign`] for a send or bump, refusing before the wallet signs when the cancel that
+    /// would replace `replaces` and it, over all their coins, needs a fee above `fee_cap`: the
+    /// reserve from the funded transaction's actual fee and a lower bound on its signed size
+    /// (spec 3a-4, review round 4). A cancel is signed as [`Self::sign`] signs it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::sign`]; [`CustodyError::Decode`] with method `cancel_reserve` for a reserve
+    /// above the cap, before any signature.
+    fn sign_reserving(
+        &self,
+        terms: &Terms,
+        replaces: &[Signed],
+        fee_cap: Amount,
+    ) -> impl Future<Output = Result<Signed, CustodyError>> + Send;
 }
