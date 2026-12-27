@@ -6,8 +6,10 @@
 //! `SIGHASH_ALL`; and only the journal's bytes are broadcast, once their preparation is inside
 //! the verified run.
 //!
-//! It writes no file. A signature lives in its memory from the device's answer to the `prepared`
-//! call, and is dropped there; what it broadcasts it reads back from the journal.
+//! It writes no file. The device's checked answer lives in its memory from the device to the
+//! journal's read-back after the `prepared` call, bound to the record's position as one
+//! [`Prepared`], and is dropped there. The journal's bytes, read back and checked against the
+//! attempt posted, then wait for the gate, and only their [`Gated`] form goes to the node.
 
 use std::fmt;
 use std::time::Duration;
@@ -19,7 +21,7 @@ use fbx_custody_api::{
 use fbx_custody_node::{BitcoinNode, Planned};
 use fbx_custody_service::{
     Attempt, CallError, Clock, Exchange, FIRST_CALL_BOUND, Fenced, Gate, Gated, Learned, Lease,
-    RailState, Renewal, Verdict, VerifiedRun, Watch, Withdrawal, WithdrawalState,
+    Prepared, RailState, Renewal, Verdict, VerifiedRun, Watch, Withdrawal, WithdrawalState,
 };
 use tokio::sync::watch;
 
@@ -613,10 +615,10 @@ where
             too_old(id),
         )
         .await?;
-        let (learned, txid) = self
+        let posted = self
             .signed_and_posted(id, &planned, ask_by, deadline)
             .await?;
-        self.broadcast(id, terms.attempt, learned, &txid).await
+        self.broadcast(id, terms.attempt, posted).await
     }
 
     /// Gates 7 to 9: the rail again, the age just before the device is asked (not past
@@ -627,7 +629,7 @@ where
         planned: &Planned,
         ask_by: Duration,
         deadline: Duration,
-    ) -> Result<(Learned, String), Ended> {
+    ) -> Result<Prepared, Ended> {
         let session = self.session;
         self.rail_open(&format!(
             "withdrawal {id} is authorized and nothing is signed or prepared"
@@ -659,13 +661,12 @@ where
         if session.lease.now() >= deadline {
             return Err(past_lifetime(&session.rail));
         }
-        let tag = self.gate.noted();
         let bound = self
             .bound()
             .min(deadline.saturating_sub(session.lease.now()));
-        let written = session
-            .exchange
-            .prepared(fenced, id, &signed, bound)
+        let posted = self
+            .gate
+            .prepared(&session.exchange, fenced, id, &signed, bound)
             .await
             .map_err(|e| match e {
                 refusal @ CallError::Answer {
@@ -676,9 +677,8 @@ where
                     "withdrawal {id}: prepared was sent and its outcome is not known: read the journal (watch) before any next step"
                 )),
             })?;
-        let txid = signed.txid.clone();
         drop(signed);
-        Ok((Gate::learned(written.position, tag), txid))
+        Ok(posted)
     }
 
     /// Gates 8 and 9 for an attempt an earlier holder prepared: its position is learned by
@@ -692,20 +692,13 @@ where
         }
         let signed = self.journaled(attempt, id)?;
         let fenced = self.fenced()?;
-        let tag = self.gate.noted();
-        let written = self
-            .session
-            .exchange
-            .prepared(fenced, id, &signed, self.bound())
+        let posted = self
+            .gate
+            .prepared(&self.session.exchange, fenced, id, &signed, self.bound())
             .await
             .map_err(|e| refused("prepared", &e))?;
-        self.broadcast(
-            id,
-            attempt.attempt,
-            Gate::learned(written.position, tag),
-            &signed.txid,
-        )
-        .await
+        drop(signed);
+        self.broadcast(id, attempt.attempt, posted).await
     }
 
     /// Waits until `learned` is inside the verified run of the generation noted, reading it every
@@ -732,16 +725,16 @@ where
         }
     }
 
-    /// Waits until `learned`, the `prepared` record of the journal's bytes `journaled`, is inside
-    /// the verified run of the generation noted, reading it every [`GATE_EVERY`] while the lease
-    /// holds. The bytes come back [`Gated`], the only form the node broadcasts.
-    async fn gated(&mut self, learned: &Learned, journaled: &Signed) -> Result<Gated, Ended> {
+    /// Waits until `prepared`'s record, bound to the journal's bytes read back, is inside the
+    /// verified run of the generation noted, reading it every [`GATE_EVERY`] while the lease holds.
+    /// The bytes come back [`Gated`], the only form the node broadcasts.
+    async fn gated(&mut self, prepared: &Prepared) -> Result<Gated, Ended> {
         loop {
             self.fenced()?;
             let bound = self.bound();
             match self
                 .gate
-                .gated(&self.session.exchange, learned, journaled, bound)
+                .gated(&self.session.exchange, prepared, bound)
                 .await
             {
                 Ok(Ok(gated)) => return Ok(gated),
@@ -757,18 +750,13 @@ where
         }
     }
 
-    /// The journal's bytes read back, then the backed-up-preparation gate, then the gated bytes to
-    /// the node, the result to the journal and, once the node has them, `sent`.
+    /// The journal's bytes read back and checked, then the backed-up-preparation gate, then the
+    /// gated bytes to the node, the result to the journal and, once the node has them, `sent`.
     ///
-    /// The bytes must be the attempt `posted` names. The node call goes under a fence checked just
-    /// before it and is raced against the lease's loss.
-    async fn broadcast(
-        &mut self,
-        id: u64,
-        number: u32,
-        learned: Learned,
-        posted: &str,
-    ) -> Result<Ended, Ended> {
+    /// The bytes must be of the transaction `posted` names, and take the posted bytes' place in
+    /// its record only through [`Prepared::read_back`]. The node call goes under a fence checked
+    /// just before it and is raced against the lease's loss.
+    async fn broadcast(&mut self, id: u64, number: u32, posted: Prepared) -> Result<Ended, Ended> {
         let session = self.session;
         let watch = session
             .exchange
@@ -781,12 +769,20 @@ where
             )));
         };
         let journaled = self.journaled(&attempt, id)?;
-        if journaled.txid != posted || attempt.txid != posted {
+        let txid = &posted.signed().txid;
+        if journaled.txid != *txid || attempt.txid != *txid {
             return Err(Ended::Refused(format!(
                 "withdrawal {id}: the journal's attempt {number} is not the one posted"
             )));
         }
-        let gated = self.gated(&learned, &journaled).await?;
+        let read_back = posted.read_back(&journaled);
+        drop(posted);
+        let Some(prepared) = read_back else {
+            return Err(Ended::Refused(format!(
+                "withdrawal {id}: the journal's attempt {number} is not the attempt prepared"
+            )));
+        };
+        let gated = self.gated(&prepared).await?;
         let fenced = self.fenced()?;
         let answer = unless_lost(&mut self.seen, session.node.broadcast(&gated))
             .await?

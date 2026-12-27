@@ -99,18 +99,22 @@ GATE_CONTROL = (
 use std::time::Duration;
 
 use fbx_custody_manual::Node;
-use fbx_custody_service::{Attempt, Exchange, Gate, Learned};
+use fbx_custody_service::{Attempt, Exchange, Fenced, Gate};
 
 async fn gated<N: Node>(
     node: &N,
     gate: &mut Gate,
     exchange: &Exchange,
-    learned: &Learned,
+    fenced: Fenced,
     attempt: &Attempt,
 ) {
     if let Ok(restored) = node.restore(1, attempt)
+        && let Ok(posted) = gate
+            .prepared(exchange, fenced, 1, &restored, Duration::from_secs(1))
+            .await
+        && let Some(read_back) = posted.read_back(&restored)
         && let Ok(Ok(gated)) = gate
-            .gated(exchange, learned, &restored, Duration::from_secs(1))
+            .gated(exchange, &read_back, Duration::from_secs(1))
             .await
     {
         let _answer = node.broadcast(&gated).await;
@@ -122,13 +126,83 @@ fn main() {
 }
 """,
 )
+PAIR = "a_prepared_record_gates_only_its_own_attempts_bytes"
+PAIR_PROBES = [
+    (
+        "fbx-custody-manual",
+        "a position learned outside a prepared call, handed to the gate",
+        "fbx-pair-position-probe",
+        """//! Probe: a position learned outside any `prepared` call, handed to the gate with no bytes bound
+//! to it.
+
+use std::time::Duration;
+
+use fbx_custody_service::{Exchange, Gate, Learned};
+
+async fn paired(gate: &mut Gate, exchange: &Exchange, learned: &Learned) {
+    let _gated = gate.gated(exchange, learned, Duration::from_secs(1)).await;
+}
+
+fn main() {
+    let _probe = paired;
+}
+""",
+        ["error[E0308]: mismatched types", "expected `&Prepared`, found `&Learned`"],
+    ),
+    (
+        "fbx-custody-manual",
+        "a prepared record made by hand from a position and bytes of the caller's choosing",
+        "fbx-pair-forge-probe",
+        """//! Probe: a prepared record made by hand from a position and bytes of the caller's choosing.
+
+fn forged(
+    learned: fbx_custody_service::Learned,
+    signed: fbx_custody_api::Signed,
+) -> fbx_custody_service::Prepared {
+    fbx_custody_service::Prepared { learned, signed }
+}
+
+fn main() {
+    let _probe = forged;
+}
+""",
+        ["error[E0451]", "Prepared` are private"],
+    ),
+    (
+        "fbx-custody-manual",
+        "gated bytes cloned, or made by a constructor other than the gate",
+        "fbx-gated-copy-probe",
+        """//! Probe: gated bytes cloned, or made from bytes by a constructor other than the gate.
+
+use fbx_custody_api::Signed;
+use fbx_custody_service::Gated;
+
+fn cloneable<T: Clone>() {}
+
+fn made(signed: Signed) -> [Gated; 3] {
+    [Gated::from(signed.clone()), Gated::new(signed), Gated::default()]
+}
+
+fn main() {
+    cloneable::<Gated>();
+    let _probe = made;
+}
+""",
+        [
+            "the trait bound `Gated: Clone` is not satisfied",
+            "expected `Gated`, found `Signed`",
+            "named `new` found for struct `Gated`",
+            "named `default` found for struct `Gated`",
+        ],
+    ),
+]
 
 env = {k: v for k, v in os.environ.items() if not (k.startswith("CARGO_") and k != "CARGO_HOME") and k not in {"RUSTFLAGS", "RUSTDOCFLAGS"}}
 env["CARGO_TARGET_DIR"] = str(TARGET)
 with tempfile.TemporaryDirectory() as tmp:
     work = Path(tmp) / "ws"
     shutil.copytree(ROOT, work, ignore=shutil.ignore_patterns("target", ".git"))
-    probes = [(crate, name, source) for crate, _, name, source, _ in HOOKS + GATE_PROBES] + [GATE_CONTROL]
+    probes = [(crate, name, source) for crate, _, name, source, _ in HOOKS + GATE_PROBES + PAIR_PROBES] + [GATE_CONTROL]
     for crate, name, source in probes:
         bins = work / "crates" / crate / "src" / "bin"
         bins.mkdir(exist_ok=True)
@@ -153,9 +227,20 @@ with tempfile.TemporaryDirectory() as tmp:
         if r.returncode == 0 or not all(e in r.stderr for e in errors):
             sys.exit(f"FAIL {GATE}: {what} builds, or fails for another reason (exit {r.returncode}): expected errors: {', '.join(errors)}\n{r.stderr}")
         print(f"{GATE}: {what}: exit {r.returncode}, {', '.join(errors)}")
+    failed = []
+    for crate, what, name, _, errors in PAIR_PROBES:
+        r = check(crate, name)
+        if r.returncode == 0 or not all(e in r.stderr for e in errors):
+            failed.append(what)
+            print(f"FAIL {PAIR}: {what} builds, or fails for another reason (exit {r.returncode}): expected errors: {', '.join(errors)}\n{r.stderr}")
+        else:
+            print(f"{PAIR}: {what}: exit {r.returncode}, {', '.join(errors)}")
+    if failed:
+        sys.exit(f"FAIL {PAIR}: {'; '.join(failed)}")
     crate, name, _ = GATE_CONTROL
     r = check(crate, name)
     if r.returncode != 0:
-        sys.exit(f"FAIL control: journal bytes restored by the manual node must reach its broadcast through Gate::gated (exit {r.returncode})\n{r.stderr}")
-    print("control: journal bytes restored by the manual node reach its broadcast through Gate::gated, exit 0")
+        sys.exit(f"FAIL control: journal bytes restored by the manual node must reach its broadcast through Gate::prepared, Prepared::read_back and Gate::gated (exit {r.returncode})\n{r.stderr}")
+    print("control: journal bytes restored by the manual node reach its broadcast through Gate::prepared, Prepared::read_back and Gate::gated, exit 0")
 print(f"PASS {GATE}: the manual node broadcasts only gated bytes, and only the gate makes them")
+print(f"PASS {PAIR}: the gate takes only a prepared record, which only Gate::prepared makes, and gated bytes are never copied")

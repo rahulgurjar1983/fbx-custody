@@ -15,7 +15,7 @@ use fbx_custody_api::{
 
 use crate::{
     Attempt, CallError, Clock, Dispatch, Disposition, Evidence, Exchange, Fenced, Gate, Landing,
-    Learned, Lease, Proven, Reading, Recorded, Renewal, Reversal, Standing, Verdict, Watch,
+    Lease, Prepared, Proven, Reading, Recorded, Renewal, Reversal, Standing, Verdict, Watch,
     Watched, Withdrawal, WithdrawalState, dispatch,
 };
 
@@ -225,7 +225,7 @@ pub struct Service<C, B> {
     rails: Vec<Rail<B>>,
     watch_blocks: u64,
     fee_cap: Option<Amount>,
-    learned: HashMap<(u64, u32), Learned>,
+    prepared: HashMap<(u64, u32), Prepared>,
     retries: HashMap<(u64, u32), Retry>,
     stuck: HashMap<(u64, u32), u64>,
     refusals: HashMap<(String, Step), String>,
@@ -249,7 +249,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
             rails,
             watch_blocks,
             fee_cap: None,
-            learned: HashMap::new(),
+            prepared: HashMap::new(),
             retries: HashMap::new(),
             stuck: HashMap::new(),
             refusals: HashMap::new(),
@@ -301,7 +301,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
                 rail,
                 watch_blocks: self.watch_blocks,
                 fee_cap: self.fee_cap,
-                learned: &mut self.learned,
+                prepared: &mut self.prepared,
                 retries: &mut self.retries,
                 stuck: &mut self.stuck,
                 refusals: &mut self.refusals,
@@ -316,7 +316,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
             };
             let report = run.run().await;
             if report.end == End::NewGeneration {
-                self.learned.clear();
+                self.prepared.clear();
             }
             reports.push(report);
         }
@@ -724,7 +724,7 @@ struct Run<'a, C, B> {
     rail: &'a Rail<B>,
     watch_blocks: u64,
     fee_cap: Option<Amount>,
-    learned: &'a mut HashMap<(u64, u32), Learned>,
+    prepared: &'a mut HashMap<(u64, u32), Prepared>,
     retries: &'a mut HashMap<(u64, u32), Retry>,
     stuck: &'a mut HashMap<(u64, u32), u64>,
     refusals: &'a mut HashMap<(String, Step), String>,
@@ -1365,18 +1365,16 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
             return self.cancel_refused(id, planned.attempt, "authorization", &e);
         }
         self.stop(Point::Authorized)?;
-        let tag = self.gate.noted();
         let fenced = self.fenced()?;
-        let written = match self
-            .exchange
-            .prepared(fenced, id, &signed, self.lease.bound())
+        let prepared = match self
+            .gate
+            .prepared(self.exchange, fenced, id, &signed, self.lease.bound())
             .await
         {
-            Ok(written) => written,
+            Ok(prepared) => prepared,
             Err(e) => return self.cancel_refused(id, signed.attempt, "preparation", &e),
         };
-        self.learned
-            .insert((id, signed.attempt), Gate::learned(written.position, tag));
+        self.prepared.insert((id, signed.attempt), prepared);
         self.own.insert(signed.txid.clone());
         self.stop(Point::Prepared)?;
         let attempt = match self.exchange.watch(&self.rail.id, self.lease.bound()).await {
@@ -2793,18 +2791,16 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         signed: &Signed,
         live: &mut Vec<Outpoint>,
     ) -> Result<(), End> {
-        let tag = self.gate.noted();
         let fenced = self.fenced()?;
-        let written = match self
-            .exchange
-            .prepared(fenced, id, signed, self.lease.bound())
+        let prepared = match self
+            .gate
+            .prepared(self.exchange, fenced, id, signed, self.lease.bound())
             .await
         {
-            Ok(written) => written,
+            Ok(prepared) => prepared,
             Err(e) => return Err(self.exchange_failed(Step::Withdrawals, &e)),
         };
-        self.learned
-            .insert((id, signed.attempt), Gate::learned(written.position, tag));
+        self.prepared.insert((id, signed.attempt), prepared);
         self.stop(Point::Prepared)?;
         let attempt = match self.exchange.watch(&self.rail.id, self.lease.bound()).await {
             Ok(watch) => watch.attempt(id, signed.attempt).cloned(),
@@ -2919,26 +2915,34 @@ impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
         attempt: &Attempt,
         signed: &Signed,
     ) -> Result<Option<Broadcast>, End> {
-        let learned = if let Some(learned) = self.learned.get(&(id, attempt.attempt)) {
-            *learned
+        let read_back = if let Some(prepared) = self.prepared.get(&(id, attempt.attempt)) {
+            prepared.read_back(signed)
         } else {
-            let tag = self.gate.noted();
             let fenced = self.fenced()?;
-            let written = match self
-                .exchange
-                .prepared(fenced, id, signed, self.lease.bound())
+            let prepared = match self
+                .gate
+                .prepared(self.exchange, fenced, id, signed, self.lease.bound())
                 .await
             {
-                Ok(written) => written,
+                Ok(prepared) => prepared,
                 Err(e) => return Err(self.exchange_failed(Step::Withdrawals, &e)),
             };
-            let learned = Gate::learned(written.position, tag);
-            self.learned.insert((id, attempt.attempt), learned);
-            learned
+            let read_back = prepared.read_back(signed);
+            self.prepared.insert((id, attempt.attempt), prepared);
+            read_back
+        };
+        let Some(prepared) = read_back else {
+            return Err(self.refuse(
+                "exchange",
+                format!(
+                    "withdrawal {id}: the journal's attempt {} is not the attempt prepared",
+                    attempt.attempt
+                ),
+            ));
         };
         let gated = match self
             .gate
-            .gated(self.exchange, &learned, signed, self.lease.bound())
+            .gated(self.exchange, &prepared, self.lease.bound())
             .await
         {
             Ok(Ok(gated)) => gated,
