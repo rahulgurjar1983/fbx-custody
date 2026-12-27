@@ -860,6 +860,43 @@ fn main() {
 """,
 )
 NODE_LINE = re.compile(r"fbx-custody-node v\S+ \(.*\) \[(.*?)\]")
+UNSIGNED = "a_keyless_node_cannot_sign"
+UNSIGNED_PROBE = (
+    "fbx-custody-node",
+    "fbx-keyless-sign-probe",
+    """//! Probe: the node's signing named from outside the crate: the `CustodySign` bound and the
+//! test signer of a plan.
+
+use fbx_custody_api::CustodySign;
+use fbx_custody_node::BitcoinNode;
+
+fn signs<B: CustodySign>() {}
+
+fn main() {
+    signs::<BitcoinNode>();
+    let _sign_planned = BitcoinNode::sign_planned;
+}
+""",
+)
+UNSIGNED_ERRORS = [
+    "error[E0277]: the trait bound `BitcoinNode: CustodySign` is not satisfied",
+    "error[E0599]: no associated function or constant named `sign_planned` found for struct `BitcoinNode` in the current scope",
+]
+UNSIGNED_INCRATE = """
+/// Probe: the wallet call that needs the keys, its runner without the pilot's rules and the PSBT
+/// signer, named inside the node.
+#[allow(dead_code, reason = "a compile probe")]
+fn signed_inside_the_node() {
+    let _signing = BitcoinNode::signing::<Value>;
+    let _plain = crate::plain;
+    let _sign_psbt = BitcoinNode::sign_psbt;
+}
+"""
+UNSIGNED_INCRATE_ERRORS = [
+    "error[E0599]: no associated function or constant named `signing` found for struct `BitcoinNode` in the current scope",
+    "error[E0425]: cannot find value `plain` in the crate root",
+    "error[E0599]: no associated function or constant named `sign_psbt` found for struct `BitcoinNode` in the current scope",
+]
 
 env = {k: v for k, v in os.environ.items() if not (k.startswith("CARGO_") and k != "CARGO_HOME") and k not in {"RUSTFLAGS", "RUSTDOCFLAGS"}}
 env["CARGO_TARGET_DIR"] = str(TARGET)
@@ -869,6 +906,7 @@ with tempfile.TemporaryDirectory() as tmp:
     probes = [(crate, name, source) for crate, _, name, source, _ in HOOKS + GATE_PROBES + PAIR_PROBES + CHECKED_PROBES] + [GATE_CONTROL, SPLIT_PROBE, SPLIT_CONTROL, OUTCOMES_PROBE, OUTCOMES_HOT, CHECKED_CONTROL, PLAN_PROBE, PLAN_CONTROL]
     probes += [("fbx-custody-manual", name, source) for _, _, name, source, _, _ in PROVENANCE_PROBES + SEAL_PROBES] + [PROVENANCE_CONTROL, FIXTURE_POST[:3]]
     probes += [KEYLESS_PROBE, KEYLESS_CONTROL]
+    probes += [UNSIGNED_PROBE]
     for crate, name, source in probes:
         bins = work / "crates" / crate / "src" / "bin"
         bins.mkdir(exist_ok=True)
@@ -948,6 +986,39 @@ with tempfile.TemporaryDirectory() as tmp:
         print(f"control: `{cmd}`: built with the drill the node has {sorted(mixed)}, so each probe above builds the node in its own invocation")
     if failed:
         sys.exit(f"FAIL {KEYLESS}: {'; '.join(failed)}")
+
+    _, name, _ = UNSIGNED_PROBE
+    for features in ((), ("--features", "test-util")):
+        cmd, r = node_alone(("--bin", name), features)
+        if exactly(r, UNSIGNED_ERRORS):
+            print(f"{UNSIGNED}: `{cmd}`: exit {r.returncode}, exactly {len(UNSIGNED_ERRORS)} errors: {'; '.join(UNSIGNED_ERRORS)}")
+        else:
+            failed.append(f"`{cmd}`")
+            print(f"FAIL {UNSIGNED}: a node build without hot-wallet satisfies BitcoinNode: CustodySign or has sign_planned, or the probe fails for another reason: `{cmd}` (exit {r.returncode}): expected exactly these errors: {'; '.join(UNSIGNED_ERRORS)}\n{r.stderr}")
+    cmd, r = node_alone(("--bin", name), ("--features", "test-util,hot-wallet"))
+    if r.returncode != 0:
+        failed.append(f"control `{cmd}`")
+        print(f"FAIL control: the same probe must build with hot-wallet and test-util: `{cmd}` (exit {r.returncode})\n{r.stderr}")
+    else:
+        print(f"control: `{cmd}`: the same probe builds, exit 0")
+    write_rs = work / "crates" / "fbx-custody-node" / "src" / "write.rs"
+    node_write = write_rs.read_text()
+    write_rs.write_text(node_write + UNSIGNED_INCRATE)
+    cmd, r = node_alone(("--lib",), ("--features", "test-util"))
+    if exactly(r, UNSIGNED_INCRATE_ERRORS):
+        print(f"{UNSIGNED}: in-crate probe, `{cmd}`: exit {r.returncode}, exactly {len(UNSIGNED_INCRATE_ERRORS)} errors: {'; '.join(UNSIGNED_INCRATE_ERRORS)}")
+    else:
+        failed.append(f"in-crate `{cmd}`")
+        print(f"FAIL {UNSIGNED}: inside a node build without hot-wallet the signing call, its runner or the PSBT signer is named, or the probe fails for another reason: `{cmd}` (exit {r.returncode}): expected exactly these errors: {'; '.join(UNSIGNED_INCRATE_ERRORS)}\n{r.stderr}")
+    cmd, r = node_alone(("--lib",), ("--features", "test-util,hot-wallet"))
+    write_rs.write_text(node_write)
+    if r.returncode != 0:
+        failed.append(f"in-crate control `{cmd}`")
+        print(f"FAIL control: the same in-crate probe must build with hot-wallet: `{cmd}` (exit {r.returncode})\n{r.stderr}")
+    else:
+        print(f"control: in-crate, `{cmd}`: the same probe builds, exit 0")
+    if failed:
+        sys.exit(f"FAIL {UNSIGNED}: {'; '.join(failed)}")
 
     def check(crate, name, *profile, features=("--features", "test-util,fbx-custody-node/hot-wallet")):
         return subprocess.run([*CARGO, "check", "-p", crate, *features, "--bin", name, "--locked", "--color", "never", *profile], cwd=work, env=env, capture_output=True, text=True)
@@ -1107,6 +1178,7 @@ with tempfile.TemporaryDirectory() as tmp:
     if failed:
         sys.exit(f"FAIL {PROVENANCE} and {SEALED}: {'; '.join(failed)}")
 print(f"PASS {KEYLESS}: a node build without hot-wallet, alone or with test-util, has no connect, connect_pilot, connect_pilot_with_unlock, Passphrase, wallet opening or its supervision; with hot-wallet they build; planning and the verifier build without it; test-util does not turn hot-wallet on")
+print(f"PASS {UNSIGNED}: a node build without hot-wallet, alone or with test-util, does not implement CustodySign and has no sign_planned, signing, plain or sign_psbt; with hot-wallet and test-util they build")
 print(f"PASS {GATE}: the manual node broadcasts only gated bytes, and only the gate makes them")
 print(f"PASS {PAIR}: the gate takes only a prepared record, which only Gate::prepared makes, and gated bytes are never copied")
 print(f"PASS {SPLIT}: a method that makes a signature needs CustodySign; CustodyWrite alone reaches none")
