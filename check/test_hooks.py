@@ -1071,12 +1071,12 @@ with tempfile.TemporaryDirectory() as tmp:
         bins.mkdir(exist_ok=True)
         (bins / f"{name}.rs").write_text(source)
 
-    def alone(crate, target, features):
+    def crate_alone(crate, target, features):
         cmd = [*CARGO, "check", "-p", crate, "--no-default-features", *features, *target, "--locked", "--color", "never"]
         return " ".join(cmd[1:]), subprocess.run(cmd, cwd=work, env=env, capture_output=True, text=True)
 
     def node_alone(target, features):
-        return alone("fbx-custody-node", target, features)
+        return crate_alone("fbx-custody-node", target, features)
 
     def exactly(r, expected):
         got = sorted(line for line in r.stderr.splitlines() if line.startswith("error["))
@@ -1184,13 +1184,13 @@ with tempfile.TemporaryDirectory() as tmp:
 
     _, name, _ = KEYLESS_SERVICE_PROBE
     for features in ((), ("--features", "test-util")):
-        cmd, r = alone("fbx-custody-service", ("--bin", name), features)
+        cmd, r = crate_alone("fbx-custody-service", ("--bin", name), features)
         if exactly(r, KEYLESS_SERVICE_ERRORS):
             print(f"{KEYLESS_SERVICE}: `{cmd}`: exit {r.returncode}, exactly {len(KEYLESS_SERVICE_ERRORS)} errors: {'; '.join(KEYLESS_SERVICE_ERRORS)}")
         else:
             failed.append(f"`{cmd}`")
             print(f"FAIL {KEYLESS_SERVICE}: a service build without hot-wallet has Service::pass, Service::tick or the passphrase and pilot settings, or the probe fails for another reason: `{cmd}` (exit {r.returncode}): expected exactly these errors: {'; '.join(KEYLESS_SERVICE_ERRORS)}\n{r.stderr}")
-    cmd, r = alone("fbx-custody-service", ("--bin", name), ("--features", "test-util,hot-wallet"))
+    cmd, r = crate_alone("fbx-custody-service", ("--bin", name), ("--features", "test-util,hot-wallet"))
     if r.returncode != 0:
         failed.append(f"control `{cmd}`")
         print(f"FAIL control: the same probe must build with hot-wallet: `{cmd}` (exit {r.returncode})\n{r.stderr}")
@@ -1199,13 +1199,13 @@ with tempfile.TemporaryDirectory() as tmp:
     service_pass = work / "crates" / "fbx-custody-service" / "src" / "pass.rs"
     service_pass_rs = service_pass.read_text()
     service_pass.write_text(service_pass_rs + KEYLESS_SERVICE_INCRATE)
-    cmd, r = alone("fbx-custody-service", ("--lib",), ("--features", "test-util"))
+    cmd, r = crate_alone("fbx-custody-service", ("--lib",), ("--features", "test-util"))
     if exactly(r, KEYLESS_SERVICE_INCRATE_ERRORS):
         print(f"{KEYLESS_SERVICE}: in-crate probe, `{cmd}`: exit {r.returncode}, exactly {len(KEYLESS_SERVICE_INCRATE_ERRORS)} errors: {'; '.join(KEYLESS_SERVICE_INCRATE_ERRORS)}")
     else:
         failed.append(f"in-crate `{cmd}`")
         print(f"FAIL {KEYLESS_SERVICE}: inside a service build without hot-wallet the Hot policy, Gate::hot_prepared, pilot_wallet or passphrase is named, or the probe fails for another reason: `{cmd}` (exit {r.returncode}): expected exactly these errors: {'; '.join(KEYLESS_SERVICE_INCRATE_ERRORS)}\n{r.stderr}")
-    cmd, r = alone("fbx-custody-service", ("--lib",), ("--features", "test-util,hot-wallet"))
+    cmd, r = crate_alone("fbx-custody-service", ("--lib",), ("--features", "test-util,hot-wallet"))
     service_pass.write_text(service_pass_rs)
     if r.returncode != 0:
         failed.append(f"in-crate control `{cmd}`")
@@ -1213,7 +1213,7 @@ with tempfile.TemporaryDirectory() as tmp:
     else:
         print(f"control: in-crate, `{cmd}`: the same probe builds, exit 0")
     _, name, _ = KEYLESS_SERVICE_CONTROL
-    cmd, r = alone("fbx-custody-service", ("--bin", name), ())
+    cmd, r = crate_alone("fbx-custody-service", ("--bin", name), ())
     if r.returncode != 0:
         failed.append(f"keyless control `{cmd}`")
         print(f"FAIL control: pass_outcomes, Gate::prepared with Sealed bytes, Posted::read_back and Gate::gated must build without hot-wallet: `{cmd}` (exit {r.returncode})\n{r.stderr}")
