@@ -907,14 +907,14 @@ fn past_lifetime(rail: &str) -> Ended {
 /// The slice's device emulator: our node's wallet signing the planned PSBT, never broadcasting.
 ///
 /// It signs `SIGHASH_ALL` through [`BitcoinNode::sign_planned`]. Only a debug build with the
-/// feature `test-util` has it; the hardware signer is slice 19.
-#[cfg(all(feature = "test-util", debug_assertions))]
+/// features `test-util` and `hot-wallet` has it; the hardware signer is slice 19.
+#[cfg(all(feature = "test-util", feature = "hot-wallet", debug_assertions))]
 #[derive(Debug)]
 pub struct NodeEmulator {
     node: BitcoinNode,
 }
 
-#[cfg(all(feature = "test-util", debug_assertions))]
+#[cfg(all(feature = "test-util", feature = "hot-wallet", debug_assertions))]
 impl NodeEmulator {
     /// The emulator over `node`'s wallet.
     #[must_use]
@@ -923,7 +923,7 @@ impl NodeEmulator {
     }
 }
 
-#[cfg(all(feature = "test-util", debug_assertions))]
+#[cfg(all(feature = "test-util", feature = "hot-wallet", debug_assertions))]
 impl Device for NodeEmulator {
     async fn sign(&self, planned: &Planned) -> Result<String, String> {
         self.node

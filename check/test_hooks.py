@@ -947,6 +947,115 @@ UNSIGNED_INCRATE_ERRORS = [
     "error[E0599]: no associated function or constant named `sign_psbt` found for struct `BitcoinNode` in the current scope",
 ]
 
+KEYLESS_SERVICE = "the_keyless_service_has_no_hot_pass"
+KEYLESS_SERVICE_PROBE = (
+    "fbx-custody-service",
+    "fbx-keyless-pass-probe",
+    """//! Probe: the hot pass and its tick over a backend that signs, and the wallet's passphrase and
+//! pilot settings, named from outside the service.
+
+use fbx_custody_api::CustodySign;
+use fbx_custody_service::pass::Service;
+use fbx_custody_service::{Settings, SystemClock};
+
+async fn hot<B: CustodySign + Sync>(service: &mut Service<SystemClock, B>) {
+    let _pass = service.pass().await;
+    let _tick = service.tick().await;
+}
+
+fn settings(settings: &Settings) {
+    let _file = &settings.bitcoin_passphrase_file;
+    let _text = &settings.bitcoin_passphrase;
+    let _pilot = settings.bitcoin_pilot;
+}
+
+fn main() {
+    let _settings = settings;
+}
+""",
+)
+KEYLESS_SERVICE_ERRORS = [
+    "error[E0599]: no method named `pass` found for mutable reference `&mut Service<SystemClock, B>` in the current scope",
+    "error[E0599]: no method named `tick` found for mutable reference `&mut Service<SystemClock, B>` in the current scope",
+    "error[E0609]: no field `bitcoin_passphrase_file` on type `&Settings`",
+    "error[E0609]: no field `bitcoin_passphrase` on type `&Settings`",
+    "error[E0609]: no field `bitcoin_pilot` on type `&Settings`",
+]
+KEYLESS_SERVICE_INCRATE = """
+/// Probe: the hot pass's policy, its route to a post and the passphrase file's reader, named
+/// inside the service.
+#[allow(dead_code, reason = "a compile probe")]
+fn hot_inside_the_service() {
+    let _hot = Hot;
+    let _route = crate::Gate::hot_prepared;
+    let _pilot = crate::pilot_wallet;
+    let _passphrase = crate::passphrase;
+}
+"""
+KEYLESS_SERVICE_INCRATE_ERRORS = [
+    "error[E0425]: cannot find value `Hot` in this scope",
+    "error[E0599]: no associated function or constant named `hot_prepared` found for struct `Gate` in the current scope",
+    "error[E0425]: cannot find value `pilot_wallet` in the crate root",
+    "error[E0425]: cannot find value `passphrase` in the crate root",
+]
+KEYLESS_SERVICE_CONTROL = (
+    "fbx-custody-service",
+    "fbx-keyless-service-control",
+    """//! Probe: the outcome pass, the sealed post, its read-back and the gate, in a service build
+//! without the hot wallet.
+
+use std::time::Duration;
+
+use fbx_custody_api::CustodyWrite;
+use fbx_custody_node::{BitcoinNode, CheckedSigned};
+use fbx_custody_service::pass::{Rail, Report, Service};
+use fbx_custody_service::{
+    Exchange, Fenced, Gate, Holder, JournaledAttempt, Lease, Restore, Sealed, SystemClock,
+};
+
+async fn outcomes<B: CustodyWrite + Sync>(exchange: Exchange, backend: B) -> Vec<Report> {
+    let mut service = Service::new(
+        exchange,
+        Lease::new(Holder::random(), SystemClock::new()),
+        vec![Rail {
+            id: "BTC/bitcoin-regtest".to_owned(),
+            backend,
+        }],
+        144,
+    );
+    service.renew().await;
+    service.pass_outcomes().await
+}
+
+async fn sealed<R: Restore>(
+    backend: &R,
+    gate: &mut Gate,
+    exchange: &Exchange,
+    fenced: Fenced,
+    journaled: &JournaledAttempt,
+    checked: &CheckedSigned,
+) {
+    let bound = Duration::from_secs(1);
+    let _checked = gate
+        .prepared(exchange, fenced, 1, 1, Sealed::Checked(checked), bound)
+        .await;
+    if let Ok(Some(restored)) = journaled.restored(exchange, backend)
+        && let Ok(posted) = gate
+            .prepared(exchange, fenced, 1, 1, Sealed::Journaled(&restored), bound)
+            .await
+        && let Some(read_back) = posted.read_back(exchange, &restored)
+    {
+        let _gated = gate.gated(exchange, &read_back, bound).await;
+    }
+}
+
+fn main() {
+    let _outcomes = outcomes::<BitcoinNode>;
+    let _sealed = sealed::<BitcoinNode>;
+}
+""",
+)
+
 env = {k: v for k, v in os.environ.items() if not (k.startswith("CARGO_") and k != "CARGO_HOME") and k not in {"RUSTFLAGS", "RUSTDOCFLAGS"}}
 env["CARGO_TARGET_DIR"] = str(TARGET)
 with tempfile.TemporaryDirectory() as tmp:
@@ -956,14 +1065,18 @@ with tempfile.TemporaryDirectory() as tmp:
     probes += [("fbx-custody-manual", name, source) for _, _, name, source, _, _ in PROVENANCE_PROBES + SEAL_PROBES] + [PROVENANCE_CONTROL, FIXTURE_POST[:3]]
     probes += [KEYLESS_PROBE, KEYLESS_CONTROL]
     probes += [UNSIGNED_PROBE]
+    probes += [KEYLESS_SERVICE_PROBE, KEYLESS_SERVICE_CONTROL]
     for crate, name, source in probes:
         bins = work / "crates" / crate / "src" / "bin"
         bins.mkdir(exist_ok=True)
         (bins / f"{name}.rs").write_text(source)
 
-    def node_alone(target, features):
-        cmd = [*CARGO, "check", "-p", "fbx-custody-node", "--no-default-features", *features, *target, "--locked", "--color", "never"]
+    def alone(crate, target, features):
+        cmd = [*CARGO, "check", "-p", crate, "--no-default-features", *features, *target, "--locked", "--color", "never"]
         return " ".join(cmd[1:]), subprocess.run(cmd, cwd=work, env=env, capture_output=True, text=True)
+
+    def node_alone(target, features):
+        return alone("fbx-custody-node", target, features)
 
     def exactly(r, expected):
         got = sorted(line for line in r.stderr.splitlines() if line.startswith("error["))
@@ -1069,7 +1182,61 @@ with tempfile.TemporaryDirectory() as tmp:
     if failed:
         sys.exit(f"FAIL {UNSIGNED}: {'; '.join(failed)}")
 
-    def check(crate, name, *profile, features=("--features", "test-util,fbx-custody-node/hot-wallet")):
+    _, name, _ = KEYLESS_SERVICE_PROBE
+    for features in ((), ("--features", "test-util")):
+        cmd, r = alone("fbx-custody-service", ("--bin", name), features)
+        if exactly(r, KEYLESS_SERVICE_ERRORS):
+            print(f"{KEYLESS_SERVICE}: `{cmd}`: exit {r.returncode}, exactly {len(KEYLESS_SERVICE_ERRORS)} errors: {'; '.join(KEYLESS_SERVICE_ERRORS)}")
+        else:
+            failed.append(f"`{cmd}`")
+            print(f"FAIL {KEYLESS_SERVICE}: a service build without hot-wallet has Service::pass, Service::tick or the passphrase and pilot settings, or the probe fails for another reason: `{cmd}` (exit {r.returncode}): expected exactly these errors: {'; '.join(KEYLESS_SERVICE_ERRORS)}\n{r.stderr}")
+    cmd, r = alone("fbx-custody-service", ("--bin", name), ("--features", "test-util,hot-wallet"))
+    if r.returncode != 0:
+        failed.append(f"control `{cmd}`")
+        print(f"FAIL control: the same probe must build with hot-wallet: `{cmd}` (exit {r.returncode})\n{r.stderr}")
+    else:
+        print(f"control: `{cmd}`: the same probe builds, exit 0")
+    service_pass = work / "crates" / "fbx-custody-service" / "src" / "pass.rs"
+    service_pass_rs = service_pass.read_text()
+    service_pass.write_text(service_pass_rs + KEYLESS_SERVICE_INCRATE)
+    cmd, r = alone("fbx-custody-service", ("--lib",), ("--features", "test-util"))
+    if exactly(r, KEYLESS_SERVICE_INCRATE_ERRORS):
+        print(f"{KEYLESS_SERVICE}: in-crate probe, `{cmd}`: exit {r.returncode}, exactly {len(KEYLESS_SERVICE_INCRATE_ERRORS)} errors: {'; '.join(KEYLESS_SERVICE_INCRATE_ERRORS)}")
+    else:
+        failed.append(f"in-crate `{cmd}`")
+        print(f"FAIL {KEYLESS_SERVICE}: inside a service build without hot-wallet the Hot policy, Gate::hot_prepared, pilot_wallet or passphrase is named, or the probe fails for another reason: `{cmd}` (exit {r.returncode}): expected exactly these errors: {'; '.join(KEYLESS_SERVICE_INCRATE_ERRORS)}\n{r.stderr}")
+    cmd, r = alone("fbx-custody-service", ("--lib",), ("--features", "test-util,hot-wallet"))
+    service_pass.write_text(service_pass_rs)
+    if r.returncode != 0:
+        failed.append(f"in-crate control `{cmd}`")
+        print(f"FAIL control: the same in-crate probe must build with hot-wallet: `{cmd}` (exit {r.returncode})\n{r.stderr}")
+    else:
+        print(f"control: in-crate, `{cmd}`: the same probe builds, exit 0")
+    _, name, _ = KEYLESS_SERVICE_CONTROL
+    cmd, r = alone("fbx-custody-service", ("--bin", name), ())
+    if r.returncode != 0:
+        failed.append(f"keyless control `{cmd}`")
+        print(f"FAIL control: pass_outcomes, Gate::prepared with Sealed bytes, Posted::read_back and Gate::gated must build without hot-wallet: `{cmd}` (exit {r.returncode})\n{r.stderr}")
+    else:
+        print(f"control: `{cmd}`: pass_outcomes, Gate::prepared with Sealed bytes, Posted::read_back and Gate::gated build without hot-wallet, exit 0")
+    for crate in ("fbx-custody-service", "fbx-custody-manual"):
+        for features in ((), ("--features", "test-util")):
+            cmd, r, alone_features = node_features([crate], features)
+            if alone_features is None or "hot-wallet" in alone_features:
+                failed.append(f"`{cmd}`")
+                print(f"FAIL {KEYLESS_SERVICE}: {crate} without its hot-wallet builds the node with hot-wallet, or its features cannot be read: `{cmd}` (exit {r.returncode}): {alone_features}\n{r.stdout}{r.stderr}")
+            else:
+                print(f"{KEYLESS_SERVICE}: `{cmd}`: fbx-custody-node features {sorted(alone_features)}, no hot-wallet")
+        cmd, r, hot = node_features([crate], ("--features", "hot-wallet"))
+        if hot is None or "hot-wallet" not in hot:
+            failed.append(f"control `{cmd}`")
+            print(f"FAIL control: {crate}'s own hot-wallet must turn the node's on, so the lines above read the node's features: `{cmd}` (exit {r.returncode}): {hot}\n{r.stdout}{r.stderr}")
+        else:
+            print(f"control: `{cmd}`: fbx-custody-node features {sorted(hot)}, {crate}'s hot-wallet turns the node's on")
+    if failed:
+        sys.exit(f"FAIL {KEYLESS_SERVICE}: {'; '.join(failed)}")
+
+    def check(crate, name, *profile, features=("--features", "test-util,hot-wallet")):
         return subprocess.run([*CARGO, "check", "-p", crate, *features, "--bin", name, "--locked", "--color", "never", *profile], cwd=work, env=env, capture_output=True, text=True)
 
     for crate, hook, name, _, missing in HOOKS:
@@ -1234,6 +1401,7 @@ with tempfile.TemporaryDirectory() as tmp:
         sys.exit(f"FAIL {PROVENANCE} and {SEALED}: {'; '.join(failed)}")
 print(f"PASS {KEYLESS}: a node build without hot-wallet, alone or with test-util, has no connect, connect_pilot, connect_pilot_with_unlock, Passphrase, wallet opening or its supervision; with hot-wallet they build; planning and the verifier build without it; test-util does not turn hot-wallet on")
 print(f"PASS {UNSIGNED}: a node build without hot-wallet, alone or with test-util, does not implement CustodySign and has no sign_planned, signing, plain or sign_psbt; with hot-wallet and test-util they build")
+print(f"PASS {KEYLESS_SERVICE}: a service build without hot-wallet, alone or with test-util, has no Service::pass or tick and no passphrase or pilot settings, and inside the crate no Hot policy, Gate::hot_prepared, pilot_wallet or passphrase; with hot-wallet they build; the outcome pass, the sealed post, its read-back and the gate build without it; neither the service nor the manual crate turns the node's hot-wallet on without its own hot-wallet")
 print(f"PASS {GATE}: the manual node broadcasts only gated bytes, and only the gate makes them")
 print(f"PASS {PAIR}: the gate takes only a prepared record, which only Posted::read_back makes, and gated bytes are never copied")
 print(f"PASS {SPLIT}: a method that makes a signature needs CustodySign; CustodyWrite alone reaches none")

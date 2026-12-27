@@ -9,9 +9,11 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::time::Duration;
 
+#[cfg(feature = "hot-wallet")]
+use fbx_custody_api::{Acceptance, CustodySign};
 use fbx_custody_api::{
-    Acceptance, Address, Amount, AttemptKind, BlockRef, Broadcast, Cursor, CustodyError,
-    CustodySign, CustodyWrite, Identity, Outpoint, Pending, Reserved, Signed, Status, Terms, Tip,
+    Address, Amount, AttemptKind, BlockRef, Broadcast, Cursor, CustodyError, CustodyWrite,
+    Identity, Outpoint, Pending, Reserved, Signed, Status, Terms, Tip,
 };
 
 use crate::{
@@ -225,6 +227,7 @@ pub struct Service<C, B> {
     gate: Gate,
     rails: Vec<Rail<B>>,
     watch_blocks: u64,
+    #[cfg(feature = "hot-wallet")]
     fee_cap: Option<Amount>,
     prepared: HashMap<(u64, u32), Posted>,
     retries: HashMap<(u64, u32), Retry>,
@@ -235,6 +238,7 @@ pub struct Service<C, B> {
     overran: HashSet<String>,
 }
 
+#[cfg(feature = "hot-wallet")]
 impl<C: Clock, B: CustodySign + Sync> Service<C, B> {
     /// A renewal, then one pass per rail.
     pub async fn tick(&mut self) -> Vec<Report> {
@@ -262,6 +266,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
             gate: Gate::new(),
             rails,
             watch_blocks,
+            #[cfg(feature = "hot-wallet")]
             fee_cap: None,
             prepared: HashMap::new(),
             retries: HashMap::new(),
@@ -282,6 +287,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
 
     /// The most one attempt may pay the network, in satoshis (`FBX_BITCOIN_FEE_CAP`). Without
     /// it the service signs nothing.
+    #[cfg(feature = "hot-wallet")]
     #[must_use]
     pub fn fee_cap(mut self, cap: u64) -> Self {
         self.fee_cap = Some(Amount::from(cap));
@@ -298,7 +304,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
         self.lease.renew(&self.exchange).await
     }
 
-    /// One outcome pass per rail, in order (spec 6 S5c): the pass of [`Self::pass`], over a
+    /// One outcome pass per rail, in order (spec 6 S5c): the pass of `Self::pass`, over a
     /// backend that cannot sign. Where that pass would make a new signature (a first send, a
     /// bump, a cancel, or a send after a dead attempt) the withdrawal's hold and writer state
     /// stay as they are, one `signer_needed` page names it, the act and the reason, and the pass
@@ -320,6 +326,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
                 gate: &mut self.gate,
                 rail,
                 watch_blocks: self.watch_blocks,
+                #[cfg(feature = "hot-wallet")]
                 fee_cap: self.fee_cap,
                 prepared: &mut self.prepared,
                 retries: &mut self.retries,
@@ -742,6 +749,7 @@ struct Run<'a, C, B, P> {
     gate: &'a mut Gate,
     rail: &'a Rail<B>,
     watch_blocks: u64,
+    #[cfg(feature = "hot-wallet")]
     fee_cap: Option<Amount>,
     prepared: &'a mut HashMap<(u64, u32), Posted>,
     retries: &'a mut HashMap<(u64, u32), Retry>,
@@ -801,8 +809,10 @@ trait NewAttempt<C, B>: Sized {
 }
 
 /// The hot pass's [`NewAttempt`]: the backend signs.
+#[cfg(feature = "hot-wallet")]
 struct Hot;
 
+#[cfg(feature = "hot-wallet")]
 impl<C: Clock, B: CustodySign + Sync> NewAttempt<C, B> for Hot {
     async fn send(
         run: &mut Run<'_, C, B, Self>,
@@ -1535,6 +1545,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
     }
 }
 
+#[cfg(feature = "hot-wallet")]
 impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
     /// The cancel of [`Self::cancel_ambiguous`] over every coin of the live sends and bumps
     /// `live`, none in a block, and of every live send or bump only authorized: signed under the
@@ -1844,7 +1855,10 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         }
         Ok(())
     }
+}
 
+#[cfg(feature = "hot-wallet")]
+impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
     /// A call abandoned at its bound: pages and ends the step, as [`Self::bounded`] does.
     fn abandoned(&mut self, call: &'static str, bound: Duration) -> End {
         let detail = format!(
@@ -1859,6 +1873,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
     }
 }
 
+#[cfg(feature = "hot-wallet")]
 impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
     /// The cancel reserve (plan 1zzc section 5, step 4; spec 3a-4): whether a send or bump may
     /// be journaled, which it may only when the cancel that would replace it and every attempt in
@@ -2228,6 +2243,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
     }
 }
 
+#[cfg(feature = "hot-wallet")]
 impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
     /// The bump of [`Self::patience`]: `plan_bump` of the newest attempt `newest` as attempt
     /// `next` over the same coins, then points 2 to 5 replacing every live attempt.
@@ -2736,6 +2752,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
     }
 }
 
+#[cfg(feature = "hot-wallet")]
 impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
     /// One view per act (6d) on a test journal, immediately before `sign`: `tip()`, `watch`, the
     /// `status` of every journaled attempt on the rail, then `tip()` again; and the rules: no
@@ -2863,6 +2880,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
     }
 }
 
+#[cfg(feature = "hot-wallet")]
 impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
     /// Points 1 to 5 of 6d for attempt `number`, a `send`, then the after-prepared table at once. The
     /// journaled attempt's coins join `live` before any other withdrawal is planned.

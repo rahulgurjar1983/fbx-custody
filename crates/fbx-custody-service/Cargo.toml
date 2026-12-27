@@ -25,7 +25,7 @@ required-features = ["image-run"]
 
 [dependencies]
 fbx-custody-api = { path = "../fbx-custody-api" }
-fbx-custody-node = { path = "../fbx-custody-node", features = ["hot-wallet"] }
+fbx-custody-node = { path = "../fbx-custody-node" }
 getrandom = "0.4"
 rustix = { version = "1", default-features = false, features = ["process", "std", "time"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
