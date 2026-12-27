@@ -641,16 +641,18 @@ where
         )
         .await?;
         let posted = self
-            .signed_and_posted(id, &planned, ask_by, deadline)
+            .signed_and_posted(id, terms.attempt, &planned, ask_by, deadline)
             .await?;
         self.broadcast(id, terms.attempt, posted).await
     }
 
     /// Gates 7 to 9: the rail again, the age just before the device is asked (not past
-    /// `ask_by`), the device raced against the lease's loss and `deadline`, the check and the post.
+    /// `ask_by`), the device raced against the lease's loss and `deadline`, the check and the post
+    /// as attempt `attempt`, the one authorized.
     async fn signed_and_posted(
         &mut self,
         id: u64,
+        attempt: u32,
         planned: &Planned,
         ask_by: Duration,
         deadline: Duration,
@@ -691,7 +693,14 @@ where
             .min(deadline.saturating_sub(session.lease.now()));
         let posted = self
             .gate
-            .prepared(&session.exchange, fenced, id, Sealed::Checked(&checked), bound)
+            .prepared(
+                &session.exchange,
+                fenced,
+                id,
+                attempt,
+                Sealed::Checked(&checked),
+                bound,
+            )
             .await
             .map_err(|e| match e {
                 refusal @ (CallError::Answer {
@@ -724,6 +733,7 @@ where
                 &self.session.exchange,
                 fenced,
                 id,
+                attempt.attempt,
                 Sealed::Journaled(&restored),
                 self.bound(),
             )

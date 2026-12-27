@@ -1574,7 +1574,14 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
         let fenced = self.fenced()?;
         let prepared = match self
             .gate
-            .hot_prepared(self.exchange, fenced, id, &signed, self.lease.bound())
+            .hot_prepared(
+                self.exchange,
+                fenced,
+                id,
+                planned.attempt,
+                &signed,
+                self.lease.bound(),
+            )
             .await
         {
             Ok(prepared) => prepared,
@@ -2915,7 +2922,8 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
             return Ok(());
         }
         self.stop(Point::Signed)?;
-        self.journal(withdrawal.id, &signed, live).await
+        self.journal(withdrawal.id, terms.attempt, &signed, live)
+            .await
     }
 
     /// Giving up (6d): `plan_cancel` over the withdrawal's live attempts, then the points of 6d
@@ -3028,21 +3036,29 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
             return Ok(());
         }
         self.stop(Point::Signed)?;
-        self.journal(id, &signed, live).await
+        self.journal(id, planned.attempt, &signed, live).await
     }
 
-    /// Point 5, `prepared`, then the after-prepared table for the journal's attempt at once. Its
-    /// coins join `live` before any other withdrawal is planned.
+    /// Point 5, `prepared` for attempt `attempt`, then the after-prepared table for the journal's
+    /// attempt at once. Its coins join `live` before any other withdrawal is planned.
     async fn journal(
         &mut self,
         id: u64,
+        attempt: u32,
         signed: &Signed,
         live: &mut Vec<Outpoint>,
     ) -> Result<(), End> {
         let fenced = self.fenced()?;
         let prepared = match self
             .gate
-            .hot_prepared(self.exchange, fenced, id, signed, self.lease.bound())
+            .hot_prepared(
+                self.exchange,
+                fenced,
+                id,
+                attempt,
+                signed,
+                self.lease.bound(),
+            )
             .await
         {
             Ok(prepared) => prepared,
@@ -3172,6 +3188,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
                     self.exchange,
                     fenced,
                     id,
+                    attempt.attempt,
                     Sealed::Journaled(&restored),
                     self.lease.bound(),
                 )
