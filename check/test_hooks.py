@@ -222,13 +222,49 @@ fn main() {{
 
 SPLIT_PROBE = ("fbx-custody-service", "fbx-sign-split-probe", split_probe("CustodyWrite"))
 SPLIT_CONTROL = ("fbx-custody-service", "fbx-sign-split-control", split_probe("CustodySign"))
+OUTCOMES = "the_outcome_pass_runs_on_a_backend_without_signing"
+
+
+def outcomes_probe(call):
+    return f"""//! Probe: a service built over a backend known only to implement `CustodyWrite`, and its `{call}`.
+
+use fbx_custody_api::CustodyWrite;
+use fbx_custody_service::pass::{{Rail, Report, Service}};
+use fbx_custody_service::{{Exchange, Holder, Lease, SystemClock}};
+
+async fn passes<B: CustodyWrite + Sync>(exchange: Exchange, backend: B) -> Vec<Report> {{
+    let mut service = Service::new(
+        exchange,
+        Lease::new(Holder::random(), SystemClock::new()),
+        vec![Rail {{
+            id: "BTC/bitcoin-regtest".to_owned(),
+            backend,
+        }}],
+        144,
+    )
+    .fee_cap(1);
+    service.renew().await;
+    service.{call}().await
+}}
+
+fn main() {{}}
+"""
+
+
+OUTCOMES_PROBE = ("fbx-custody-service", "fbx-outcomes-probe", outcomes_probe("pass_outcomes"))
+OUTCOMES_HOT = ("fbx-custody-service", "fbx-outcomes-hot-probe", outcomes_probe("pass"))
+OUTCOMES_HOT_ERRORS = [
+    "error[E0599]: the method `pass` exists for struct `Service<",
+    "trait bound `B: CustodySign` was not satisfied",
+    "due to 1 previous error",
+]
 
 env = {k: v for k, v in os.environ.items() if not (k.startswith("CARGO_") and k != "CARGO_HOME") and k not in {"RUSTFLAGS", "RUSTDOCFLAGS"}}
 env["CARGO_TARGET_DIR"] = str(TARGET)
 with tempfile.TemporaryDirectory() as tmp:
     work = Path(tmp) / "ws"
     shutil.copytree(ROOT, work, ignore=shutil.ignore_patterns("target", ".git"))
-    probes = [(crate, name, source) for crate, _, name, source, _ in HOOKS + GATE_PROBES + PAIR_PROBES] + [GATE_CONTROL, SPLIT_PROBE, SPLIT_CONTROL]
+    probes = [(crate, name, source) for crate, _, name, source, _ in HOOKS + GATE_PROBES + PAIR_PROBES] + [GATE_CONTROL, SPLIT_PROBE, SPLIT_CONTROL, OUTCOMES_PROBE, OUTCOMES_HOT]
     for crate, name, source in probes:
         bins = work / "crates" / crate / "src" / "bin"
         bins.mkdir(exist_ok=True)
@@ -272,7 +308,7 @@ with tempfile.TemporaryDirectory() as tmp:
     r = check(crate, name)
     expected = [f"error[E0599]: no method named `{m}` found" for m in SPLIT_METHODS]
     errors = [line for line in r.stderr.splitlines() if line.startswith("error[")]
-    if r.returncode == 0 or len(errors) != len(expected) or not all(any(line.startswith(e) for line in errors) for e in expected):
+    if r.returncode == 0 or len(errors) != len(expected) or not all(any(line.startswith(e) for line in errors) for e in expected) or f"due to {len(expected)} previous errors" not in r.stderr:
         sys.exit(f"FAIL {SPLIT}: a CustodyWrite bound alone reaches a method that makes a signature, or the probe fails for another reason (exit {r.returncode}): expected exactly these errors: {', '.join(expected)}\n{r.stderr}")
     print(f"{SPLIT}: prepare, bump, cancel, sign and sign_reserving through a CustodyWrite bound alone: exit {r.returncode}, {', '.join(expected)}")
     crate, name, _ = SPLIT_CONTROL
@@ -280,6 +316,17 @@ with tempfile.TemporaryDirectory() as tmp:
     if r.returncode != 0:
         sys.exit(f"FAIL control: prepare, bump, cancel, sign, sign_reserving and broadcast must build through a CustodySign bound (exit {r.returncode})\n{r.stderr}")
     print("control: prepare, bump, cancel, sign, sign_reserving and broadcast build through a CustodySign bound, exit 0")
+    crate, name, _ = OUTCOMES_PROBE
+    r = check(crate, name)
+    if r.returncode != 0:
+        sys.exit(f"FAIL {OUTCOMES}: a service over a backend known only to implement CustodyWrite must be built, renewed and run by pass_outcomes (exit {r.returncode})\n{r.stderr}")
+    print(f"{OUTCOMES}: Service::new, fee_cap, renew and pass_outcomes over a CustodyWrite bound alone: exit 0")
+    crate, name, _ = OUTCOMES_HOT
+    r = check(crate, name)
+    if r.returncode == 0 or not all(e in r.stderr for e in OUTCOMES_HOT_ERRORS):
+        sys.exit(f"FAIL {OUTCOMES}: the hot pass runs over a backend known only to implement CustodyWrite, or the probe fails for another reason (exit {r.returncode}): expected errors: {', '.join(OUTCOMES_HOT_ERRORS)}\n{r.stderr}")
+    print(f"{OUTCOMES}: pass over the same CustodyWrite bound alone: exit {r.returncode}, {', '.join(OUTCOMES_HOT_ERRORS)}")
 print(f"PASS {GATE}: the manual node broadcasts only gated bytes, and only the gate makes them")
 print(f"PASS {PAIR}: the gate takes only a prepared record, which only Gate::prepared makes, and gated bytes are never copied")
 print(f"PASS {SPLIT}: a method that makes a signature needs CustodySign; CustodyWrite alone reaches none")
+print(f"PASS {OUTCOMES}: the outcome pass runs over a backend without signing, and only the hot pass needs CustodySign")
