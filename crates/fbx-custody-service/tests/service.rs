@@ -17,7 +17,8 @@ use common::{
 };
 use fbx_custody_service::{
     AssetLimits, Clock, Epoch, Exchange, Gate, Generation, HELD_LINE_EVERY, Held, Holder, Journal,
-    JournalRail, Lease, MarketLimits, Position, Renewal, SystemClock, TICK, TestClock, Verdict,
+    JournalRail, Lease, MarketLimits, NotHeld, Position, Renewal, SystemClock, TICK, TestClock,
+    Verdict,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
@@ -1042,6 +1043,225 @@ fn the_lease_reads_its_clock_under_its_lock() {
         format!("{lease:?}").contains("poisoned: true")
     });
     assert_eq!(locked, [true; 3], "holding, left and bound");
+}
+
+/// An exchange, and leases of it on clocks of their own, each answer waiting for the test.
+async fn epochs() -> (Pki, Server, Epochs) {
+    let pki = Pki::new();
+    let server = Server::start(&pki).await;
+    journal_of(&pki, &server).await;
+    let rewriter = Rewriter::start(&pki, server.custody_port).await;
+    let (came, coming) = tokio::sync::mpsc::unbounded_channel::<Answer>();
+    rewriter.rewrite("/internal/v1/lease", move |answer| {
+        let (back, sent_on) = std::sync::mpsc::channel();
+        if came.send((answer.clone(), back)).is_ok() {
+            *answer = tokio::task::block_in_place(|| sent_on.recv()).unwrap_or_default();
+        }
+    });
+    let (holder, clock) = (Holder::random(), TestClock::default());
+    let on = Epochs {
+        client: pki.client_of(rewriter.port),
+        coming,
+        holder,
+        clock: clock.clone(),
+        lease: Lease::new(holder, clock),
+        wrong: Vec::new(),
+    };
+    (pki, server, on)
+}
+
+impl Epochs {
+    /// A take by a clone, and its answer, held.
+    async fn taking(&mut self) -> (tokio::task::JoinHandle<Result<Epoch, NotHeld>>, Answer) {
+        let (mut lease, client) = (self.lease.clone(), self.client.clone());
+        let taking = tokio::spawn(async move { lease.take(&client).await });
+        (taking, self.coming.recv().await.expect("an answer"))
+    }
+
+    /// Notes `case` as wrong unless a take answered after a clone took `epoch` gave no epoch and
+    /// left the clone's in place.
+    fn kept(&mut self, case: &str, epoch: &Epoch, late: &Result<Epoch, NotHeld>) {
+        let held = self.lease.holds(epoch);
+        if *late != Err(NotHeld::Superseded) || !held {
+            self.wrong.push(format!(
+                "{case}: the late take: {late:?}; {epoch:?} still held: {held}"
+            ));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_epoch_has_one_owner() {
+    let (_pki, _server, mut on) = epochs().await;
+    let epoch = on.first().await;
+    let mut other = on.lease.clone();
+    let asked = tokio::select! {
+        biased;
+        taken = other.take(&on.client) => format!("{taken:?}"),
+        _ = on.coming.recv() => "a request was sent".to_owned(),
+    };
+    if asked != "Err(AlreadyHeld)" || !on.lease.holds(&epoch) {
+        on.wrong.push(format!("a take of a live lease: {asked}"));
+    }
+
+    on.clock.advance(LEASE);
+    let again = on.take().await;
+    assert!(
+        again != epoch && !on.lease.holds(&epoch) && on.lease.holds(&again),
+        "control: a lapsed lease taken again is a new epoch: {epoch:?}, {again:?}"
+    );
+
+    on.lease.drop_lease();
+    let (first, (first_answer, first_back)) = on.taking().await;
+    let (second, (second_answer, second_back)) = on.taking().await;
+    first_back.send(first_answer).expect("the answer goes on");
+    let first = first.await.expect("the first take").expect("taken");
+    second_back.send(second_answer).expect("the answer goes on");
+    let second = second.await.expect("the second take");
+    on.kept("two takes on their way", &first, &second);
+
+    on.lease.drop_lease();
+    let (late, (answer, back)) = on.taking().await;
+    on.lease.drop_lease();
+    let retaken = on.take().await;
+    back.send(answer).expect("the answer goes on");
+    let late = late.await.expect("the late take");
+    on.kept("dropped and taken again meanwhile", &retaken, &late);
+    assert!(on.wrong.is_empty(), "{}", on.wrong.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_epoch_of_another_lease_is_refused() {
+    let (_pki, _server, mut on) = epochs().await;
+    let (one, two) = (on.first().await, on.first().await);
+    assert_eq!(one.token(), two.token(), "one holder keeps its token");
+    on.over("the first lease's epoch on the second", &one, &[0, 30])
+        .await;
+    assert!(on.wrong.is_empty(), "{}", on.wrong.join("\n"));
+    assert!(on.lease.holds(&two), "control: its own epoch is held");
+    assert_ne!(one, two, "epochs of two leases are never equal");
+}
+
+/// A clock standing at zero until it breaks; its reading then fails, so that a lock held at that
+/// moment stays marked poisoned.
+#[derive(Debug, Clone, Default)]
+struct Breaks(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Breaks {
+    fn set(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Clock for Breaks {
+    fn now(&self) -> Duration {
+        let broken = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(!broken, "the clock is read");
+        Duration::ZERO
+    }
+
+    fn until(&self, _at: Duration) -> impl Future<Output = ()> + Send + use<> {
+        std::future::pending()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_epoch_reads_its_clock_under_the_lock() {
+    let (_pki, _server, mut on) = epochs().await;
+    let mut outside = Vec::new();
+    for (call, answered) in [
+        ("take", false),
+        ("take", true),
+        ("holds", false),
+        ("renew_epoch", false),
+        ("renew_epoch", true),
+    ] {
+        let clock = Breaks::default();
+        let lease = Lease::new(on.holder, clock.clone());
+        let (mut caller, client) = (lease.clone(), on.client.clone());
+        let epoch = if call == "take" {
+            None
+        } else {
+            Some(on.passed(caller.take(&client)).await.expect("taken"))
+        };
+        if !answered {
+            clock.set();
+        }
+        let ended = tokio::spawn(async move {
+            match epoch {
+                None => caller.take(&client).await.is_ok(),
+                Some(epoch) if call == "holds" => caller.holds(&epoch),
+                Some(epoch) => caller.renew_epoch(&client, &epoch).await.is_ok(),
+            }
+        });
+        if answered {
+            let (answer, back) = on.coming.recv().await.expect("an answer");
+            clock.set();
+            back.send(answer).expect("the answer goes on");
+        }
+        let failed = ended.await.is_err();
+        if !failed || !format!("{lease:?}").contains("poisoned: true") {
+            outside.push(format!("{call}, answered: {answered}, read: {failed}"));
+        }
+    }
+    assert!(
+        outside.is_empty(),
+        "the clock is read outside the lease's lock: {outside:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocked_output_does_not_stop_a_drop_or_a_check() {
+    let (_pki, _server, mut on) = epochs().await;
+    for timer in [false, true] {
+        let epoch = on.first().await;
+        let renewal = Renewal::Taken {
+            token: epoch.token(),
+            new: true,
+        };
+        let (lease, mut pass, client) = (on.lease.clone(), on.lease.clone(), on.client.clone());
+        if timer {
+            lease.say(&renewal, |_line| ());
+            for _ in 0..2 {
+                on.clock.advance(Duration::from_secs(25));
+                on.passed(pass.renew_epoch(&client, &epoch))
+                    .await
+                    .expect("renewed");
+            }
+        }
+        let (writing, written) = std::sync::mpsc::channel();
+        let (unblock, blocked) = std::sync::mpsc::channel::<()>();
+        let out = move |line| {
+            writing.send(line).expect("the test waits for the line");
+            let _ended = blocked.recv();
+        };
+        let output = std::thread::spawn(move || {
+            if timer {
+                lease.say_held(out);
+            } else {
+                lease.say(&renewal, out);
+            }
+        });
+        assert_eq!(written.recv(), Ok("lease held"));
+        let blocked_now = format!("{pass:?}");
+        if blocked_now.contains("state: Mutex { data: <locked>") {
+            on.wrong.push(format!(
+                "timer {timer}: the lease's lock is held while its line is written"
+            ));
+        } else {
+            let held = pass.holds(&epoch);
+            pass.drop_lease();
+            if !held || pass.holds(&epoch) || !blocked_now.contains("lines: Mutex { data: <locked>")
+            {
+                on.wrong.push(format!(
+                    "timer {timer}: held before the drop: {held}; {blocked_now}; after: {pass:?}"
+                ));
+            }
+        }
+        drop(unblock);
+        output.join().expect("the line is written");
+    }
+    assert!(on.wrong.is_empty(), "{}", on.wrong.join("\n"));
 }
 
 #[tokio::test]

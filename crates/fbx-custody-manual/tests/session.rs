@@ -2296,6 +2296,22 @@ async fn a_lease_taken_again_under_the_same_token_ends_the_session() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_session_does_not_share_a_lease_already_held() {
+    let world = World::new().await;
+    let clock = TestClock::default();
+    let lease = Lease::new(world.holder, clock.clone());
+    let epoch = lease.clone().take(&world.client()).await.expect("taken");
+    let release = Release::After(Duration::ZERO);
+    let owner = Owner::new(&world.chain, &clock, release, How::Forbidden).await;
+    let session = world.session(world.client(), lease.clone(), owner).await;
+    assert_eq!(
+        session.withdraw(world.id + 1).await,
+        Ended::Refused("lease: this lease is already held here".to_owned())
+    );
+    assert!(lease.holds(&epoch), "the holder's epoch is as it was");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn does_not_ask_the_device_when_the_rail_is_paused_after_the_authorization() {
     let world = World::new().await;
     let clock = TestClock::default();
