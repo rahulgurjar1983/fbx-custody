@@ -554,9 +554,9 @@ impl BitcoinNode {
     }
 
     /// As [`BitcoinNode::connect_pilot`], with a shorter unlock timeout, for tests only (the
-    /// `test-util` and `hot-wallet` features): the `walletpassphrase` timeout and the hold after a failed opening
-    /// both become `unlock_seconds`, from 1 to [`UNLOCK_SECONDS`], and never shorter than
-    /// [`UNLOCK_SECONDS`] on a mainnet journal.
+    /// `test-util` and `hot-wallet` features): the `walletpassphrase` timeout and the hold after a
+    /// failed opening both become `unlock_seconds`, from 1 to [`UNLOCK_SECONDS`], and never
+    /// shorter than [`UNLOCK_SECONDS`] on a mainnet journal.
     ///
     /// # Errors
     ///
