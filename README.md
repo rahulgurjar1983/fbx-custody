@@ -193,6 +193,25 @@ no `Gated`.
   && eval "$(check/exchange.sh)"` and `cargo test -p fbx-custody-manual --locked --test session
   checked_bytes_of_another_attempt_are_never_posted_for_this_one`: `PASS`.
 
+## A keyless node build (spec 6 slice S6a part 1a)
+
+`fbx-custody-node` has a feature `hot-wallet`, off by default, which `test-util` does not turn
+on. Only with it does the crate have `BitcoinNode::connect`, `connect_pilot`,
+`connect_pilot_with_unlock`, `Passphrase` and the wallet's unlock and its supervision. Without it
+the crate has no constructor; planning, the verifier, restore, relay and reads stay. The service
+(its feature `hot-wallet`, which its binary needs and the `Dockerfile` selects), the drill and the
+test fixtures opt in, so they behave as before. Signing gets its fence in part 1b.
+
+This part fences no binary yet. The service library still selects the node's `hot-wallet`
+without condition, so every service and manual build has the hot wallet until part 2a removes
+that selection. A build of the whole workspace, or of the service package without `--bin`
+and without the feature, now builds no service binary.
+
+- Verify: `python3 check/test_hooks.py`: `PASS a_keyless_node_has_no_wallet_opener` (each probe
+  builds the node alone with `--no-default-features`: exactly four errors with no feature and with
+  `test-util`, and four inside the crate; the same programs build with `hot-wallet`; the keyless
+  control builds; `cargo tree` shows `test-util` without `hot-wallet`).
+
 ## The token's own decode (spec 6 slice S5c part 2e-2b)
 
 `JournaledAttempt::restored` takes the backend, as `&dyn Restore`, not decoded bytes. It hands the
@@ -200,8 +219,9 @@ backend its own withdrawal and row, so a `Signed` copied from the row's public f
 `Restored`. Every `CustodyWrite` backend is a `Restore`; the manual session hands its node. The
 check is only as true as the backend: with `BitcoinNode`, six of the eight compared fields are
 echoed from the row, and only the txid and the client can refuse. The `Exchange` client's HTTP
-client and base URL cannot be assigned in the crate. The manual session refuses a row whose txid is
-not its bytes before any `prepared` call. The service's lib unit binary must run in CI.
+client and base URL cannot be assigned outside the `provenance` module. The manual session refuses
+a row whose txid is not its bytes before any `prepared` call. The service's lib unit binary must
+run in CI.
 
 - Verify: `python3 check/test_hooks.py`: `PASS
   a_raw_restore_or_a_hand_built_attempt_is_no_journal_provenance` (the copied row fails with exactly
