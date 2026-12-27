@@ -465,8 +465,12 @@ fn main() {
     let _probe = forged;
 }
 """,
-        ["error[E0451]"] * 2,
-        ["of struct `JournaledAttempt` are private", "of struct `Restored` are private"],
+        ["error[E0451]"] * 2 + ["error"] * 2,
+        [
+            "of struct `JournaledAttempt` are private",
+            "of struct `Restored` are private",
+            "error: type `fbx_custody_service::provenance::Link` is private",
+        ],
     ),
     (
         SEALED,
@@ -667,7 +671,7 @@ with tempfile.TemporaryDirectory() as tmp:
         sys.exit(f"FAIL {CHECKED} and {PLAN}: {'; '.join(failed)}")
     for owner, what, name, _, codes, texts in PROVENANCE_PROBES:
         r = check("fbx-custody-manual", name)
-        got = sorted(line.split(":", 1)[0] for line in r.stderr.splitlines() if line.startswith("error["))
+        got = sorted(line.split(":", 1)[0] for line in r.stderr.splitlines() if line.startswith("error") and not line.startswith("error: could not compile"))
         due = f"due to {len(codes)} previous errors"
         if r.returncode == 0 or got != sorted(codes) or due not in r.stderr or not all(t in r.stderr for t in texts):
             failed.append(f"{owner}: {what}")
