@@ -17,6 +17,7 @@ def main() -> int:
         "version": f"{f.major_version}.{f.minor_version}.{f.patch_version}",
         "fw_vendor": f.fw_vendor,
         "initialized": f.initialized,
+        "capabilities": [c.name for c in f.capabilities],
         "protocol": ctx.protocol_version.name,
         "client": importlib.metadata.version("trezor"),
     }))

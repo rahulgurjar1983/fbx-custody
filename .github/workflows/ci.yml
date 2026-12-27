@@ -53,7 +53,8 @@ jobs:
             /home/runner/.cache/fbx-custody-ci/minio
             /home/runner/.cache/fbx/bitcoin-30.2
             /home/runner/.cache/fbx/foundry-1.9.0
-          key: fbx-custody-ci-tools-${{ env.MINIO_RELEASE }}-${{ env.MINIO_COMMIT }}-${{ env.MINIO_SHA256 }}-${{ env.GO_VERSION }}-${{ env.GO_SHA256 }}-${{ hashFiles('check/ci_tools.sh', 'check/ci-requirements.txt', 'check/bitcoind.sh', 'check/anvil.sh', 'check/exchange.sh') }}
+            /home/runner/.cache/fbx/trezor-2.13.2
+          key: fbx-custody-ci-tools-${{ env.MINIO_RELEASE }}-${{ env.MINIO_COMMIT }}-${{ env.MINIO_SHA256 }}-${{ env.GO_VERSION }}-${{ env.GO_SHA256 }}-${{ hashFiles('check/ci_tools.sh', 'check/ci-requirements.txt', 'check/bitcoind.sh', 'check/anvil.sh', 'check/exchange.sh', 'check/trezor_emulator.sh', 'check/trezor/requirements.txt') }}
       - name: uv, Python, PyYAML and shellcheck-py, pinned and hash-checked (spec 1)
         run: check/ci_tools.sh
         env:
@@ -84,7 +85,7 @@ jobs:
         run: check/docker_build_selftest.sh
       - name: the CA store matcher names a file at every standard place and none in a clean image (spec 3a-3, the image's trust, review round 2)
         run: check/ca_store_selftest.sh
-      - name: the Trezor Model T and Safe 5 emulators, fetched by their pinned SHA-256, answer model and firmware 2.13.2 through the pinned trezorlib in a container with no network (spec 6, S6e0)
+      - name: the Trezor Model T, Safe 5 and both Safe 3 emulators, fetched or restored from the cache and checked against their pinned SHA-256, answer model, firmware 2.13.2 and a Universal build through the pinned trezorlib in a container with no network (spec 6, S6e0, S6e0b)
         run: |
           set -o pipefail
           out="$(check/trezor_emulator.sh)"
