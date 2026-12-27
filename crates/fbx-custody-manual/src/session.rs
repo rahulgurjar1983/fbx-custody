@@ -20,8 +20,9 @@ use fbx_custody_api::{
 };
 use fbx_custody_node::{BitcoinNode, CheckedSigned, Planned};
 use fbx_custody_service::{
-    Attempt, CallError, Clock, Exchange, FIRST_CALL_BOUND, Fenced, Gate, Gated, Learned, Lease,
-    Prepared, RailState, Renewal, Verdict, VerifiedRun, Watch, Withdrawal, WithdrawalState,
+    Attempt, CallError, Clock, Exchange, FIRST_CALL_BOUND, Fenced, Gate, Gated, JournaledAttempt,
+    Learned, Lease, Prepared, RailState, Renewal, Restored, Verdict, VerifiedRun, Watch,
+    Withdrawal, WithdrawalState,
 };
 use tokio::sync::watch;
 
@@ -465,6 +466,21 @@ where
         })
     }
 
+    /// The journal's bytes of `journaled` as the node restores them, only when they are its row's
+    /// in every field the row names, from the session's exchange client.
+    fn restored(&self, journaled: &JournaledAttempt) -> Result<Restored, Ended> {
+        let id = journaled.withdrawal();
+        let decoded = self.journaled(journaled, id)?;
+        journaled
+            .restored(&self.session.exchange, decoded)
+            .ok_or_else(|| {
+                Ended::Refused(format!(
+                    "withdrawal {id}: the journal's attempt {} is not its row's bytes",
+                    journaled.attempt
+                ))
+            })
+    }
+
     /// The rail's state, read now while the lease holds: a paused or closing rail is refused,
     /// saying what stands at this stage (`standing`).
     async fn rail_open(&mut self, standing: &str) -> Result<(), Ended> {
@@ -692,21 +708,27 @@ where
 
     /// Gates 8 and 9 for an attempt an earlier holder prepared: its position is learned by
     /// posting the journal's bytes again, which the writer answers with the existing record.
-    async fn resume(&mut self, id: u64, attempt: &Attempt) -> Result<Ended, Ended> {
+    async fn resume(&mut self, id: u64, attempt: &JournaledAttempt) -> Result<Ended, Ended> {
         if attempt.kind != AttemptKind::Send || attempt.network_fee > self.session.fee_cap {
             return Err(Ended::Refused(format!(
                 "withdrawal {id}: the journaled attempt {} is not a send within the fee cap",
                 attempt.attempt
             )));
         }
-        let signed = self.journaled(attempt, id)?;
+        let restored = self.restored(attempt)?;
         let fenced = self.fenced()?;
         let posted = self
             .gate
-            .prepared(&self.session.exchange, fenced, id, &signed, self.bound())
+            .prepared(
+                &self.session.exchange,
+                fenced,
+                id,
+                restored.signed(),
+                self.bound(),
+            )
             .await
             .map_err(|e| refused("prepared", &e))?;
-        drop(signed);
+        drop(restored);
         self.broadcast(id, attempt.attempt, posted).await
     }
 
@@ -777,14 +799,14 @@ where
                 "withdrawal {id}: watch does not show the prepared attempt {number}"
             )));
         };
-        let journaled = self.journaled(&attempt, id)?;
+        let restored = self.restored(&attempt)?;
         let txid = &posted.signed().txid;
-        if journaled.txid != *txid || attempt.txid != *txid {
+        if restored.signed().txid != *txid || attempt.txid != *txid {
             return Err(Ended::Refused(format!(
                 "withdrawal {id}: the journal's attempt {number} is not the one posted"
             )));
         }
-        let read_back = posted.read_back(&journaled);
+        let read_back = posted.read_back(restored.signed());
         drop(posted);
         let Some(prepared) = read_back else {
             return Err(Ended::Refused(format!(
@@ -825,7 +847,7 @@ where
                 )));
             }
         }
-        let status = session.node.status(&journaled).await.map_err(|_e| {
+        let status = session.node.status(restored.signed()).await.map_err(|_e| {
             Ended::Refused(format!(
                 "withdrawal {id}: the node's status of attempt {number} failed"
             ))
@@ -834,13 +856,13 @@ where
             let fenced = self.fenced()?;
             session
                 .exchange
-                .sent(fenced, id, number, &journaled.txid, self.bound())
+                .sent(fenced, id, number, &restored.signed().txid, self.bound())
                 .await
                 .map_err(|e| refused("sent", &e))?;
         }
         Ok(Ended::Broadcast {
             attempt: number,
-            txid: journaled.txid,
+            txid: restored.signed().txid.clone(),
         })
     }
 }

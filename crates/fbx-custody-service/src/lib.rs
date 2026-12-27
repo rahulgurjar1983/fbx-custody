@@ -13,6 +13,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub mod pass;
+/// Journal provenance (spec 6 slice S5c part 2d): the attempts `watch` and `withdrawals` decode,
+/// and the restored bytes only they make.
+mod provenance;
+
+use provenance::Link;
+pub use provenance::{JournaledAttempt, Restored};
 
 use fbx_custody_api::{
     AccountId, Address, Amount, AttemptKind, BlockRef, Broadcast, Deposit, Outpoint, Pending,
@@ -774,10 +780,14 @@ impl fmt::Display for Holder {
 
 /// The mutual-TLS client of the exchange's custody listener (spec 1o section 3). It trusts only
 /// the settings' roots for that URL and sends the one client certificate.
+///
+/// Each [`Exchange::connect`] makes one client, and its clones are the same client: an attempt its
+/// `watch` or `withdrawals` decodes restores through it alone ([`JournaledAttempt::restored`]).
 #[derive(Debug, Clone)]
 pub struct Exchange {
     http: reqwest::Client,
     base: reqwest::Url,
+    link: Link,
 }
 
 impl Exchange {
@@ -828,6 +838,7 @@ impl Exchange {
         Ok(Self {
             http,
             base: base.clone(),
+            link: Link::fresh(),
         })
     }
 
@@ -1185,8 +1196,8 @@ pub struct Watched {
     pub id: u64,
     /// Its state.
     pub state: WithdrawalState,
-    /// Its journaled attempts.
-    pub attempts: Vec<Attempt>,
+    /// Its journaled attempts, as `watch` decoded them.
+    pub attempts: Vec<JournaledAttempt>,
     /// Its completions and paid-twice records.
     pub outcomes: Vec<Outcome>,
     /// Its failures.
@@ -1439,7 +1450,7 @@ pub struct Watch {
 impl Watch {
     /// The journaled attempt `attempt` of withdrawal `id`.
     #[must_use]
-    pub fn attempt(&self, id: u64, attempt: u32) -> Option<&Attempt> {
+    pub fn attempt(&self, id: u64, attempt: u32) -> Option<&JournaledAttempt> {
         self.withdrawals
             .iter()
             .find(|w| w.id == id)
@@ -1460,8 +1471,8 @@ pub struct Withdrawal {
     pub state: WithdrawalState,
     /// Whether the writer takes a new attempt's `prepared` now.
     pub may_prepare: bool,
-    /// Its journaled attempts.
-    pub attempts: Vec<Attempt>,
+    /// Its journaled attempts, as `withdrawals` decoded them.
+    pub attempts: Vec<JournaledAttempt>,
 }
 
 #[derive(Deserialize)]
@@ -1646,28 +1657,6 @@ const fn kind_name(kind: AttemptKind) -> &'static str {
     }
 }
 
-fn attempts(bodies: Vec<AttemptBody>) -> Result<Vec<Attempt>, CallError> {
-    bodies
-        .into_iter()
-        .map(|a| {
-            Ok(Attempt {
-                attempt: a.attempt,
-                kind: kind_of(&a.kind)?,
-                network_fee: sats("network_fee", &a.network_fee)?,
-                tx: a.tx,
-                txid: a.txid,
-                change: a.change,
-                sent: a.sent,
-                broadcasts: a
-                    .broadcasts
-                    .iter()
-                    .map(|b| Recorded::parse(&b.result))
-                    .collect::<Result<_, _>>()?,
-            })
-        })
-        .collect()
-}
-
 /// The most characters of an exchange's reason that a page, a log line or a report shows.
 const REASON_LONGEST: usize = 120;
 
@@ -1816,14 +1805,26 @@ impl Exchange {
     /// # Errors
     /// As [`Exchange::address_requests`].
     pub async fn watch(&self, rail: &str, bound: Duration) -> Result<Watch, CallError> {
-        Self::watch_from(self.read_rail("/internal/v1/watch", rail, bound).await?)
+        Self::watch_on(
+            self.link,
+            self.read_rail("/internal/v1/watch", rail, bound).await?,
+        )
     }
 
-    /// The [`Watch`] an answer to `watch` decodes to.
+    /// As [`Exchange::watch_on`], for a client no exchange is.
     ///
     /// # Errors
     /// The answer is not one `watch` gives.
+    #[cfg(test)]
     pub(crate) fn watch_from(body: serde_json::Value) -> Result<Watch, CallError> {
+        Self::watch_on(Link::fresh(), body)
+    }
+
+    /// The [`Watch`] an answer to `watch` decodes to, as the client `link` read it.
+    ///
+    /// # Errors
+    /// The answer is not one `watch` gives.
+    fn watch_on(link: Link, body: serde_json::Value) -> Result<Watch, CallError> {
         let body: WatchBody = decode(body)?;
         let pilot_rules = body.withdrawals.iter().any(|w| w.authorizations.is_some());
         Ok(Watch {
@@ -1853,7 +1854,7 @@ impl Exchange {
                         state: WithdrawalState::parse(&w.state),
                         pays,
                         authorized,
-                        attempts: attempts(w.attempts)?,
+                        attempts: provenance::rows(link, w.id, w.attempts)?,
                         outcomes: w
                             .outcomes
                             .into_iter()
@@ -1943,7 +1944,7 @@ impl Exchange {
                     to: Address::new(w.to),
                     state: WithdrawalState::parse(&w.state),
                     may_prepare: w.may_prepare,
-                    attempts: attempts(w.attempts)?,
+                    attempts: provenance::rows(self.link, w.id, w.attempts)?,
                 })
             })
             .collect()
@@ -3022,7 +3023,8 @@ impl Gate {
 mod tests {
     use fbx_custody_api::{Amount, AttemptKind, Signed};
 
-    use super::{Gate, Generation, Position, Prepared};
+    use super::provenance::Link;
+    use super::{Exchange, Gate, Generation, Position, Prepared};
 
     fn bytes(withdrawal: &str, attempt: u32, tx: &str) -> Signed {
         Signed {
@@ -3067,6 +3069,68 @@ mod tests {
         assert!(
             posted.read_back(&bytes("13", 1, "journaled")).is_none(),
             "the same attempt number of another withdrawal is another record"
+        );
+    }
+
+    #[test]
+    fn only_bytes_that_decode_as_their_journal_row_are_restored() {
+        let link = Link::fresh();
+        let watch = Exchange::watch_on(
+            link,
+            serde_json::json!({
+                "dispositions": [],
+                "withdrawals": [{
+                    "id": 12,
+                    "state": "sending",
+                    "attempts": [{
+                        "attempt": 1,
+                        "kind": "send",
+                        "tx": "journaled",
+                        "txid": "journaled id",
+                        "network_fee": "1000",
+                        "change": 1,
+                        "sent": false,
+                        "broadcasts": []
+                    }],
+                    "outcomes": [],
+                    "failures": []
+                }]
+            }),
+        )
+        .expect("the row decodes");
+        let journaled = watch.attempt(12, 1).expect("the journal's attempt");
+        assert_eq!(journaled.withdrawal(), 12, "the enclosing withdrawal");
+        assert_eq!(journaled.row().txid, "journaled id", "the row as decoded");
+        let row = || bytes("12", 1, "journaled");
+        let restored = journaled
+            .restored_on(link, row())
+            .expect("the row's own bytes are restored");
+        assert_eq!(restored.signed(), &row(), "the decoded bytes, unchanged");
+        let changed = |change: fn(&mut Signed)| {
+            let mut decoded = row();
+            change(&mut decoded);
+            decoded
+        };
+        for (what, decoded) in [
+            ("another txid", changed(|s| s.txid = "other id".to_owned())),
+            ("other bytes", changed(|s| s.tx = "other".to_owned())),
+            ("another attempt number", changed(|s| s.attempt = 2)),
+            (
+                "another withdrawal",
+                changed(|s| s.withdrawal = "13".to_owned()),
+            ),
+            ("another kind", changed(|s| s.kind = AttemptKind::Bump)),
+            ("another fee", changed(|s| s.fee = Amount::from(999_u64))),
+            ("another change", changed(|s| s.change = None)),
+        ] {
+            assert!(
+                journaled.restored_on(link, decoded).is_none(),
+                "{what} than the row's is not restored"
+            );
+        }
+        assert!(
+            journaled.restored_on(Link::fresh(), row()).is_none(),
+            "a row read through another exchange client restores nothing"
         );
     }
 }
