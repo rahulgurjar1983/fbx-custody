@@ -2942,6 +2942,63 @@ async fn a_lost_prepared_race_broadcasts_the_journaled_bytes() {
     assert_eq!(user.btc().await, (FUNDS - AMOUNT).to_string());
 }
 
+#[tokio::test]
+async fn a_journal_row_whose_txid_is_not_its_bytes_is_never_broadcast() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let (id, _, _user, attempt) = prepared_and_stopped(&world, holder, 1).await;
+    let tx = attempt["tx"].as_str().expect("bytes").to_owned();
+    let txid = attempt["txid"].as_str().expect("a txid").to_owned();
+    let rewriter = Rewriter::start(&world.pki, world.server.custody_port).await;
+    let patch = move |body: &mut Value| {
+        for withdrawal in body["withdrawals"].as_array_mut().into_iter().flatten() {
+            if withdrawal["id"] == id {
+                for attempt in withdrawal["attempts"].as_array_mut().into_iter().flatten() {
+                    attempt["txid"] = json!("00".repeat(32));
+                }
+            }
+        }
+    };
+    rewriter.rewrite("/internal/v1/withdrawals", patch);
+    rewriter.rewrite("/internal/v1/watch", patch);
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let backend = BitcoinNode::connect(world.chain.rpc_at(&node.url, &world.chain.wallet_name))
+        .await
+        .expect("the backend connects through the proxy");
+    let mut next = World::custodian(world.pki.client_of(rewriter.port), holder, backend);
+    let refusal = format!("withdrawal {id}: the journal's attempt 1 is not its row's bytes");
+    let mut reports = Vec::new();
+    for _ in 0..PASSES {
+        reports.extend(next.tick().await);
+        if broadcasts_of(&node, &tx) > 0
+            || pages(&reports).iter().any(|p| p.detail.contains(&refusal))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    reports.extend(ticks(&mut next, 3).await);
+    assert_eq!(
+        broadcasts_of(&node, &tx),
+        0,
+        "bytes whose journal row names another txid are never broadcast: {reports:?}"
+    );
+    assert!(
+        !world.chain.mempool().contains(&txid),
+        "nothing reaches the network"
+    );
+    assert!(
+        results(&world.attempts(id).await[0]).is_empty(),
+        "no broadcast result is journaled"
+    );
+    assert!(
+        pages(&reports)
+            .iter()
+            .any(|p| p.cause == "exchange" && p.detail.contains(&refusal)),
+        "the pass pages the refusal: {reports:?}"
+    );
+}
+
 /// Two attempts of one withdrawal, both final, as [`a_second_final_attempt_is_paid_twice`]
 /// makes them, the service through `node` having completed one again after the reorganisation
 /// and written no paid twice yet. Gives the withdrawal, its destination, the block that holds
