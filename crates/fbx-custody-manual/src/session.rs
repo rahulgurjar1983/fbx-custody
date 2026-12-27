@@ -470,7 +470,8 @@ where
     /// in every field the row names, from the session's exchange client.
     fn restored(&self, journaled: &JournaledAttempt) -> Result<Restored, Ended> {
         let id = journaled.withdrawal();
-        let decoded = self.journaled(journaled, id)?;
+        let mut decoded = self.journaled(journaled, id)?;
+        decoded.txid.clone_from(&journaled.txid);
         journaled
             .restored(&self.session.exchange, decoded)
             .ok_or_else(|| {
