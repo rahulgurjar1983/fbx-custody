@@ -75,21 +75,22 @@ handed straight to the node's broadcast, they do not build. The service's pass b
 the same gate, and the test service still signs, bumps and rebroadcasts the journal's bytes.
 
 - Verify: `python3 check/test_hooks.py`: `PASS restored_bytes_cannot_skip_the_manual_broadcast_gate`
-  (its two probes fail to build with E0308 and E0451, and its control builds). Then
+  (its two probes fail to build with exactly one E0308 and exactly one E0451, and its control
+  builds). Then
   `eval "$(check/bitcoind.sh)" && eval "$(check/exchange.sh)"` and `cargo test -p
   fbx-custody-service --locked --test withdrawals the_test_pilot_still_signs_bumps_and_rebroadcasts`:
   `PASS`.
 
 ## The prepared record and its bytes (spec 6 slice S5c part 2)
 
-A `prepared` record's position and the bytes of its attempt are one `Prepared`. Only
-`Gate::prepared` makes one, from the bytes it posts and the position the writer answers, and
-`Gate::gated` takes nothing else. The journal's bytes of the same withdrawal and attempt, read
-back, may take the posted bytes' place; another attempt's may not. `Gated` has no `Clone` and no
-constructor but the gate.
+A `prepared` record's position and the journal's bytes of its attempt are one `Prepared`. Only
+`Posted::read_back` makes one (since part 2e-1), from the position the writer answered and
+`Restored` bytes of the same attempt, and `Gate::gated` takes nothing else. Another attempt's bytes
+may not take that place. `Gated` has no `Clone` and no constructor but the gate.
 
 - Verify: `python3 check/test_hooks.py`: `PASS a_prepared_record_gates_only_its_own_attempts_bytes`
-  (its three probes fail to build with E0308, E0451 and E0277). Then `cargo test -p
+  (its three probes fail to build with exactly one E0308; one E0451 and one private-type error;
+  one E0277, one E0308 and two E0599). Then `cargo test -p
   fbx-custody-service --locked --lib a_prepared_record_takes_back_only_its_own_attempts_bytes`:
   `1 passed`.
 
@@ -127,9 +128,9 @@ coins before the verifier checks a device's answer against it. The manual sessio
 checked bytes as before.
 
 - Verify: `python3 check/test_hooks.py`: `PASS only_the_verifier_makes_checked_device_bytes` (its
-  two probes fail to build with E0451 and four texts, and its control builds) and `PASS
-  a_verified_plan_cannot_be_changed_by_hand` (its probe fails with seven E0616 errors and no
-  other, and its control builds). Then `eval "$(check/bitcoind.sh)" && eval
+  two probes fail to build with exactly one E0451; one E0277, one E0308 and two E0599, and its
+  control builds) and `PASS a_verified_plan_cannot_be_changed_by_hand` (its probe fails with
+  nine E0616 errors, `scripts` and `values` among them, and no other, and its control builds). Then `eval "$(check/bitcoind.sh)" && eval
   "$(check/exchange.sh)"` and `cargo test -p fbx-custody-manual --locked --test session`: `PASS`.
 
 ## Journal provenance (spec 6 slice S5c part 2d)
@@ -179,11 +180,15 @@ another attempt are refused with `CallError::Unsent`, and nothing is sent: the m
 refuses checked bytes of the next attempt and posts nothing. The client and its link, the `watch`
 and `withdrawals` decoders, the raw serializer and the gate types live in a private module. The
 service's own pass cannot make `Gated`, change a `Posted` or `Prepared`, read the link or name a
-decoder, and it posts its own bytes through one crate-private route.
+decoder. Its only route to a `Posted` is the crate-private `Gate::hot_prepared`. The
+crate-private `Exchange::write` can still send any JSON to any path, `prepared` among them, with
+neither check: code in the crate can post bytes it chose, though they give it no `Posted` and so
+no `Gated`.
 
 - Verify: `python3 check/test_hooks.py`: `PASS
   the_pass_cannot_make_gate_types_or_journal_provenance_or_call_the_raw_post` (its three in-crate
-  probes fail with exactly one E0451; three E0616 and three E0624; two E0603 and one E0624; its control builds).
+  probes fail with exactly one E0451; five E0616 and three E0624; two E0603 and one E0624; its
+  control builds).
   Then `cargo test -p fbx-custody-service --locked --lib`: `PASS`, and `eval "$(check/bitcoind.sh)"
   && eval "$(check/exchange.sh)"` and `cargo test -p fbx-custody-manual --locked --test session
   checked_bytes_of_another_attempt_are_never_posted_for_this_one`: `PASS`.
@@ -220,6 +225,24 @@ none behaves differently.
   with `--no-default-features`, with no feature and with `test-util`: exactly two errors, the
   unsatisfied `CustodySign` bound and no `sign_planned`; inside the crate exactly three, no
   `signing`, `plain` or `sign_psbt`; the same programs build with `test-util,hot-wallet`).
+
+## The token's own decode (spec 6 slice S5c part 2e-2b)
+
+`JournaledAttempt::restored` takes the backend, as `&dyn Restore`, not decoded bytes. It hands the
+backend its own withdrawal and row, so a `Signed` copied from the row's public fields makes no
+`Restored`. Every `CustodyWrite` backend is a `Restore`; the manual session hands its node. The
+check is only as true as the backend: with `BitcoinNode`, six of the eight compared fields are
+echoed from the row, and only the txid and the client can refuse. The `Exchange` client's HTTP
+client and base URL cannot be assigned outside the `provenance` module. The manual session refuses
+a row whose txid is not its bytes before any `prepared` call. The service's lib unit binary must
+run in CI.
+
+- Verify: `python3 check/test_hooks.py`: `PASS
+  a_raw_restore_or_a_hand_built_attempt_is_no_journal_provenance` (the copied row fails with exactly
+  one E0308) and `PASS the_pass_cannot_make_gate_types_or_journal_provenance_or_call_the_raw_post`.
+  Then `eval "$(check/bitcoind.sh)" && eval "$(check/exchange.sh)"` and `cargo test -p
+  fbx-custody-manual --locked --test session
+  the_session_never_posts_a_journal_row_whose_txid_is_not_its_bytes`: `PASS`.
 
 ## The node backend (specs 3a-1, 3a-2 and 3a-3 slice 5)
 

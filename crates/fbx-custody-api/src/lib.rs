@@ -688,6 +688,13 @@ pub trait CustodyWrite: Custody {
 /// The signing half of a rail's custody backend: the only methods that make a signature. A
 /// backend that implements [`CustodyWrite`] alone plans, restores, checks and broadcasts, and
 /// signs nothing.
+///
+/// Each [`Signed`] a method here answers echoes what it was asked to sign: `Signed.withdrawal`
+/// and `Signed.attempt` are the [`Terms`]' `withdrawal` and `attempt` for `sign` and
+/// `sign_reserving`, `prepare`'s `withdrawal` and `attempt`, and for `bump` and `cancel` the
+/// replaced attempts' withdrawal and `next`. The hot service posts a signature only under the
+/// withdrawal and attempt of the terms it authorized and refuses bytes of another before any
+/// call, so a backend that answers otherwise has nothing posted.
 pub trait CustodySign: CustodyWrite {
     /// Builds and signs one sending attempt without broadcasting it. `live` is every coin the
     /// journal's live attempts spend; the backend's coin locks become exactly that first. An

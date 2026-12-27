@@ -1,3 +1,4 @@
+fbx_custody_service: src/lib.rs
 tests/amounts.rs
 tests/bitcoin_amounts.rs
 tests/cancel.rs

@@ -72,7 +72,7 @@ fn main() {
     let _probe = skips::<fbx_custody_node::BitcoinNode>;
 }
 """,
-        ["error[E0308]: mismatched types", "Gated`"],
+        (["error[E0308]"], ["error[E0308]: mismatched types", "Gated`"]),
     ),
     (
         "fbx-custody-manual",
@@ -88,7 +88,7 @@ fn main() {
     let _probe = forged;
 }
 """,
-        ["error[E0451]", "Gated`"],
+        (["error[E0451]"], ["error[E0451]", "Gated`"]),
     ),
 ]
 GATE_CONTROL = (
@@ -100,9 +100,9 @@ GATE_CONTROL = (
 use std::time::Duration;
 
 use fbx_custody_manual::Node;
-use fbx_custody_service::{Exchange, Fenced, Gate, JournaledAttempt, Sealed};
+use fbx_custody_service::{Exchange, Fenced, Gate, JournaledAttempt, Restore, Sealed};
 
-async fn gated<N: Node>(
+async fn gated<N: Node + Restore>(
     node: &N,
     gate: &mut Gate,
     exchange: &Exchange,
@@ -110,8 +110,7 @@ async fn gated<N: Node>(
     journaled: &JournaledAttempt,
 ) {
     let bound = Duration::from_secs(1);
-    if let Ok(decoded) = node.restore(journaled.withdrawal(), journaled.row())
-        && let Some(restored) = journaled.restored(exchange, decoded)
+    if let Ok(Some(restored)) = journaled.restored(exchange, node)
         && let Ok(posted) = gate
             .prepared(exchange, fenced, 1, 1, Sealed::Journaled(&restored), bound)
             .await
@@ -148,7 +147,7 @@ fn main() {
     let _probe = paired;
 }
 """,
-        ["error[E0308]: mismatched types", "expected `&Prepared`, found `&Learned`"],
+        (["error[E0308]"], ["error[E0308]: mismatched types", "expected `&Prepared`, found `&Learned`"]),
     ),
     (
         "fbx-custody-manual",
@@ -171,7 +170,7 @@ fn main() {
     let _probe = forged;
 }
 """,
-        ["error[E0451]", "Prepared` are private"],
+        (["error[E0451]", "error"], ["error[E0451]", "Prepared` are private", "error: type `fbx_custody_service::provenance::Link` is private"]),
     ),
     (
         "fbx-custody-manual",
@@ -193,12 +192,15 @@ fn main() {
     let _probe = made;
 }
 """,
-        [
-            "the trait bound `Gated: Clone` is not satisfied",
-            "expected `Gated`, found `Signed`",
-            "named `new` found for struct `Gated`",
-            "named `default` found for struct `Gated`",
-        ],
+        (
+            ["error[E0277]", "error[E0308]", "error[E0599]", "error[E0599]"],
+            [
+                "the trait bound `Gated: Clone` is not satisfied",
+                "expected `Gated`, found `Signed`",
+                "named `new` found for struct `Gated`",
+                "named `default` found for struct `Gated`",
+            ],
+        ),
     ),
 ]
 SPLIT = "a_custody_write_bound_alone_reaches_no_signing_method"
@@ -280,7 +282,7 @@ fn main() {
     let _probe = forged;
 }
 """,
-        ["error[E0451]: field `signed` of struct `CheckedSigned` is private"],
+        (["error[E0451]"], ["error[E0451]: field `signed` of struct `CheckedSigned` is private"]),
     ),
     (
         "fbx-custody-manual",
@@ -306,12 +308,15 @@ fn main() {
     let _probe = made;
 }
 """,
-        [
-            "the trait bound `CheckedSigned: Clone` is not satisfied",
-            "expected `CheckedSigned`, found `Signed`",
-            "named `new` found for struct `CheckedSigned`",
-            "named `default` found for struct `CheckedSigned`",
-        ],
+        (
+            ["error[E0277]", "error[E0308]", "error[E0599]", "error[E0599]"],
+            [
+                "the trait bound `CheckedSigned: Clone` is not satisfied",
+                "expected `CheckedSigned`, found `Signed`",
+                "named `new` found for struct `CheckedSigned`",
+                "named `default` found for struct `CheckedSigned`",
+            ],
+        ),
     ),
 ]
 CHECKED_CONTROL = (
@@ -350,7 +355,7 @@ fn main() {
 """,
 )
 PLAN = "a_verified_plan_cannot_be_changed_by_hand"
-PLAN_FIELDS = ["withdrawal", "attempt", "psbt", "txid", "fee", "change", "inputs"]
+PLAN_FIELDS = ["withdrawal", "attempt", "psbt", "txid", "fee", "change", "inputs", "scripts", "values"]
 PLAN_PROBE = (
     "fbx-custody-manual",
     "fbx-plan-tamper-probe",
@@ -365,6 +370,8 @@ fn tampered(planned: &mut fbx_custody_node::Planned) {
     planned.fee = 0;
     planned.change = None;
     planned.inputs = Vec::new();
+    planned.scripts = Vec::new();
+    planned.values = Vec::new();
 }
 
 fn main() {
@@ -417,7 +424,7 @@ fn raw<B: CustodyWrite>(backend: &B) -> Option<Restored> {
     Some(Restored::from(signed))
 }
 
-fn hand_built(exchange: &Exchange, signed: Signed) -> Option<Restored> {
+fn hand_built(exchange: &Exchange, signed: Signed) {
     let attempt = Attempt {
         attempt: 1,
         kind: AttemptKind::Send,
@@ -429,7 +436,7 @@ fn hand_built(exchange: &Exchange, signed: Signed) -> Option<Restored> {
         broadcasts: Vec::new(),
     };
     let _journaled = JournaledAttempt::from(attempt.clone());
-    JournaledAttempt::restored(&attempt, exchange, signed)
+    let _restored = JournaledAttempt::restored(&attempt, exchange, signed);
 }
 
 fn main() {
@@ -543,15 +550,15 @@ PROVENANCE_CONTROL = (
 
 use std::time::Duration;
 
+use fbx_custody_api::CustodyError;
 use fbx_custody_manual::Node;
-use fbx_custody_service::{Exchange, Fenced, Gate, JournaledAttempt, Restored, Sealed};
+use fbx_custody_service::{Exchange, Fenced, Gate, JournaledAttempt, Restore, Restored, Sealed};
 
-async fn restored<N: Node>(node: &N, gate: &Gate, exchange: &Exchange, fenced: Fenced) {
+async fn restored<N: Node + Restore>(node: &N, gate: &Gate, exchange: &Exchange, fenced: Fenced) {
     let bound = Duration::from_secs(1);
     if let Ok(watch) = exchange.watch("BTC/bitcoin-regtest", bound).await
         && let Some(journaled) = watch.attempt(1, 1)
-        && let Ok(decoded) = node.restore(journaled.withdrawal(), journaled.row())
-        && let Some(restored) = journaled.restored(exchange, decoded)
+        && let Ok(Some(restored)) = journaled.restored(exchange, node)
         && let Ok(posted) = gate
             .prepared(exchange, fenced, 1, 1, Sealed::Journaled(&restored), bound)
             .await
@@ -561,10 +568,9 @@ async fn restored<N: Node>(node: &N, gate: &Gate, exchange: &Exchange, fenced: F
     }
     if let Ok(listed) = exchange.withdrawals("BTC/bitcoin-regtest", bound).await
         && let Some(journaled) = listed.first().and_then(|w| w.attempts.last())
-        && let Ok(decoded) = node.restore(journaled.withdrawal(), journaled)
     {
         let _journaled: &JournaledAttempt = journaled;
-        let _restored: Option<Restored> = journaled.restored(exchange, decoded);
+        let _restored: Result<Option<Restored>, CustodyError> = journaled.restored(exchange, node);
     }
 }
 
@@ -704,6 +710,40 @@ fn main() {
         ],
     ),
 ]
+SEAL_PROBES.append(
+    (
+        PROVENANCE,
+        "a Signed copied by hand from a journaled attempt's row, handed to the token as the backend's decode",
+        "fbx-provenance-copy-probe",
+        """//! Probe: a `Signed` copied by hand from a journaled attempt's row, handed to the token as the
+//! backend's decode of the row's bytes.
+
+use fbx_custody_api::{Amount, Signed};
+use fbx_custody_service::{Exchange, JournaledAttempt};
+
+fn copied(exchange: &Exchange, journaled: &JournaledAttempt) {
+    let row = journaled.row();
+    let copy = Signed {
+        withdrawal: journaled.withdrawal().to_string(),
+        attempt: row.attempt,
+        kind: row.kind,
+        tx: row.tx.clone(),
+        txid: row.txid.clone(),
+        inputs: Vec::new(),
+        fee: Amount::from(row.network_fee),
+        change: row.change,
+    };
+    let _restored = journaled.restored(exchange, copy);
+}
+
+fn main() {
+    let _probe = copied;
+}
+""",
+        ["error[E0308]"],
+        ["expected `&dyn Restore`, found `Signed`"],
+    )
+)
 FIXTURE_POST = (
     "fbx-custody-service",
     "fbx-fixture-post-probe",
@@ -730,10 +770,11 @@ fn forged_in_the_pass(signed: fbx_custody_api::Signed) -> crate::Gated {
         ["error[E0451]: field `signed` of struct `Gated` is private"],
     ),
     (
-        "a read-back record's bytes or a posted record's attempt changed, the raw serializer called, the client's link read and the journal decoders named, in the pass",
+        "a read-back record's bytes or a posted record's attempt changed, the raw serializer called, the client's link read, its HTTP client or base URL assigned on a clone and the journal decoders named, in the pass",
         """
 /// Probe: a read-back record's bytes or a posted record's attempt changed, the raw serializer
-/// called, the client's link read and the journal decoders named, in the pass.
+/// called, the client's link read, its HTTP client or base URL assigned on a clone and the
+/// journal decoders named, in the pass.
 #[allow(dead_code, reason = "a compile probe")]
 async fn reached_from_the_pass(
     exchange: &crate::Exchange,
@@ -748,6 +789,9 @@ async fn reached_from_the_pass(
         .prepared(fenced, 1, &signed, std::time::Duration::from_secs(1))
         .await;
     let _link = exchange.link;
+    let mut moved = exchange.clone();
+    moved.base = reqwest::Url::parse("https://localhost:1").expect("a URL");
+    moved.http = reqwest::Client::new();
     let _restored_on = crate::JournaledAttempt::restored_on;
     let _decoded = crate::Exchange::watch_on;
 }
@@ -757,6 +801,8 @@ async fn reached_from_the_pass(
             "error[E0616]: field `attempt` of struct `Posted` is private",
             "error[E0624]: method `prepared` is private",
             "error[E0616]: field `link` of struct `Exchange` is private",
+            "error[E0616]: field `base` of struct `Exchange` is private",
+            "error[E0616]: field `http` of struct `Exchange` is private",
             "error[E0624]: method `restored_on` is private",
             "error[E0624]: associated function `watch_on` is private",
         ],
@@ -779,23 +825,26 @@ fn named_from_the_pass() {
     ),
 ]
 INCRATE_CONTROL = """
-/// Probe: the hot pass's one route to a post, then the public read-back and gate, in the pass.
+/// Probe: the hot pass's sealed route to a post, the backend's own decode of a journaled row,
+/// then the public read-back and gate, and the client's read accessors, in the pass.
 #[allow(dead_code, reason = "a compile probe")]
-async fn routed_from_the_pass(
+async fn routed_from_the_pass<B: fbx_custody_api::CustodyWrite>(
     gate: &mut crate::Gate,
     exchange: &crate::Exchange,
     fenced: crate::Fenced,
     signed: &fbx_custody_api::Signed,
     journaled: &crate::JournaledAttempt,
-    decoded: fbx_custody_api::Signed,
+    backend: &B,
 ) {
     let bound = std::time::Duration::from_secs(1);
     if let Ok(posted) = gate.hot_prepared(exchange, fenced, 1, 1, signed, bound).await
-        && let Some(restored) = journaled.restored(exchange, decoded)
+        && let Ok(Some(restored)) = journaled.restored(exchange, backend)
         && let Some(prepared) = posted.read_back(exchange, &restored)
     {
         let _gated = gate.gated(exchange, &prepared, bound).await;
     }
+    let _http: &reqwest::Client = exchange.http();
+    let _base: &reqwest::Url = exchange.base();
 }
 """
 KEYLESS = "a_keyless_node_has_no_wallet_opener"
@@ -1038,7 +1087,7 @@ with tempfile.TemporaryDirectory() as tmp:
     for owner, what, name, _, codes, texts in SEAL_PROBES:
         r = check("fbx-custody-manual", name)
         got = sorted(line.split(":", 1)[0] for line in r.stderr.splitlines() if line.startswith("error") and not line.startswith("error: could not compile"))
-        due = f"due to {len(codes)} previous errors"
+        due = "due to 1 previous error" if len(codes) == 1 else f"due to {len(codes)} previous errors"
         if r.returncode == 0 or got != sorted(codes) or due not in r.stderr or not all(t in r.stderr for t in texts):
             failed.append(f"{owner}: {what}")
             print(f"FAIL {owner}: {what} builds, or fails for another reason (exit {r.returncode}): expected exactly {', '.join(codes)} and the texts {', '.join(texts)}\n{r.stderr}")
@@ -1080,23 +1129,27 @@ with tempfile.TemporaryDirectory() as tmp:
         failed.append(f"{INCRATE} control")
         print(f"FAIL control: the pass must reach a post through Gate::hot_prepared, then Posted::read_back with Restored bytes and Gate::gated (exit {r.returncode})\n{r.stderr}")
     else:
-        print("control: the pass reaches a post through Gate::hot_prepared, then Posted::read_back with Restored bytes and Gate::gated, exit 0")
+        print("control: the pass reaches a post through Gate::hot_prepared, then Posted::read_back with Restored bytes its backend decoded and Gate::gated, and reads the client's HTTP client and base URL, exit 0")
     if failed:
         sys.exit(f"FAIL {POSTED}, {READBACK} and {INCRATE}: {'; '.join(failed)}")
 
-    for crate, what, name, _, errors in GATE_PROBES:
+    for crate, what, name, _, (codes, errors) in GATE_PROBES:
         r = check(crate, name)
-        if r.returncode == 0 or not all(e in r.stderr for e in errors):
-            sys.exit(f"FAIL {GATE}: {what} builds, or fails for another reason (exit {r.returncode}): expected errors: {', '.join(errors)}\n{r.stderr}")
-        print(f"{GATE}: {what}: exit {r.returncode}, {', '.join(errors)}")
+        got = sorted(line.split(":", 1)[0] for line in r.stderr.splitlines() if line.startswith("error") and not line.startswith("error: could not compile"))
+        due = "due to 1 previous error" if len(codes) == 1 else f"due to {len(codes)} previous errors"
+        if r.returncode == 0 or got != sorted(codes) or due not in r.stderr or not all(e in r.stderr for e in errors):
+            sys.exit(f"FAIL {GATE}: {what} builds, or fails for another reason (exit {r.returncode}): expected exactly {', '.join(codes)} and the texts {', '.join(errors)}\n{r.stderr}")
+        print(f"{GATE}: {what}: exit {r.returncode}, exactly {', '.join(codes)}: {', '.join(errors)}")
     failed = []
-    for crate, what, name, _, errors in PAIR_PROBES:
+    for crate, what, name, _, (codes, errors) in PAIR_PROBES:
         r = check(crate, name)
-        if r.returncode == 0 or not all(e in r.stderr for e in errors):
+        got = sorted(line.split(":", 1)[0] for line in r.stderr.splitlines() if line.startswith("error") and not line.startswith("error: could not compile"))
+        due = "due to 1 previous error" if len(codes) == 1 else f"due to {len(codes)} previous errors"
+        if r.returncode == 0 or got != sorted(codes) or due not in r.stderr or not all(e in r.stderr for e in errors):
             failed.append(what)
-            print(f"FAIL {PAIR}: {what} builds, or fails for another reason (exit {r.returncode}): expected errors: {', '.join(errors)}\n{r.stderr}")
+            print(f"FAIL {PAIR}: {what} builds, or fails for another reason (exit {r.returncode}): expected exactly {', '.join(codes)} and the texts {', '.join(errors)}\n{r.stderr}")
         else:
-            print(f"{PAIR}: {what}: exit {r.returncode}, {', '.join(errors)}")
+            print(f"{PAIR}: {what}: exit {r.returncode}, exactly {', '.join(codes)}: {', '.join(errors)}")
     if failed:
         sys.exit(f"FAIL {PAIR}: {'; '.join(failed)}")
     crate, name, _ = GATE_CONTROL
@@ -1127,13 +1180,15 @@ with tempfile.TemporaryDirectory() as tmp:
         sys.exit(f"FAIL {OUTCOMES}: the hot pass runs over a backend known only to implement CustodyWrite, or the probe fails for another reason (exit {r.returncode}): expected errors: {', '.join(OUTCOMES_HOT_ERRORS)}\n{r.stderr}")
     print(f"{OUTCOMES}: pass over the same CustodyWrite bound alone: exit {r.returncode}, {', '.join(OUTCOMES_HOT_ERRORS)}")
     failed = []
-    for crate, what, name, _, errors in CHECKED_PROBES:
+    for crate, what, name, _, (codes, errors) in CHECKED_PROBES:
         r = check(crate, name)
-        if r.returncode == 0 or not all(e in r.stderr for e in errors):
+        got = sorted(line.split(":", 1)[0] for line in r.stderr.splitlines() if line.startswith("error") and not line.startswith("error: could not compile"))
+        due = "due to 1 previous error" if len(codes) == 1 else f"due to {len(codes)} previous errors"
+        if r.returncode == 0 or got != sorted(codes) or due not in r.stderr or not all(e in r.stderr for e in errors):
             failed.append(what)
-            print(f"FAIL {CHECKED}: {what} builds, or fails for another reason (exit {r.returncode}): expected errors: {', '.join(errors)}\n{r.stderr}")
+            print(f"FAIL {CHECKED}: {what} builds, or fails for another reason (exit {r.returncode}): expected exactly {', '.join(codes)} and the texts {', '.join(errors)}\n{r.stderr}")
         else:
-            print(f"{CHECKED}: {what}: exit {r.returncode}, {', '.join(errors)}")
+            print(f"{CHECKED}: {what}: exit {r.returncode}, exactly {', '.join(codes)}: {', '.join(errors)}")
     crate, name, _ = CHECKED_CONTROL
     r = check(crate, name)
     if r.returncode != 0:
@@ -1180,13 +1235,13 @@ with tempfile.TemporaryDirectory() as tmp:
 print(f"PASS {KEYLESS}: a node build without hot-wallet, alone or with test-util, has no connect, connect_pilot, connect_pilot_with_unlock, Passphrase, wallet opening or its supervision; with hot-wallet they build; planning and the verifier build without it; test-util does not turn hot-wallet on")
 print(f"PASS {UNSIGNED}: a node build without hot-wallet, alone or with test-util, does not implement CustodySign and has no sign_planned, signing, plain or sign_psbt; with hot-wallet and test-util they build")
 print(f"PASS {GATE}: the manual node broadcasts only gated bytes, and only the gate makes them")
-print(f"PASS {PAIR}: the gate takes only a prepared record, which only Gate::prepared makes, and gated bytes are never copied")
+print(f"PASS {PAIR}: the gate takes only a prepared record, which only Posted::read_back makes, and gated bytes are never copied")
 print(f"PASS {SPLIT}: a method that makes a signature needs CustodySign; CustodyWrite alone reaches none")
 print(f"PASS {OUTCOMES}: the outcome pass runs over a backend without signing, and only the hot pass needs CustodySign")
 print(f"PASS {CHECKED}: only BitcoinNode::signed_as_planned makes CheckedSigned, which has no other constructor and no Clone, and its bytes still reach the post")
 print(f"PASS {PLAN}: a plan's fields are read through accessors and cannot be assigned outside our node")
-print(f"PASS {PROVENANCE}: only a JournaledAttempt that watch or withdrawals decoded makes Restored bytes; a raw restore or a hand-built Attempt does not")
+print(f"PASS {PROVENANCE}: only a JournaledAttempt that watch or withdrawals decoded makes Restored bytes, from its own row decoded by a backend it is handed; a raw restore, a hand-built Attempt or a Signed copied from the row does not")
 print(f"PASS {SEALED}: a JournaledAttempt and Restored bytes have no struct literal, no assignable field, no write through the row and no Clone of Restored outside the service")
 print(f"PASS {POSTED}: Gate::prepared takes only Sealed::Checked or Sealed::Journaled; no bare, copied or hand-built Signed reaches a post from outside the service, and the fixtures' post exists only in a debug build with the feature test-util")
 print(f"PASS {READBACK}: only Posted::read_back with Restored bytes makes the Prepared the gate takes; a posted record with a bare or hand-built Signed, or alone, gives no Gated")
-print(f"PASS {INCRATE}: inside the service crate the pass makes no Gated, changes no Posted or Prepared, calls no raw serializer, reads no client link and names no journal decoder; it posts its own bytes through Gate::hot_prepared alone")
+print(f"PASS {INCRATE}: inside the service crate the pass makes no Gated, changes no Posted or Prepared, calls no raw serializer, reads no client link, assigns no client's HTTP client or base URL and names no journal decoder; its only route to a Posted is Gate::hot_prepared, though the crate-private Exchange::write can still send hand-built JSON to the prepared path with neither check and no Posted")
