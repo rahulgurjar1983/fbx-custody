@@ -20,9 +20,9 @@ use fbx_custody_api::{
 };
 use fbx_custody_node::{BitcoinNode, CheckedSigned, Planned};
 use fbx_custody_service::{
-    Attempt, CallError, Clock, Exchange, FIRST_CALL_BOUND, Fenced, Gate, Gated, JournaledAttempt,
-    Learned, Lease, Posted, Prepared, RailState, Renewal, Restore, Restored, Sealed, Verdict,
-    VerifiedRun, Watch, Withdrawal, WithdrawalState,
+    Attempt, CallError, Clock, Epoch, Exchange, FIRST_CALL_BOUND, Fenced, Gate, Gated,
+    JournaledAttempt, Learned, Lease, NotHeld, Posted, Prepared, RailState, Restore, Restored,
+    Sealed, Verdict, VerifiedRun, Watch, Withdrawal, WithdrawalState,
 };
 use tokio::sync::watch;
 
@@ -243,13 +243,17 @@ async fn served(exchange: &Exchange, rail: &str, journal: &str) -> Result<String
     Ok(served.launch)
 }
 
-fn lost_text(renewal: &Renewal) -> String {
-    match renewal {
-        Renewal::Taken { token, .. } => format!("the lease answered token {token}"),
-        Renewal::Standby => "another holder has the lease".to_owned(),
-        Renewal::Late => "the renewal's answer came after the deadline".to_owned(),
-        Renewal::Failed(error) => format!("the renewal failed: {error}"),
-        Renewal::Superseded => "the lease was dropped while a renewal was on its way".to_owned(),
+fn lost_text(why: &NotHeld) -> String {
+    match why {
+        NotHeld::Over => "the lease's deadline passed before its renewal".to_owned(),
+        NotHeld::Token(token) => format!("the lease answered token {token}"),
+        NotHeld::Standby => "another holder has the lease".to_owned(),
+        NotHeld::Late => "the renewal's answer came after the deadline".to_owned(),
+        NotHeld::PreviousDeadline => {
+            "the renewal's answer came after the lease's previous deadline".to_owned()
+        }
+        NotHeld::Failed(error) => format!("the renewal failed: {error}"),
+        NotHeld::Superseded => "the lease was dropped while a renewal was on its way".to_owned(),
     }
 }
 
@@ -265,16 +269,12 @@ impl Drop for Keeper {
 /// The renewal task: the lease's only renewer, whatever the session is doing.
 ///
 /// It renews [`RENEW_EVERY`] after the clock read before the last renewal was sent (`sent_at`, the
-/// grant's first). A lease whose deadline passed before its renewal, or any answer but `token`,
-/// drops the lease and says why.
-///
-/// A renewal answering another token is published into the lease's shared state before this
-/// task drops it; no fenced call can carry that token, because `Run::fenced` sends only the
-/// token pinned at the grant and only while the shared state holds exactly that token.
+/// grant's first). [`Lease::renew_epoch`] ends `epoch` for good at the first failure, before
+/// anything else can read the lease; this task then says why and stops.
 fn keep<C: Clock + Clone + 'static>(
     mut lease: Lease<C>,
     exchange: Exchange,
-    token: i64,
+    epoch: Epoch,
     sent_at: Duration,
 ) -> (watch::Receiver<Option<String>>, Keeper) {
     let (lost, seen) = watch::channel(None);
@@ -282,25 +282,9 @@ fn keep<C: Clock + Clone + 'static>(
         let mut sent_at = sent_at;
         loop {
             lease.until(sent_at.saturating_add(RENEW_EVERY)).await;
-            let Some(held) = lease.holding() else {
-                lease.drop_lease();
-                lost.send_replace(Some(
-                    "the lease's deadline passed before its renewal".to_owned(),
-                ));
-                return;
-            };
             sent_at = lease.now();
-            let renewal = lease.renew(&exchange).await;
-            if renewal != (Renewal::Taken { token, new: false }) {
-                lease.drop_lease();
-                lost.send_replace(Some(lost_text(&renewal)));
-                return;
-            }
-            if lease.now() >= held.deadline {
-                lease.drop_lease();
-                lost.send_replace(Some(
-                    "the renewal's answer came after the lease's previous deadline".to_owned(),
-                ));
+            if let Err(why) = lease.renew_epoch(&exchange, &epoch).await {
+                lost.send_replace(Some(lost_text(&why)));
                 return;
             }
         }
@@ -383,21 +367,22 @@ where
         if let Err(ended) = served(&self.exchange, &self.rail, &self.journal).await {
             return ended;
         }
-        let (token, sent_at) = loop {
+        let (epoch, sent_at) = loop {
             let sent_at = self.lease.now();
-            match self.lease.renew(&self.exchange).await {
-                Renewal::Taken { token, .. } => break (token, sent_at),
-                Renewal::Standby => {
+            match self.lease.take(&self.exchange).await {
+                Ok(epoch) => break (epoch, sent_at),
+                Err(NotHeld::Standby) => {
                     let at = self.lease.now().saturating_add(RENEW_EVERY);
                     self.lease.until(at).await;
                 }
-                other => return Ended::Refused(format!("lease: {}", lost_text(&other))),
+                Err(why) => return Ended::Refused(format!("lease: {}", lost_text(&why))),
             }
         };
-        let (seen, _keeper) = keep(self.lease.clone(), self.exchange.clone(), token, sent_at);
+        let (lease, exchange) = (self.lease.clone(), self.exchange.clone());
+        let (seen, _keeper) = keep(lease, exchange, epoch.clone(), sent_at);
         let mut run = Run {
             session: &self,
-            token,
+            epoch,
             gate: Gate::new(),
             seen,
         };
@@ -409,7 +394,7 @@ where
 
 struct Run<'s, C, N, D> {
     session: &'s Session<C, N, D>,
-    token: i64,
+    epoch: Epoch,
     gate: Gate,
     seen: watch::Receiver<Option<String>>,
 }
@@ -458,19 +443,19 @@ where
         self.session.lease.bound()
     }
 
-    /// The fence of a call sent now: the token pinned at the grant, while the lease holds exactly
-    /// that token and no renewal has said otherwise.
+    /// The fence of a call sent now: the token of the epoch pinned at the grant, while the lease
+    /// holds that very epoch and no renewal has said otherwise.
     fn fenced(&self) -> Result<Fenced, Ended> {
         if let Some(why) = self.seen.borrow().clone() {
             return Err(Ended::LeaseLost(why));
         }
-        match self.session.lease.holding() {
-            Some(held) if held.token == self.token => Ok(Fenced {
-                holder: self.session.lease.holder(),
-                token: self.token,
-            }),
-            _ => Err(Ended::LeaseLost("the lease is not held".to_owned())),
+        if !self.session.lease.holds(&self.epoch) {
+            return Err(Ended::LeaseLost("the lease is not held".to_owned()));
         }
+        Ok(Fenced {
+            holder: self.session.lease.holder(),
+            token: self.epoch.token(),
+        })
     }
 
     fn journaled(&self, attempt: &Attempt, id: u64) -> Result<Signed, Ended> {
@@ -641,10 +626,11 @@ where
             .authorize(fenced, id, &terms, self.bound())
             .await
             .map_err(|e| refused("authorize", &e))?;
-        if i64::try_from(authorized.fence).ok() != Some(self.token) {
+        if i64::try_from(authorized.fence).ok() != Some(self.epoch.token()) {
             return Err(Ended::Refused(format!(
                 "withdrawal {id}: authorized under fence {}, not the token {} held",
-                authorized.fence, self.token
+                authorized.fence,
+                self.epoch.token()
             )));
         }
         let ask_by = authorized_at.saturating_add(DEVICE_AGE_MAX);
