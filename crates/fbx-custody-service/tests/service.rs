@@ -1271,11 +1271,7 @@ async fn a_blocked_output_does_not_stop_a_drop_or_a_check() {
         });
         assert_eq!(written.recv(), Ok("lease held"));
         let blocked_now = format!("{pass:?}");
-        if !blocked_now.contains("LeaseState {") {
-            on.wrong.push(format!(
-                "timer {timer}: the lease's lock is held while its line is written"
-            ));
-        } else {
+        if blocked_now.contains("LeaseState {") {
             let held = pass.holds(&epoch);
             pass.drop_lease();
             if !held || pass.holds(&epoch) || blocked_now.contains("LeaseLines {") {
@@ -1283,6 +1279,10 @@ async fn a_blocked_output_does_not_stop_a_drop_or_a_check() {
                     "timer {timer}: held before the drop: {held}; {blocked_now}; after: {pass:?}"
                 ));
             }
+        } else {
+            on.wrong.push(format!(
+                "timer {timer}: the lease's lock is held while its line is written"
+            ));
         }
         drop(unblock);
         output.join().expect("the line is written");
