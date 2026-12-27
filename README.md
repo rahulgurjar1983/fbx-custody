@@ -105,6 +105,33 @@ service's pass and the drill behave as before.
   `cargo test -p fbx-custody-service --locked --test withdrawals
   the_test_pilot_still_signs_bumps_and_rebroadcasts`: `PASS`.
 
+## The outcome pass (spec 6 slice S5c part 2b)
+
+`Service::pass_outcomes` runs the pass over a backend that needs only `CustodyWrite`. Where the
+hot pass would make a new signature (a first send, a bump, a cancel, or a send after a dead
+attempt), it keeps the withdrawal's hold and state, pages `signer_needed` with the withdrawal, the
+act and the reason, and goes on. It still broadcasts prepared bytes after the gate and settles
+payments and failures. `Service::pass` behaves as before.
+
+- Verify: `python3 check/test_hooks.py`: `PASS the_outcome_pass_runs_on_a_backend_without_signing`
+  (its probe builds, and its companion fails to build with one E0599 naming `B: CustodySign`).
+  Then `cargo test -p fbx-custody-service --locked --test withdrawals
+  an_outcome_pass_holds_a_withdrawal_that_needs_a_signer`: `PASS`.
+
+## Checked device bytes (spec 6 slice S5c part 2c)
+
+The node's verifier, `BitcoinNode::signed_as_planned`, answers a `CheckedSigned`: the device's
+bytes, read through `signed()`. Nothing else makes one; it has no other constructor and no
+`Clone`. A `Planned` is read through accessors, so no caller can change a plan's txid, fee or
+coins before the verifier checks a device's answer against it. The manual session posts the
+checked bytes as before.
+
+- Verify: `python3 check/test_hooks.py`: `PASS only_the_verifier_makes_checked_device_bytes` (its
+  two probes fail to build with E0451 and four texts, and its control builds) and `PASS
+  a_verified_plan_cannot_be_changed_by_hand` (its probe fails with seven E0616 errors and no
+  other, and its control builds). Then `eval "$(check/bitcoind.sh)" && eval
+  "$(check/exchange.sh)"` and `cargo test -p fbx-custody-manual --locked --test session`: `PASS`.
+
 ## The node backend (specs 3a-1, 3a-2 and 3a-3 slice 5)
 
 `fbx-custody-node` keeps one Bitcoin rail's keys in a Bitcoin Core descriptor wallet. For a test

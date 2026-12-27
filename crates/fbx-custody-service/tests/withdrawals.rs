@@ -4773,3 +4773,518 @@ async fn unknown_withdrawal_state_stops_dispatch() {
     );
     assert_eq!(user.btc().await, held, "both holds stay");
 }
+
+/// The node calls that choose, lock or unlock coins, make an address, open the wallet or sign:
+/// none may reach the node from an outcome pass.
+const PLAN_AND_SIGN_CALLS: [&str; 8] = [
+    "walletcreatefundedpsbt",
+    "walletprocesspsbt",
+    "signrawtransactionwithwallet",
+    "psbtbumpfee",
+    "createpsbt",
+    "lockunspent",
+    "getnewaddress",
+    "walletpassphrase",
+];
+
+/// One renewal, then one outcome pass per rail, `n` times; gives every report.
+async fn outcome_ticks(service: &mut Custodian, n: usize) -> Vec<Report> {
+    let mut all = Vec::new();
+    for _ in 0..n {
+        service.renew().await;
+        all.extend(service.pass_outcomes().await);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    all
+}
+
+/// Outcome passes as [`outcome_ticks`] runs them until `done` holds after one, for at most
+/// `PASSES`; gives every report.
+async fn outcome_until(
+    service: &mut Custodian,
+    what: &str,
+    mut done: impl AsyncFnMut() -> bool,
+) -> Vec<Report> {
+    let mut all = Vec::new();
+    for _ in 0..PASSES {
+        service.renew().await;
+        all.extend(service.pass_outcomes().await);
+        if done().await {
+            return all;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    panic!(
+        "{what}: not within {PASSES} outcome passes; the last pass: {:?}",
+        all.last()
+    );
+}
+
+/// The detail of the `signer_needed` page for withdrawal `id` at the act `act`, for `why`.
+fn signer_needed(id: u64, act: &str, why: &str) -> String {
+    format!(
+        "withdrawal {id}: {act} needs a signer: {why}; the hold stays and nothing is planned or signed"
+    )
+}
+
+/// The details of the `signer_needed` pages of `reports` that name withdrawal `id`.
+fn signer_pages(reports: &[Report], id: u64) -> Vec<String> {
+    pages(reports)
+        .into_iter()
+        .filter(|p| {
+            p.cause == "signer_needed" && p.detail.starts_with(&format!("withdrawal {id}:"))
+        })
+        .map(|p| p.detail)
+        .collect()
+}
+
+/// Every `signer_needed` page of `reports` for withdrawal `id` is `want`, and there is one.
+fn paged_only(reports: &[Report], id: u64, want: &str) {
+    let paged = signer_pages(reports, id);
+    assert!(
+        !paged.is_empty() && paged.iter().all(|d| d == want),
+        "withdrawal {id} pages {want:?} and nothing else: {reports:?}"
+    );
+}
+
+/// No call of [`PLAN_AND_SIGN_CALLS`] reached the node through `node`.
+fn nothing_planned_or_signed(node: &NodeProxy, what: &str) {
+    for call in PLAN_AND_SIGN_CALLS {
+        assert_eq!(
+            node.count(call, NodeStep::Arrived),
+            0,
+            "{what}: the outcome pass never calls {call}"
+        );
+    }
+}
+
+/// No read of the house address reached the node through `node`. The outcome pass reads it only
+/// for its own change among deposits and pending, which these scenarios have none of, while
+/// `plan_cancel` and the hot `give_up` read it first: so a cancel planned before the page fails
+/// here.
+fn no_house_read(node: &NodeProxy, what: &str) {
+    assert_eq!(
+        node.count("getaddressesbylabel", NodeStep::Arrived),
+        0,
+        "{what}: the outcome pass never reads the house address to plan a cancel"
+    );
+}
+
+/// How often `node` was asked by `gettxout` whether one of `coins` is unspent. `status` never
+/// asks it of an attempt in the mempool, and `plan_bump` asks it of each of the attempt's coins.
+fn coin_reads(node: &NodeProxy, coins: &[fbx_custody_api::Outpoint]) -> usize {
+    node.events()
+        .iter()
+        .filter(|e| {
+            e.method == "gettxout"
+                && e.step == NodeStep::Arrived
+                && coins
+                    .iter()
+                    .any(|c| e.params[0] == c.txid.as_str() && e.params[1] == c.vout)
+        })
+        .count()
+}
+
+/// The withdrawal as the exchange's `withdrawals` list shows it.
+async fn listed(world: &World, id: u64) -> Value {
+    world
+        .read(&format!("/internal/v1/withdrawals?rail={RAIL}"))
+        .await["withdrawals"]
+        .as_array()
+        .expect("withdrawals")
+        .iter()
+        .find(|w| w["id"] == id)
+        .cloned()
+        .expect("the withdrawal")
+}
+
+/// The first of the five acts, a first send, beside a later withdrawal whose attempt was signed
+/// and `prepared` outside the pass and never broadcast. Each outcome pass pages the first send,
+/// which stays requested with no attempt and its hold, then goes on to the later withdrawal: its
+/// journaled bytes are broadcast once the verified run holds their preparation, and it completes
+/// once final.
+async fn outcome_first_send() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let mut funding = World::custodian(world.client(), holder, world.chain.backend().await);
+    let (user, _) = world.funded_coins(&mut funding, 2).await;
+    drop(funding);
+    world.server.may_withdraw(&user).await;
+    let to = world.chain.miner_address().to_string();
+    let first = user.withdraw_with(&to, AMOUNT, 1).await;
+    let later = user.withdraw_with(&to, AMOUNT, 2).await;
+    assert!(first < later, "the pass meets the first withdrawal first");
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut service = world.service_through(holder, &node).await;
+    service.renew().await;
+    let backend = world.chain.backend().await;
+    let terms = backend
+        .plan(
+            &later.to_string(),
+            1,
+            &Address::new(to.clone()),
+            AMOUNT.into(),
+            &[],
+        )
+        .await
+        .expect("the later withdrawal's terms");
+    let signed = backend
+        .sign(&terms, &[], FEE_CAP.into())
+        .await
+        .expect("the later withdrawal's attempt");
+    world
+        .client()
+        .prepared(fenced(&service), later, &signed, TICK)
+        .await
+        .expect("the later withdrawal's prepared");
+    let held = user.btc().await;
+    let reports = outcome_until(&mut service, "the later withdrawal sent", async || {
+        world
+            .attempts(later)
+            .await
+            .first()
+            .is_some_and(|a| a["sent"] == true)
+    })
+    .await;
+    let want = signer_needed(first, "send attempt 1", "1c takes the first send");
+    paged_only(&reports, first, &want);
+    let last = reports.last().expect("a pass");
+    assert_eq!(
+        (signer_pages(std::slice::from_ref(last), first), &last.end),
+        (vec![want.clone()], &End::Clean),
+        "the pass that sends the later withdrawal pages the first one and runs to its end"
+    );
+    assert!(
+        signer_pages(&reports, later).is_empty(),
+        "a prepared attempt needs no signer: {reports:?}"
+    );
+    assert_eq!(
+        broadcasts_of(&node, &signed.tx),
+        1,
+        "the later withdrawal's journaled bytes are broadcast once"
+    );
+    assert!(world.chain.mempool().contains(&signed.txid));
+    let entry = listed(&world, first).await;
+    assert_eq!(
+        (&entry["state"], &entry["attempts"]),
+        (&json!("requested"), &json!([])),
+        "the first withdrawal stays requested with no attempt: {entry}"
+    );
+    assert_eq!(user.btc().await, held, "both holds stay");
+    world.chain.mine(6);
+    let settled = outcome_until(
+        &mut service,
+        "the later withdrawal's completion",
+        async || world.state(later).await.as_deref() == Some("completed"),
+    )
+    .await;
+    paged_only(&settled, first, &want);
+    assert_eq!(
+        world.paid_to(&to),
+        [AMOUNT],
+        "only the later withdrawal pays"
+    );
+    assert_eq!(
+        listed(&world, first).await["attempts"],
+        json!([]),
+        "the first withdrawal still has no attempt"
+    );
+    nothing_planned_or_signed(&node, "a first send");
+}
+
+/// The second and fifth acts, a bump and a send after a dead attempt: a send left unconfirmed
+/// past patience, and a later withdrawal whose only attempt a stranger's final spend killed.
+/// The outcome pass pages the `dead` evidence, sends the dead attempt's journal bytes once more
+/// so that 1c records the refusal it needs before a new send, then pages that send; it pages the
+/// bump and goes on to the later withdrawal in the same pass. Both attempts stay alone, the stuck
+/// send stays on the network, and both holds stay.
+async fn outcome_bump_and_send_after_dead() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let mut hot = World::custodian(world.client(), holder, world.chain.backend().await);
+    let (user, _) = world.funded_coins(&mut hot, 3).await;
+    world.server.may_withdraw(&user).await;
+    let to = world.chain.miner_address().to_string();
+    let stuck = user.withdraw_with(&to, AMOUNT, 1).await;
+    until_sent(&world, &mut hot, stuck, 0).await;
+    let dead = user.withdraw_with(&to, AMOUNT, 2).await;
+    hot.stop_after(Point::Prepared);
+    tick_until_stopped(&mut hot, Point::Prepared).await;
+    drop(hot);
+    let attempt = world.attempts(dead).await[0].clone();
+    final_stranger(&world, &attempt, None);
+    let stuck_attempt = world.attempts(stuck).await[0].clone();
+    let stuck_txid = stuck_attempt["txid"].as_str().expect("a txid").to_owned();
+    let stuck_coins = spent_by(&world, &stuck_attempt["tx"]);
+    let states = (
+        listed(&world, stuck).await["state"].clone(),
+        listed(&world, dead).await["state"].clone(),
+    );
+    let held = user.btc().await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut service = world.service_through(holder, &node).await;
+    let mut reports = outcome_ticks(&mut service, 3).await;
+    for _ in 0..fbx_custody_service::pass::PATIENCE_BLOCKS {
+        world.chain.mine_empty(1);
+        reports.extend(outcome_ticks(&mut service, 2).await);
+    }
+    let bump = signer_needed(
+        stuck,
+        "bump attempt 2",
+        "attempt 1 unconfirmed for 6 blocks",
+    );
+    let resend = signer_needed(dead, "send attempt 2", "every attempt is dead");
+    paged_only(&reports, stuck, &bump);
+    paged_only(&reports, dead, &resend);
+    assert!(
+        reports.iter().any(|r| {
+            let one = std::slice::from_ref(r);
+            signer_pages(one, stuck) == std::slice::from_ref(&bump)
+                && signer_pages(one, dead) == std::slice::from_ref(&resend)
+                && r.end == End::Clean
+        }),
+        "one pass pages the bump, goes on to page the later send and runs to its end: {reports:?}"
+    );
+    assert!(
+        pages(&reports)
+            .iter()
+            .any(|p| p.cause == "dead" && p.detail.starts_with(&format!("withdrawal {dead}:"))),
+        "the dead evidence still pages: {reports:?}"
+    );
+    assert_eq!(
+        results(&world.attempts(dead).await[0]),
+        ["refused"],
+        "the dead attempt's journal bytes went once more and 1c's refusal is recorded"
+    );
+    assert_eq!(world.attempts(stuck).await.len(), 1, "no bump is journaled");
+    assert_eq!(world.attempts(dead).await.len(), 1, "no send is journaled");
+    assert!(
+        world.chain.mempool().contains(&stuck_txid),
+        "the stuck send stays on the network, still watched"
+    );
+    assert_eq!(
+        (
+            listed(&world, stuck).await["state"].clone(),
+            listed(&world, dead).await["state"].clone(),
+        ),
+        states,
+        "both withdrawals keep their states"
+    );
+    assert_eq!(user.btc().await, held, "both holds stay");
+    nothing_planned_or_signed(&node, "a bump and a send after a dead attempt");
+    assert_eq!(
+        coin_reads(&node, &stuck_coins),
+        0,
+        "plan_bump never asks whether the stuck send's coins are unspent"
+    );
+}
+
+/// The third act, a cancel: the newer of two live attempts that share no coin was refused, so
+/// 1c takes a cancel. Each outcome pass pages it with the conflict and runs to its end; both
+/// attempts, the state and the hold stay.
+async fn outcome_give_up() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let (id, _to, user, first) = prepared_and_stopped(&world, holder, 2).await;
+    let (_, block) = final_stranger(&world, &first, None);
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut next = world.service_through(holder, &node).await;
+    next.stop_after(Point::Prepared);
+    until_attempts(&world, &mut next, id, 2).await;
+    drop(next);
+    let second = world.attempts(id).await[1].clone();
+    stranger(&world, &second, 200);
+    let mut refused = world.service_through(holder, &node).await;
+    refused.stop_after(Point::Recorded);
+    tick_until(&mut refused, "attempt 2 refused", async || {
+        results(&world.attempts(id).await[1]) == ["refused"]
+    })
+    .await;
+    drop(refused);
+    world.chain.replace(&block);
+    world.chain.mine_empty(7);
+    let state = listed(&world, id).await["state"].clone();
+    let held = user.btc().await;
+    let outcomes = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut service = world.service_through(holder, &outcomes).await;
+    let reports = outcome_ticks(&mut service, 4).await;
+    let want = signer_needed(id, "cancel attempt 3", "two live attempts share no coin");
+    paged_only(&reports, id, &want);
+    let clean = reports.iter().filter(|r| r.end == End::Clean).count();
+    assert!(clean >= 3, "{reports:?}");
+    assert_eq!(
+        signer_pages(&reports, id).len(),
+        clean,
+        "each pass pages the cancel: {reports:?}"
+    );
+    assert_eq!(world.attempts(id).await.len(), 2, "no cancel is journaled");
+    assert_eq!(listed(&world, id).await["state"], state, "the state stays");
+    assert_eq!(user.btc().await, held, "the hold stays");
+    nothing_planned_or_signed(&outcomes, "a cancel");
+    no_house_read(&outcomes, "a cancel");
+}
+
+/// The third act on its other reason: the newest attempt is refused at each of 6 blocks, its
+/// coins held by a stranger's spend in the mempool. Each block the outcome pass sends the journal's
+/// bytes once more and the journal keeps one `refused` record and one attempt; at the sixth it
+/// pages the cancel it would sign and the pass runs to its end.
+async fn outcome_give_up_after_refusals() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let (id, attempt, user) = refused_setup(&world, holder).await;
+    let tx = attempt["tx"].as_str().expect("bytes").to_owned();
+    let held = user.btc().await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut service = world.service_through(holder, &node).await;
+    let mut reports = outcome_until(&mut service, "the first refusal", async || {
+        results(&world.attempts(id).await[0]) == ["refused"]
+    })
+    .await;
+    reports.extend(outcome_ticks(&mut service, 2).await);
+    let want = signer_needed(id, "cancel attempt 2", "refused at 6 blocks");
+    for block in 1..=5 {
+        assert!(
+            signer_pages(&reports, id).is_empty(),
+            "no cancel before the sixth block of refusals: {reports:?}"
+        );
+        assert_eq!(
+            broadcasts_of(&node, &tx),
+            block,
+            "the journal's bytes go once at each block"
+        );
+        world.chain.mine_empty(1);
+        reports = outcome_ticks(&mut service, 2).await;
+    }
+    assert_eq!(broadcasts_of(&node, &tx), 6, "once at each of 6 blocks");
+    paged_only(&reports, id, &want);
+    assert!(
+        reports
+            .iter()
+            .any(
+                |r| signer_pages(std::slice::from_ref(r), id) == std::slice::from_ref(&want)
+                    && r.end == End::Clean
+            ),
+        "the pass that pages the cancel runs to its end: {reports:?}"
+    );
+    let attempts = world.attempts(id).await;
+    assert_eq!(attempts.len(), 1, "no cancel is journaled");
+    assert_eq!(
+        results(&attempts[0]),
+        ["refused"],
+        "one record per result change"
+    );
+    assert_eq!(user.btc().await, held, "the hold stays");
+    nothing_planned_or_signed(&node, "a cancel after refusals");
+    no_house_read(&node, "a cancel after refusals");
+}
+
+/// The fourth act, an ambiguous withdrawal's cancel, on a real pilot-rules journal: the send was
+/// prepared and never sent, and custody reported a failure naming a transaction that spends none
+/// of our coins. The outcome pass pages `ambiguous` and the cancel it would sign, and writes and
+/// broadcasts nothing. Once the hot pass has journaled and broadcast that cancel and it is final,
+/// the outcome pass reports the related failure naming it, and the hold returns once.
+async fn outcome_ambiguous_cancel() {
+    let world = pilot::PilotWorld::new(pilot::Contradiction::UnsentNamedElsewhere).await;
+    world.verify_fixture().await;
+    world.not_paid_refused().await;
+    let id = world.ambiguous.id;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut outcomes = world.service_through(&node.url, 5_000).await;
+    let reports = outcome_ticks(&mut outcomes, 3).await;
+    none_failed(&reports);
+    let want = signer_needed(
+        id,
+        "cancel",
+        "ambiguous with live attempts [1] and none in a block",
+    );
+    paged_only(&reports, id, &want);
+    assert!(
+        pages(&reports)
+            .iter()
+            .any(|p| p.cause == "ambiguous" && p.detail.contains("decision Hold")),
+        "the ambiguous page stays: {reports:?}"
+    );
+    assert!(
+        world.written().await.is_empty(),
+        "no authorization, preparation or other record is written"
+    );
+    assert!(world.chain.mempool().is_empty(), "nothing is broadcast");
+    assert!(!world.send_seen(), "the send's bytes never reach the node");
+    assert_eq!(world.state().await, "ambiguous", "the hold stays");
+    nothing_planned_or_signed(&node, "an ambiguous cancel");
+    no_house_read(&node, "an ambiguous cancel");
+    drop(outcomes);
+    let mut hot = world.service_capped(5_000).await;
+    let (cancel, before) = until_cancel_prepared(&world, &mut hot).await;
+    none_failed(&before);
+    let cancel_txid = cancel["txid"].as_str().expect("a txid").to_owned();
+    world.verify_head().await;
+    tick_until(&mut hot, "the cancel's broadcast", async || {
+        world.chain.mempool().contains(&cancel_txid)
+    })
+    .await;
+    drop(hot);
+    world.chain.mine(6);
+    let mut outcomes = world.service_capped(5_000).await;
+    let ended = outcome_until(&mut outcomes, "the failure naming the cancel", async || {
+        world.state().await == "failed"
+    })
+    .await;
+    none_failed(&ended);
+    assert!(
+        signer_pages(&ended, id).is_empty(),
+        "a final cancel of ours needs no signer: {ended:?}"
+    );
+    let written = world.written().await;
+    one_cancel_then_one_failure(&written);
+    let failed = written
+        .iter()
+        .find(|r| r["kind"] == "withdrawal_failed")
+        .expect("the failure");
+    assert_eq!(
+        failed["body"]["proof"][0]["spenders"][0]["txid"], cancel_txid,
+        "the related failure names our own cancel: {failed}"
+    );
+    hold_returned_once(&written);
+}
+
+/// The fourth act's other evidence: only the send was authorized, never prepared, so the cancel
+/// the existing check finds is of that authorization alone. The outcome pass pages it and writes
+/// nothing.
+async fn outcome_unprepared_ambiguous_cancel() {
+    let world = pilot::PilotWorld::new(pilot::Contradiction::UnpreparedSend).await;
+    world.verify_fixture().await;
+    world.not_paid_refused().await;
+    let id = world.ambiguous.id;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut outcomes = world.service_through(&node.url, 5_000).await;
+    let reports = outcome_ticks(&mut outcomes, 3).await;
+    none_failed(&reports);
+    let want = signer_needed(
+        id,
+        "cancel",
+        "ambiguous with live attempts [1] and none in a block",
+    );
+    paged_only(&reports, id, &want);
+    assert!(world.written().await.is_empty(), "nothing is written");
+    assert!(world.chain.mempool().is_empty(), "nothing is broadcast");
+    assert_eq!(world.state().await, "ambiguous", "the hold stays");
+    nothing_planned_or_signed(&node, "an unprepared ambiguous cancel");
+    no_house_read(&node, "an unprepared ambiguous cancel");
+}
+
+/// Spec 6 S5c part 2b: at each of the five acts where the hot pass would make a new signature (a
+/// first send, a bump, a give-up cancel for a conflict or for refusals at 6 blocks, an ambiguous
+/// withdrawal's cancel, a send after a dead attempt), the outcome pass pages `signer_needed` naming the withdrawal, the act and the reason,
+/// keeps the hold and the writer's state, plans and signs nothing, and goes on with the other
+/// withdrawals and the pass's later steps. A prepared attempt is still broadcast after the gate,
+/// and a final payment and a related failure still settle.
+#[tokio::test]
+async fn an_outcome_pass_holds_a_withdrawal_that_needs_a_signer() {
+    outcome_first_send().await;
+    outcome_bump_and_send_after_dead().await;
+    outcome_give_up().await;
+    outcome_give_up_after_refusals().await;
+    outcome_ambiguous_cancel().await;
+    outcome_unprepared_ambiguous_cancel().await;
+}

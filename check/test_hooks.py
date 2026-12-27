@@ -222,13 +222,182 @@ fn main() {{
 
 SPLIT_PROBE = ("fbx-custody-service", "fbx-sign-split-probe", split_probe("CustodyWrite"))
 SPLIT_CONTROL = ("fbx-custody-service", "fbx-sign-split-control", split_probe("CustodySign"))
+OUTCOMES = "the_outcome_pass_runs_on_a_backend_without_signing"
+
+
+def outcomes_probe(call):
+    return f"""//! Probe: a service built over a backend known only to implement `CustodyWrite`, and its `{call}`.
+
+use fbx_custody_api::CustodyWrite;
+use fbx_custody_service::pass::{{Rail, Report, Service}};
+use fbx_custody_service::{{Exchange, Holder, Lease, SystemClock}};
+
+async fn passes<B: CustodyWrite + Sync>(exchange: Exchange, backend: B) -> Vec<Report> {{
+    let mut service = Service::new(
+        exchange,
+        Lease::new(Holder::random(), SystemClock::new()),
+        vec![Rail {{
+            id: "BTC/bitcoin-regtest".to_owned(),
+            backend,
+        }}],
+        144,
+    )
+    .fee_cap(1);
+    service.renew().await;
+    service.{call}().await
+}}
+
+fn main() {{}}
+"""
+
+
+OUTCOMES_PROBE = ("fbx-custody-service", "fbx-outcomes-probe", outcomes_probe("pass_outcomes"))
+OUTCOMES_HOT = ("fbx-custody-service", "fbx-outcomes-hot-probe", outcomes_probe("pass"))
+OUTCOMES_HOT_ERRORS = [
+    "error[E0599]: the method `pass` exists for struct `Service<",
+    "the following trait bounds were not satisfied:",
+    "`B: CustodySign`",
+    "due to 1 previous error",
+]
+CHECKED = "only_the_verifier_makes_checked_device_bytes"
+CHECKED_PROBES = [
+    (
+        "fbx-custody-manual",
+        "checked device bytes made by hand from bytes of the caller's choosing",
+        "fbx-checked-forge-probe",
+        """//! Probe: checked device bytes made by a struct literal from bytes of the caller's choosing.
+
+fn forged(signed: fbx_custody_api::Signed) -> fbx_custody_node::CheckedSigned {
+    fbx_custody_node::CheckedSigned { signed }
+}
+
+fn main() {
+    let _probe = forged;
+}
+""",
+        ["error[E0451]: field `signed` of struct `CheckedSigned` is private"],
+    ),
+    (
+        "fbx-custody-manual",
+        "checked device bytes cloned, or made by a constructor other than the verifier",
+        "fbx-checked-copy-probe",
+        """//! Probe: checked device bytes cloned, or made from bytes by a constructor other than the verifier.
+
+use fbx_custody_api::Signed;
+use fbx_custody_node::CheckedSigned;
+
+fn cloneable<T: Clone>() {}
+
+fn made(signed: Signed) -> [CheckedSigned; 3] {
+    [
+        CheckedSigned::from(signed.clone()),
+        CheckedSigned::new(signed),
+        CheckedSigned::default(),
+    ]
+}
+
+fn main() {
+    cloneable::<CheckedSigned>();
+    let _probe = made;
+}
+""",
+        [
+            "the trait bound `CheckedSigned: Clone` is not satisfied",
+            "expected `CheckedSigned`, found `Signed`",
+            "named `new` found for struct `CheckedSigned`",
+            "named `default` found for struct `CheckedSigned`",
+        ],
+    ),
+]
+CHECKED_CONTROL = (
+    "fbx-custody-manual",
+    "fbx-checked-control-probe",
+    """//! Probe: the node verifier's checked bytes, through the manual adapter's node, read and posted.
+
+use std::time::Duration;
+
+use fbx_custody_api::CustodyError;
+use fbx_custody_manual::Node;
+use fbx_custody_node::{BitcoinNode, CheckedSigned, Planned};
+use fbx_custody_service::{Exchange, Fenced, Gate};
+
+async fn posted<N: Node>(
+    node: &N,
+    gate: &Gate,
+    exchange: &Exchange,
+    fenced: Fenced,
+    planned: &Planned,
+    hex: &str,
+) {
+    if let Ok(checked) = node.signed_as_planned(planned, hex) {
+        let _posted = gate
+            .prepared(exchange, fenced, 1, checked.signed(), Duration::from_secs(1))
+            .await;
+    }
+}
+
+fn main() {
+    let _verifier: fn(&BitcoinNode, &Planned, &str) -> Result<CheckedSigned, CustodyError> =
+        BitcoinNode::signed_as_planned;
+    let _probe = posted::<BitcoinNode>;
+}
+""",
+)
+PLAN = "a_verified_plan_cannot_be_changed_by_hand"
+PLAN_FIELDS = ["withdrawal", "attempt", "psbt", "txid", "fee", "change", "inputs"]
+PLAN_PROBE = (
+    "fbx-custody-manual",
+    "fbx-plan-tamper-probe",
+    """//! Probe: a plan our node made, changed by hand before the verifier checks a device's answer
+//! against it.
+
+fn tampered(planned: &mut fbx_custody_node::Planned) {
+    planned.withdrawal = String::new();
+    planned.attempt += 1;
+    planned.psbt = String::new();
+    planned.txid = String::new();
+    planned.fee = 0;
+    planned.change = None;
+    planned.inputs = Vec::new();
+}
+
+fn main() {
+    let _probe = tampered;
+}
+""",
+)
+PLAN_CONTROL = (
+    "fbx-custody-manual",
+    "fbx-plan-read-probe",
+    """//! Probe: a plan our node made, read through its accessors.
+
+use fbx_custody_api::Outpoint;
+use fbx_custody_node::Planned;
+
+fn read(planned: &Planned) -> (&str, u32, &str, &str, u64, Option<u32>, &[Outpoint]) {
+    (
+        planned.withdrawal(),
+        planned.attempt(),
+        planned.psbt(),
+        planned.txid(),
+        planned.fee(),
+        planned.change(),
+        planned.inputs(),
+    )
+}
+
+fn main() {
+    let _probe = read;
+}
+""",
+)
 
 env = {k: v for k, v in os.environ.items() if not (k.startswith("CARGO_") and k != "CARGO_HOME") and k not in {"RUSTFLAGS", "RUSTDOCFLAGS"}}
 env["CARGO_TARGET_DIR"] = str(TARGET)
 with tempfile.TemporaryDirectory() as tmp:
     work = Path(tmp) / "ws"
     shutil.copytree(ROOT, work, ignore=shutil.ignore_patterns("target", ".git"))
-    probes = [(crate, name, source) for crate, _, name, source, _ in HOOKS + GATE_PROBES + PAIR_PROBES] + [GATE_CONTROL, SPLIT_PROBE, SPLIT_CONTROL]
+    probes = [(crate, name, source) for crate, _, name, source, _ in HOOKS + GATE_PROBES + PAIR_PROBES + CHECKED_PROBES] + [GATE_CONTROL, SPLIT_PROBE, SPLIT_CONTROL, OUTCOMES_PROBE, OUTCOMES_HOT, CHECKED_CONTROL, PLAN_PROBE, PLAN_CONTROL]
     for crate, name, source in probes:
         bins = work / "crates" / crate / "src" / "bin"
         bins.mkdir(exist_ok=True)
@@ -272,7 +441,7 @@ with tempfile.TemporaryDirectory() as tmp:
     r = check(crate, name)
     expected = [f"error[E0599]: no method named `{m}` found" for m in SPLIT_METHODS]
     errors = [line for line in r.stderr.splitlines() if line.startswith("error[")]
-    if r.returncode == 0 or len(errors) != len(expected) or not all(any(line.startswith(e) for line in errors) for e in expected):
+    if r.returncode == 0 or len(errors) != len(expected) or not all(any(line.startswith(e) for line in errors) for e in expected) or f"due to {len(expected)} previous errors" not in r.stderr:
         sys.exit(f"FAIL {SPLIT}: a CustodyWrite bound alone reaches a method that makes a signature, or the probe fails for another reason (exit {r.returncode}): expected exactly these errors: {', '.join(expected)}\n{r.stderr}")
     print(f"{SPLIT}: prepare, bump, cancel, sign and sign_reserving through a CustodyWrite bound alone: exit {r.returncode}, {', '.join(expected)}")
     crate, name, _ = SPLIT_CONTROL
@@ -280,6 +449,52 @@ with tempfile.TemporaryDirectory() as tmp:
     if r.returncode != 0:
         sys.exit(f"FAIL control: prepare, bump, cancel, sign, sign_reserving and broadcast must build through a CustodySign bound (exit {r.returncode})\n{r.stderr}")
     print("control: prepare, bump, cancel, sign, sign_reserving and broadcast build through a CustodySign bound, exit 0")
+    crate, name, _ = OUTCOMES_PROBE
+    r = check(crate, name)
+    if r.returncode != 0:
+        sys.exit(f"FAIL {OUTCOMES}: a service over a backend known only to implement CustodyWrite must be built, renewed and run by pass_outcomes (exit {r.returncode})\n{r.stderr}")
+    print(f"{OUTCOMES}: Service::new, fee_cap, renew and pass_outcomes over a CustodyWrite bound alone: exit 0")
+    crate, name, _ = OUTCOMES_HOT
+    r = check(crate, name)
+    if r.returncode == 0 or not all(e in r.stderr for e in OUTCOMES_HOT_ERRORS):
+        sys.exit(f"FAIL {OUTCOMES}: the hot pass runs over a backend known only to implement CustodyWrite, or the probe fails for another reason (exit {r.returncode}): expected errors: {', '.join(OUTCOMES_HOT_ERRORS)}\n{r.stderr}")
+    print(f"{OUTCOMES}: pass over the same CustodyWrite bound alone: exit {r.returncode}, {', '.join(OUTCOMES_HOT_ERRORS)}")
+    failed = []
+    for crate, what, name, _, errors in CHECKED_PROBES:
+        r = check(crate, name)
+        if r.returncode == 0 or not all(e in r.stderr for e in errors):
+            failed.append(what)
+            print(f"FAIL {CHECKED}: {what} builds, or fails for another reason (exit {r.returncode}): expected errors: {', '.join(errors)}\n{r.stderr}")
+        else:
+            print(f"{CHECKED}: {what}: exit {r.returncode}, {', '.join(errors)}")
+    crate, name, _ = CHECKED_CONTROL
+    r = check(crate, name)
+    if r.returncode != 0:
+        failed.append(f"{CHECKED} control")
+        print(f"FAIL control: BitcoinNode::signed_as_planned must answer CheckedSigned, and its bytes must reach Gate::prepared through the manual adapter's Node (exit {r.returncode})\n{r.stderr}")
+    else:
+        print("control: BitcoinNode::signed_as_planned answers CheckedSigned, and its bytes reach Gate::prepared through the manual adapter's Node, exit 0")
+    crate, name, _ = PLAN_PROBE
+    r = check(crate, name)
+    expected = [f"error[E0616]: field `{f}` of struct `Planned` is private" for f in PLAN_FIELDS]
+    errors = [line for line in r.stderr.splitlines() if line.startswith("error[")]
+    if r.returncode == 0 or sorted(errors) != sorted(expected) or f"due to {len(expected)} previous errors" not in r.stderr:
+        failed.append(PLAN)
+        print(f"FAIL {PLAN}: a plan's fields can be changed by hand outside our node, or the probe fails for another reason (exit {r.returncode}): expected exactly these errors: {', '.join(expected)}\n{r.stderr}")
+    else:
+        print(f"{PLAN}: each of {', '.join(PLAN_FIELDS)} assigned outside our node: exit {r.returncode}, {len(expected)} E0616 errors and no other")
+    crate, name, _ = PLAN_CONTROL
+    r = check(crate, name)
+    if r.returncode != 0:
+        failed.append(f"{PLAN} control")
+        print(f"FAIL control: a plan's withdrawal, attempt, PSBT, txid, fee, change and coins must be readable through its accessors (exit {r.returncode})\n{r.stderr}")
+    else:
+        print("control: a plan's withdrawal, attempt, PSBT, txid, fee, change and coins read through its accessors, exit 0")
+    if failed:
+        sys.exit(f"FAIL {CHECKED} and {PLAN}: {'; '.join(failed)}")
 print(f"PASS {GATE}: the manual node broadcasts only gated bytes, and only the gate makes them")
 print(f"PASS {PAIR}: the gate takes only a prepared record, which only Gate::prepared makes, and gated bytes are never copied")
 print(f"PASS {SPLIT}: a method that makes a signature needs CustodySign; CustodyWrite alone reaches none")
+print(f"PASS {OUTCOMES}: the outcome pass runs over a backend without signing, and only the hot pass needs CustodySign")
+print(f"PASS {CHECKED}: only BitcoinNode::signed_as_planned makes CheckedSigned, which has no other constructor and no Clone, and its bytes still reach the post")
+print(f"PASS {PLAN}: a plan's fields are read through accessors and cannot be assigned outside our node")

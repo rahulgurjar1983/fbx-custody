@@ -21,24 +21,83 @@ use crate::BitcoinNode;
 
 /// A send our node funded and checked against its terms (the coins, the payment, the change to
 /// the house, the fee from the coins' values at most the cap), not signed.
+///
+/// Only [`BitcoinNode::planned`] makes one, and its fields are read, never changed, outside this
+/// module: what [`BitcoinNode::signed_as_planned`] checks a device's answer against is the plan
+/// our node made.
 #[derive(Clone)]
 pub struct Planned {
-    /// The withdrawal's id.
-    pub withdrawal: String,
-    /// The attempt's number.
-    pub attempt: u32,
-    /// The funded PSBT, base64: what the device signs.
-    pub psbt: String,
-    /// The transaction's id, which no witness changes.
-    pub txid: String,
-    /// The fee, the coins' values on our node less the outputs.
-    pub fee: u64,
-    /// The change output, if any.
-    pub change: Option<u32>,
-    /// The coins spent, in input order.
-    pub inputs: Vec<Outpoint>,
+    withdrawal: String,
+    attempt: u32,
+    psbt: String,
+    txid: String,
+    fee: u64,
+    change: Option<u32>,
+    inputs: Vec<Outpoint>,
     scripts: Vec<String>,
     values: Vec<u64>,
+}
+
+impl Planned {
+    /// The withdrawal's id.
+    #[must_use]
+    pub fn withdrawal(&self) -> &str {
+        &self.withdrawal
+    }
+
+    /// The attempt's number.
+    #[must_use]
+    pub const fn attempt(&self) -> u32 {
+        self.attempt
+    }
+
+    /// The funded PSBT, base64: what the device signs.
+    #[must_use]
+    pub fn psbt(&self) -> &str {
+        &self.psbt
+    }
+
+    /// The transaction's id, which no witness changes.
+    #[must_use]
+    pub fn txid(&self) -> &str {
+        &self.txid
+    }
+
+    /// The fee, the coins' values on our node less the outputs.
+    #[must_use]
+    pub const fn fee(&self) -> u64 {
+        self.fee
+    }
+
+    /// The change output, if any.
+    #[must_use]
+    pub const fn change(&self) -> Option<u32> {
+        self.change
+    }
+
+    /// The coins spent, in input order.
+    #[must_use]
+    pub fn inputs(&self) -> &[Outpoint] {
+        &self.inputs
+    }
+}
+
+/// A device's answer that [`BitcoinNode::signed_as_planned`] found to be the plan our node made,
+/// signed `SIGHASH_ALL` by the keys its coins pay.
+///
+/// Only that verifier makes one. It has no other constructor and is not `Clone`, and its bytes
+/// are read, never changed, through [`CheckedSigned::signed`].
+#[derive(Debug)]
+pub struct CheckedSigned {
+    signed: Signed,
+}
+
+impl CheckedSigned {
+    /// The checked bytes, as the attempt the plan names.
+    #[must_use]
+    pub const fn signed(&self) -> &Signed {
+        &self.signed
+    }
 }
 
 impl fmt::Debug for Planned {
@@ -176,7 +235,7 @@ impl BitcoinNode {
         &self,
         planned: &Planned,
         signed_hex: &str,
-    ) -> Result<Signed, CustodyError> {
+    ) -> Result<CheckedSigned, CustodyError> {
         let tx: Transaction = bitcoin::consensus::encode::deserialize_hex(signed_hex)
             .map_err(|_e| refused("the device's answer is no transaction"))?;
         if tx.compute_txid().to_string() != planned.txid {
@@ -248,15 +307,17 @@ impl BitcoinNode {
                 refused("an input's signature does not verify against the planned transaction")
             })?;
         }
-        Ok(Signed {
-            withdrawal: planned.withdrawal.clone(),
-            attempt: planned.attempt,
-            kind: AttemptKind::Send,
-            tx: bitcoin::consensus::encode::serialize_hex(&tx),
-            txid: planned.txid.clone(),
-            inputs: planned.inputs.clone(),
-            fee: planned.fee.into(),
-            change: planned.change,
+        Ok(CheckedSigned {
+            signed: Signed {
+                withdrawal: planned.withdrawal.clone(),
+                attempt: planned.attempt,
+                kind: AttemptKind::Send,
+                tx: bitcoin::consensus::encode::serialize_hex(&tx),
+                txid: planned.txid.clone(),
+                inputs: planned.inputs.clone(),
+                fee: planned.fee.into(),
+                change: planned.change,
+            },
         })
     }
 

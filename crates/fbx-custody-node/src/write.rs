@@ -15,7 +15,7 @@ use crate::{BitcoinNode, FINAL_CONFIRMATIONS, Link, VIEW_TRIES, View, moved};
 
 mod planned;
 
-pub use planned::Planned;
+pub use planned::{CheckedSigned, Planned};
 
 /// The fee rate a send pays, in satoshis per virtual byte. Certification sets testnet4's.
 pub const FEE_RATE: u64 = 2;
