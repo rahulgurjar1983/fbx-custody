@@ -144,8 +144,8 @@ this way. A row whose txid is not its bytes pages `exchange`, and nothing is bro
 - Verify: `python3 check/test_hooks.py`: `PASS
   a_raw_restore_or_a_hand_built_attempt_is_no_journal_provenance` (its probe fails with three
   E0308 errors and no other, and its control builds) and `PASS
-  journal_provenance_cannot_be_made_or_changed_by_hand` (its probes fail with exactly two E0451;
-  three E0616 and one E0277; one E0596 and three E0594). Then `cargo test -p fbx-custody-service
+  journal_provenance_cannot_be_made_or_changed_by_hand` (its probes fail with exactly two E0451
+  and two private-type errors; three E0616 and one E0277; one E0596 and three E0594). Then `cargo test -p fbx-custody-service
   --locked --lib only_bytes_that_decode_as_their_journal_row_are_restored`: `1 passed`, and
   `eval "$(check/bitcoind.sh)" && eval "$(check/exchange.sh)"` and `cargo test -p
   fbx-custody-service --locked --test withdrawals
