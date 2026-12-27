@@ -4,7 +4,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use fbx_custody_api::{Address, Custody, CustodyError, CustodyWrite, Network, Outpoint};
+use fbx_custody_api::{
+    Address, Custody, CustodyError, CustodySign, CustodyWrite, Network, Outpoint,
+};
 use fbx_custody_node::{BitcoinNode, Journal, Passphrase, UNLOCK_SECONDS, chain_network};
 use serde_json::{Value, json};
 

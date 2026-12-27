@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use fbx_custody_api::{
-    Address, AttemptKind, Broadcast, Custody, CustodyWrite, Outpoint, Signed, Status,
+    Address, AttemptKind, Broadcast, Custody, CustodySign, CustodyWrite, Outpoint, Signed, Status,
 };
 use fbx_custody_node::{BIRTH_WINDOW, BitcoinNode};
 use serde_json::{Value, json};
