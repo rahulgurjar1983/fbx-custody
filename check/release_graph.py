@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import re
+import select
 import socket
 import subprocess
 import sys
@@ -66,8 +67,7 @@ def graph(units):
 
 
 def outputs(units, name, binary, target_dir):
-    problems = []
-    expected = target_dir / TRIPLE / "release" / binary
+    problems, expected = [], target_dir / TRIPLE / "release" / binary
     built = [(u["package"], u["target"], u["kind"], u["executable"]) for u in units if u["executable"]]
     if built != [(name, binary, ["bin"], str(expected))] or not expected.is_file():
         problems.append(f"the one executable must be {name}'s {binary} at {expected}, on disk: the stream names {built}")
@@ -112,7 +112,7 @@ def release(name, binary, target_dir, *features):
 
 def money(binary, target_dir):
     units, problems = release(PACKAGE, binary, target_dir)
-    problems += judge(units, binary, target_dir)
+    problems = problems or judge(units, binary, target_dir)
     if not problems:
         executable = target_dir / TRIPLE / "release" / binary
         features = {u["package"]: u["features"] for u in units if u["package"] in FIRST_PARTY}
@@ -124,8 +124,8 @@ def hot_control(target_dir):
     service = "fbx-custody-service"
     units, problems = release(service, service, target_dir, "--features", "hot-wallet")
     missing, executable, rlib = outputs(units, service, service, target_dir)
-    if problems + missing:
-        return [f"control: the hot service: {p}" for p in problems + missing]
+    if problems or missing:
+        return [f"control: the hot service: {p}" for p in problems or missing]
     print(f"control: the hot service's {rlib.name} names {named(rlib)}, its executable {named(executable)}")
     if named(rlib) != [KEYLESS_COMMAND, *COMMANDS] or not HOT_CALLS <= set(named(executable)):
         return [f"control: the scan must find every one of {COMMANDS} in the hot service's node rlib, and {sorted(HOT_CALLS)} in its executable"]
@@ -140,12 +140,7 @@ def withdraws_nothing(executable, tmp):
         url = f"https://127.0.0.1:{listener.getsockname()[1]}"
         settings = {"JOURNAL": "ab" * 32, "INTERNAL_URL": url, "CA": tmp / "cert.pem", "CERT": tmp / "cert.pem", "KEY": tmp / "key.pem", "RAIL": "BTC/bitcoin-regtest"}
         r = subprocess.run([executable, "withdraw", "1"], env={f"FBX_CUSTODY_{k}": str(v) for k, v in settings.items()}, capture_output=True, text=True, timeout=60)
-        listener.setblocking(False)
-        try:
-            listener.accept()
-            connected = True
-        except BlockingIOError:
-            connected = False
+        connected = bool(select.select([listener], [], [], 0)[0])
     print(f"{PACKAGE} withdraw 1, release: exit {r.returncode}, connected {connected}, {r.stderr.strip()}")
     if (r.returncode, r.stdout, r.stderr, connected) != (2, "", f"{PACKAGE}: {NO_DEVICE}\n", False):
         return [f"{PACKAGE} withdraw in release must exit 2 saying only {NO_DEVICE!r}, with no connection: {r.stdout}{r.stderr}"]
@@ -167,8 +162,7 @@ def main():
             failed += money(binary, tmp / binary)
         shared = tmp / MONEY[0]
         failed += hot_control(shared)
-        manual = money(PACKAGE, shared)
-        failed += manual or withdraws_nothing(shared / TRIPLE / "release" / PACKAGE, tmp)
+        failed += money(PACKAGE, shared) or withdraws_nothing(shared / TRIPLE / "release" / PACKAGE, tmp)
     print(f"{time.monotonic() - started:.0f} s in all")
     if failed:
         sys.exit("\n".join(f"FAIL {OWNER}: {f}" for f in failed))

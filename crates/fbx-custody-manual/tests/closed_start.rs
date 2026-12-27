@@ -22,11 +22,9 @@ impl Recorder {
         let port = listener.local_addr().expect("an address").port();
         let (tell, peers) = channel();
         std::thread::spawn(move || {
-            while let Ok((_dropped, peer)) = listener.accept() {
-                if tell.send(peer).is_err() {
-                    break;
-                }
-            }
+            while let Ok((_dropped, peer)) = listener.accept()
+                && tell.send(peer).is_ok()
+            {}
         });
         Self { port, peers }
     }

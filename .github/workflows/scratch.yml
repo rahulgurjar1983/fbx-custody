@@ -10,11 +10,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tree: [red, green]
-        what: [graph, start]
+        include:
+          - {tree: tests-only, what: hooks graph start}
+          - {tree: posted-is-pub-crate, what: hooks}
+          - {tree: withdraw-connects-first, what: start graph}
+          - {tree: listener-takes-hot-settings, what: hooks start}
+          - {tree: closed-start-takes-hot-settings, what: start}
+          - {tree: refusal-shows-the-value, what: hooks start}
+          - {tree: empty-is-taken, what: hooks start}
+          - {tree: hot-service-refuses-too, what: hooks}
+          - {tree: ungated-signing-command, what: graph}
+          - {tree: manual-selects-the-hot-node, what: graph}
     env:
       WHAT: ${{ matrix.what }}
       TREE: ${{ matrix.tree }}
+      TESTS: bf8ac7c0da112e88b764d0e959167a3b1cf884f5
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -25,41 +35,25 @@ jobs:
           toolchain: 1.96.0
           components: rustfmt, clippy
       - run: |
-          if [ "$TREE" = red ]; then
-            git checkout origin/main -- crates/fbx-custody-service/src/lib.rs
+          if [ "$TREE" = tests-only ]; then
+            git checkout "$TESTS" -- crates check
             rm -r crates/fbx-custody-manual/src/bin
+            git diff --stat "$TESTS" -- crates check
+          else
+            python3 .github/mutate.py "$TREE"
+            git diff
           fi
-          git status --short
       - run: |
-          set -o pipefail
-          case "$WHAT" in
-            hooks) time python3 check/test_hooks.py ;;
-            graph)
-              time python3 check/release_graph.py
-              ;;
-            start)
-              eval "$(check/bitcoind.sh)"
-              cargo +1.96.0 test -p fbx-custody-manual --locked --test closed_start
-              ;;
-            lint)
-              time cargo +1.96.0 clippy -p fbx-custody-service -p fbx-custody-manual --lib --no-default-features --locked -- -D warnings
-              time cargo +1.96.0 clippy -p fbx-custody-service -p fbx-custody-manual --lib --bins --no-default-features --locked -- -D warnings || true
-              time cargo +1.96.0 clippy -p fbx-custody-manual --all-targets --locked -- -D warnings
-              export RUSTDOCFLAGS="-D warnings"
-              time cargo +1.96.0 doc --workspace --no-deps --locked
-              time cargo +1.96.0 doc --workspace --no-deps --locked --features fbx-custody-service/hot-wallet
-              ;;
-          esac
-      - if: ${{ always() && matrix.what == 'graph' && matrix.tree == 'green' }}
-        run: |
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/hot"
-          cargo +1.96.0 build -q --locked --release --target x86_64-unknown-linux-gnu --no-default-features --features hot-wallet -p fbx-custody-service --bin fbx-custody-service
-          cargo +1.96.0 build -q --locked --release --target x86_64-unknown-linux-gnu --no-default-features -p fbx-custody-manual --bin fbx-custody-daemon
-          for rlib in "$CARGO_TARGET_DIR"/x86_64-unknown-linux-gnu/release/deps/libfbx_custody_node-*.rlib; do
-            d="$(mktemp -d)"; (cd "$d" && ar x "$rlib")
-            echo "RLIB $rlib"
-            for n in testmempoolaccept walletprocesspsbt psbtbumpfee signrawtransactionwithwallet walletpassphrase loadwallet createwallet walletlock; do
-              echo "MEMBERS $n: $(cd "$d" && for f in *; do c="$(grep -aoF "$n" "$f" | wc -l)"; [ "$c" = 0 ] || printf '%s x%s; ' "$f" "$c"; done)"
-            done
-            strings -n 6 "$d/lib.rmeta" | grep -E 'psbtbumpfee|walletpassphrase|signrawtransactionwithwallet|loadwallet' | cut -c1-200 | sort | uniq -c | sed 's/^/STR /'
+          failed=""
+          for what in $WHAT; do
+            echo "== $TREE $what"
+            case "$what" in
+              hooks) python3 check/test_hooks.py || failed="$failed $what" ;;
+              graph) python3 check/release_graph.py || failed="$failed $what" ;;
+              start)
+                eval "$(check/bitcoind.sh)"
+                cargo +1.96.0 test -p fbx-custody-manual --locked --test closed_start || failed="$failed $what" ;;
+            esac
           done
+          echo "RESULT $TREE: failed:$failed"
+          [ -z "$failed" ]

@@ -187,7 +187,7 @@ no `Gated`.
 
 - Verify: `python3 check/test_hooks.py`: `PASS
   the_pass_cannot_make_gate_types_or_journal_provenance_or_call_the_raw_post` (its three in-crate
-  probes fail with exactly one E0451; five E0616 and three E0624; two E0603 and one E0624; its
+  probes fail with exactly one E0451; five E0616 and four E0624; two E0603 and one E0624; its
   control builds).
   Then `cargo test -p fbx-custody-service --locked --lib`: `PASS`, and `eval "$(check/bitcoind.sh)"
   && eval "$(check/exchange.sh)"` and `cargo test -p fbx-custody-manual --locked --test session
@@ -203,9 +203,9 @@ the crate has no constructor; planning, the verifier, restore, relay and reads s
 test fixtures opt in, so they behave as before. Signing gets its fence in part 1b.
 
 Since part 2a no library selects the node's `hot-wallet` without condition: a service or manual
-build has it only through its own feature `hot-wallet`, or through the drill when the drill is
-built in the same invocation. A build of the whole workspace, or of the service package without
-`--bin` and without the feature, builds no service binary.
+build has it only through its own feature `hot-wallet`, or when the same invocation selects the
+node's, as the drill or `--features fbx-custody-node/hot-wallet` does. A build of the whole
+workspace, or of the service package without `--bin` and the feature, builds no service binary.
 
 - Verify: `python3 check/test_hooks.py`: `PASS a_keyless_node_has_no_wallet_opener` (each probe
   builds the node alone with `--no-default-features`: exactly four errors with no feature and with
@@ -244,6 +244,18 @@ not turn on: its device emulator needs both, and a `test-util` build without it 
   `Hot`, `hot_prepared`, `pilot_wallet` or `passphrase`; the same programs build with
   `hot-wallet`; the keyless control builds; `cargo tree` shows the node without `hot-wallet` for
   the service and the manual crate, with no feature and with `test-util`).
+
+## The money binaries, closed (spec 6 slice S6a part 2b)
+
+`fbx-custody-daemon` and `fbx-custody-laptop` exist and refuse to start: no core dumps, then exit 2
+with one line, before any certificate or connection. They, `fbx-custody-manual` and a keyless
+service refuse `FBX_BITCOIN_PILOT` and `FBX_BITCOIN_PASSPHRASE_FILE` when set, by name, not value.
+`check/release_graph.py` builds each binary alone and reads the compiler's own record of it.
+
+- Verify: `python3 check/release_graph_selftest.py && python3 check/release_graph.py`: `PASS
+  the_money_release_cannot_open_or_sign_with_the_hot_wallet`. Then `python3 check/test_hooks.py`:
+  `PASS a_keyless_service_refuses_the_hot_wallet_settings`, and `cargo test -p fbx-custody-manual
+  --locked --test closed_start`: `PASS`.
 
 ## The token's own decode (spec 6 slice S5c part 2e-2b)
 

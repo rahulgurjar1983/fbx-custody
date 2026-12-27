@@ -1,6 +1,5 @@
-//! `fbx-custody-daemon`: the custody host's keyless daemon (spec 6 slice S6a), closed.
-//!
-//! It refuses to start: it reads no certificate and contacts neither the exchange nor a node.
+//! `fbx-custody-daemon`: the custody host's keyless daemon (spec 6 slice S6a), closed: it
+//! reads no certificate and contacts neither the exchange nor a node.
 
 use std::process::ExitCode;
 

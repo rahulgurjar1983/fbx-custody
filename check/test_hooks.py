@@ -1071,7 +1071,6 @@ fn main() {
 }
 """,
 )
-HOT_SETTINGS = ["FBX_BITCOIN_PILOT", "FBX_BITCOIN_PASSPHRASE_FILE"]
 
 env = {k: v for k, v in os.environ.items() if not (k.startswith("CARGO_") and k != "CARGO_HOME") and k not in {"RUSTFLAGS", "RUSTDOCFLAGS"}}
 env["CARGO_TARGET_DIR"] = str(TARGET)
@@ -1254,11 +1253,9 @@ with tempfile.TemporaryDirectory() as tmp:
         sys.exit(f"FAIL {KEYLESS_SERVICE}: {'; '.join(failed)}")
     crate, name, _ = KEYLESS_SETTINGS_PROBE
     for features in ((), ("--features", "hot-wallet")):
-        cmd = [*CARGO, "build", "-p", crate, "--no-default-features", *features, "--bin", name, "--locked", "--color", "never"]
-        r = subprocess.run(cmd, cwd=work, env=env, capture_output=True, text=True)
-        if r.returncode != 0:
-            sys.exit(f"FAIL {KEYLESS_SETTINGS}: the probe must build: `{' '.join(cmd[1:])}` (exit {r.returncode})\n{r.stderr}")
-        for given in [{}] + [{setting: value} for setting in HOT_SETTINGS for value in ("", "/poison/value")]:
+        cmd = [*CARGO, "build", "-p", crate, "--no-default-features", *features, "--bin", name, "--locked", "--quiet"]
+        subprocess.run(cmd, cwd=work, env=env, check=True)
+        for given in [{}] + [{setting: value} for setting in ("FBX_BITCOIN_PILOT", "FBX_BITCOIN_PASSPHRASE_FILE") for value in ("", "/poison/value")]:
             r = subprocess.run([TARGET / "debug" / name], env=given, capture_output=True, text=True)
             refused = [f"{setting}: is set: only the hot service takes it" for setting in given if not features]
             expected = "".join(refused or ["FBX_CUSTODY_JOURNAL: must be set"]) + "\n"

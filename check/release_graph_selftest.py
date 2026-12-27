@@ -20,8 +20,7 @@ HOT_NODE = "fbx-custody-node has the features hot-wallet"
 STREAMS = {
     "the drill's recorded contaminated stream": (DRILL, [HOT_NODE, "fbx-custody-drill is in the build", "the one executable", "rlib must be under"]),
     "a hot node under a keyless service": (DAEMON.replace(NODE, NODE.replace('"features":[]', '"features":["hot-wallet"]')), [HOT_NODE]),
-    "a service with test-util": (DAEMON.replace(SERVICE, SERVICE.replace('"features":[]', '"features":["test-util"]')), ["fbx-custody-service has the features test-util"]),
-    "a service with image-run": (DAEMON.replace(SERVICE, SERVICE.replace('"features":[]', '"features":["image-run"]')), ["fbx-custody-service has the features image-run"]),
+    "a service with image-run and test-util": (DAEMON.replace(SERVICE, SERVICE.replace('"features":[]', '"features":["test-util","image-run"]')), ["fbx-custody-service has the features image-run, test-util"]),
     "the Ethereum crate": (API.replace("fbx-custody-api", "fbx-custody-ethereum") + DAEMON, ["fbx-custody-ethereum is in the build"]),
     "bip39": (third_party("bip39") + DAEMON, ["bip39, a mnemonic parser"]),
     "tiny-bip39": (third_party("tiny-bip39") + DAEMON, ["tiny-bip39, a mnemonic parser"]),
@@ -45,16 +44,6 @@ FILES |= {
 }
 
 
-def problems(tmp, stream, rlib=KEYLESS, executable=b""):
-    release = tmp / check.TRIPLE / "release"
-    (release / "deps").mkdir(parents=True)
-    for path, data in ((release / "deps" / "libfbx_custody_node-b06c5f9048891b63.rlib", rlib), (release / "fbx-custody-daemon", executable)):
-        if data is not None:
-            path.write_bytes(data)
-    units, found = check.read(stream.replace("/TARGET", str(tmp)))
-    return found + check.judge(units, "fbx-custody-daemon", tmp)
-
-
 def main():
     cases = {"the daemon's recorded stream": (DAEMON, KEYLESS, b"", [])}
     cases |= {what: (stream, KEYLESS, b"", texts) for what, (stream, texts) in STREAMS.items()}
@@ -62,7 +51,13 @@ def main():
     fails = 0
     for what, (stream, rlib, executable, texts) in cases.items():
         with tempfile.TemporaryDirectory() as tmp:
-            found = problems(Path(tmp).resolve(), stream, rlib, executable)
+            release = Path(tmp).resolve() / check.TRIPLE / "release"
+            (release / "deps").mkdir(parents=True)
+            for path, data in ((release / "deps" / "libfbx_custody_node-b06c5f9048891b63.rlib", rlib), (release / "fbx-custody-daemon", executable)):
+                if data is not None:
+                    path.write_bytes(data)
+            units, found = check.read(stream.replace("/TARGET", str(Path(tmp).resolve())))
+            found += check.judge(units, "fbx-custody-daemon", Path(tmp).resolve())
         strange = [f for f in found if not any(text in f for text in texts)]
         if strange or not all(any(text in f for f in found) for text in texts):
             fails += 1

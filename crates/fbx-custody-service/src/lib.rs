@@ -197,8 +197,7 @@ pub fn no_core_dumps() -> Result<(), Refused> {
 
 /// Refuses `FBX_BITCOIN_PILOT` and `FBX_BITCOIN_PASSPHRASE_FILE` when set, even to nothing.
 ///
-/// Only the hot service takes them. Every keyless path calls this before it reads a setting: a
-/// keyless [`Settings::from_env`], [`Listener::from_env`] and [`refuse_closed`].
+/// [`Listener::from_env`], a keyless [`Settings::from_env`] and [`refuse_closed`] call it first.
 ///
 /// # Errors
 /// The first of the two that is set, named, never its value.
@@ -215,10 +214,9 @@ pub fn refuse_hot_settings() -> Result<(), Refused> {
 /// settings refused, then `closed`, on standard error, with [`EXIT_REFUSED`].
 #[must_use]
 pub fn refuse_closed(binary: &str, closed: &str) -> std::process::ExitCode {
-    match no_core_dumps().and_then(|()| refuse_hot_settings()) {
-        Ok(()) => eprintln!("{binary}: {closed}"),
-        Err(refused) => eprintln!("{binary}: {refused}"),
-    }
+    let start = no_core_dumps().and_then(|()| refuse_hot_settings());
+    let said = start.map_or_else(|refused| refused.to_string(), |()| closed.to_owned());
+    eprintln!("{binary}: {said}");
     std::process::ExitCode::from(EXIT_REFUSED)
 }
 
@@ -330,12 +328,10 @@ impl fmt::Debug for Listener {
 
 impl Listener {
     /// Reads and checks `FBX_CUSTODY_JOURNAL`, `FBX_CUSTODY_INTERNAL_URL`, `FBX_CUSTODY_CA`,
-    /// `FBX_CUSTODY_CERT` and `FBX_CUSTODY_KEY` (spec 3a-3 section 3), for a reader that holds no
-    /// hot wallet.
+    /// `FBX_CUSTODY_CERT` and `FBX_CUSTODY_KEY` (spec 3a-3 section 3).
     ///
     /// # Errors
-    /// A setting of the hot wallet, as [`refuse_hot_settings`]; a missing or empty setting, or one
-    /// section 3 refuses, named.
+    /// As [`refuse_hot_settings`]; a missing or empty setting, or one section 3 refuses, named.
     pub fn from_env() -> Result<Self, Refused> {
         refuse_hot_settings()?;
         Self::read()
@@ -397,8 +393,8 @@ impl Settings {
     /// Reads and checks every setting that needs no answer from the exchange.
     ///
     /// # Errors
-    /// A missing or empty setting, or one section 3 refuses, named; without the feature
-    /// `hot-wallet`, a setting of the hot wallet, as [`refuse_hot_settings`].
+    /// A missing or empty setting, or one section 3 refuses, named; without `hot-wallet`, also as
+    /// [`refuse_hot_settings`].
     pub fn from_env() -> Result<Self, Refused> {
         #[cfg(feature = "hot-wallet")]
         let listener = Listener::read()?;
