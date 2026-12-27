@@ -538,7 +538,7 @@ lines, its owner red first on hosted CI):
 | --- | --- | --- |
 | 1a | Node: wallet-opening constructors, passphrase and unlock behind `hot-wallet`; existing users opt in | `a_keyless_node_has_no_wallet_opener` (built: `check/test_hooks.py:801-950`) |
 | 1b | Node: signing implementation and signing calls behind `hot-wallet` | `a_keyless_node_cannot_sign` |
-| 2a | Service: hot policy, settings, `pass` and `tick`, `hot_prepared`; shared private serializer; hot binary and Dockerfile opt in | `the_keyless_service_has_no_hot_pass` |
+| 2a | Service: hot policy, settings, `pass` and `tick`, `hot_prepared`; shared private serializer; remove the service library's unconditional selection of the node's `hot-wallet` (part 1a made the hot binary and Dockerfile opt in; until 2a every service and manual build is hot) | `the_keyless_service_has_no_hot_pass` |
 | 2b | Daemon and laptop targets (closed start-up) and the release artifact checker | `the_money_release_cannot_open_or_sign_with_the_hot_wallet` |
 | 3a | Atomic renewal; a dead epoch never comes back | `a_late_renewal_cannot_republish_a_dead_epoch` |
 | 3b | Supervisor on its own thread; bounded monitor progress | `a_blocked_device_cannot_keep_a_dead_monitor_alive` |

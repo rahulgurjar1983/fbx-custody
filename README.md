@@ -197,6 +197,11 @@ the crate has no constructor; planning, the verifier, restore, relay and reads s
 (its feature `hot-wallet`, which its binary needs and the `Dockerfile` selects), the drill and the
 test fixtures opt in, so they behave as before. Signing gets its fence in part 1b.
 
+This part fences no binary yet. The service library still selects the node's `hot-wallet`
+without condition, so every service and manual build has the hot wallet until part 2a removes
+that selection. A build of the whole workspace, or of the service package without `--bin`
+and without the feature, now builds no service binary.
+
 - Verify: `python3 check/test_hooks.py`: `PASS a_keyless_node_has_no_wallet_opener` (each probe
   builds the node alone with `--no-default-features`: exactly four errors with no feature and with
   `test-util`, and four inside the crate; the same programs build with `hot-wallet`; the keyless
