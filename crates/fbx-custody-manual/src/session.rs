@@ -18,7 +18,7 @@ use fbx_custody_api::{
     Address, Amount, AttemptKind, Broadcast, CustodyError, CustodyWrite, Outpoint, Signed, Status,
     Terms,
 };
-use fbx_custody_node::{BitcoinNode, Planned};
+use fbx_custody_node::{BitcoinNode, CheckedSigned, Planned};
 use fbx_custody_service::{
     Attempt, CallError, Clock, Exchange, FIRST_CALL_BOUND, Fenced, Gate, Gated, Learned, Lease,
     Prepared, RailState, Renewal, Verdict, VerifiedRun, Watch, Withdrawal, WithdrawalState,
@@ -79,11 +79,16 @@ pub trait Node: Send + Sync {
         fee_cap: u64,
     ) -> impl Future<Output = Result<Planned, CustodyError>> + Send;
 
-    /// The device's answer as the attempt `planned` names, only if it is that plan.
+    /// The device's answer as the attempt `planned` names, only if it is that plan: a
+    /// [`CheckedSigned`], which only [`BitcoinNode::signed_as_planned`] makes.
     ///
     /// # Errors
     /// Any difference from the plan, or a signature that is not `SIGHASH_ALL`.
-    fn signed_as_planned(&self, planned: &Planned, hex: &str) -> Result<Signed, CustodyError>;
+    fn signed_as_planned(
+        &self,
+        planned: &Planned,
+        hex: &str,
+    ) -> Result<CheckedSigned, CustodyError>;
 
     /// A journaled attempt as a [`Signed`]: data to read and watch, which [`Node::broadcast`] does
     /// not take.
@@ -125,7 +130,11 @@ impl Node for BitcoinNode {
         Self::planned(self, terms, fee_cap).await
     }
 
-    fn signed_as_planned(&self, planned: &Planned, hex: &str) -> Result<Signed, CustodyError> {
+    fn signed_as_planned(
+        &self,
+        planned: &Planned,
+        hex: &str,
+    ) -> Result<CheckedSigned, CustodyError> {
         Self::signed_as_planned(self, planned, hex)
     }
 
@@ -651,7 +660,7 @@ where
             ))
         })?;
         let fenced = self.fenced()?;
-        let signed = session.node.signed_as_planned(planned, &hex).map_err(|e| {
+        let checked = session.node.signed_as_planned(planned, &hex).map_err(|e| {
             Ended::Refused(format!(
                 "withdrawal {id}: the device's answer is refused before posting: {}",
                 detail(&e)
@@ -666,7 +675,7 @@ where
             .min(deadline.saturating_sub(session.lease.now()));
         let posted = self
             .gate
-            .prepared(&session.exchange, fenced, id, &signed, bound)
+            .prepared(&session.exchange, fenced, id, checked.signed(), bound)
             .await
             .map_err(|e| match e {
                 refusal @ CallError::Answer {
@@ -677,7 +686,7 @@ where
                     "withdrawal {id}: prepared was sent and its outcome is not known: read the journal (watch) before any next step"
                 )),
             })?;
-        drop(signed);
+        drop(checked);
         Ok(posted)
     }
 

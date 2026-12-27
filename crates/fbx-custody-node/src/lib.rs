@@ -7,7 +7,7 @@
 
 mod write;
 
-pub use write::{FEE_RATE, Planned, SCAN_BLOCKS, SCAN_CHUNK};
+pub use write::{CheckedSigned, FEE_RATE, Planned, SCAN_BLOCKS, SCAN_CHUNK};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
