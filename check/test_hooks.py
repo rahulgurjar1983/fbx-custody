@@ -467,25 +467,31 @@ with tempfile.TemporaryDirectory() as tmp:
             print(f"FAIL {CHECKED}: {what} builds, or fails for another reason (exit {r.returncode}): expected errors: {', '.join(errors)}\n{r.stderr}")
         else:
             print(f"{CHECKED}: {what}: exit {r.returncode}, {', '.join(errors)}")
-    if failed:
-        sys.exit(f"FAIL {CHECKED}: {'; '.join(failed)}")
     crate, name, _ = CHECKED_CONTROL
     r = check(crate, name)
     if r.returncode != 0:
-        sys.exit(f"FAIL control: BitcoinNode::signed_as_planned must answer CheckedSigned, and its bytes must reach Gate::prepared through the manual adapter's Node (exit {r.returncode})\n{r.stderr}")
-    print("control: BitcoinNode::signed_as_planned answers CheckedSigned, and its bytes reach Gate::prepared through the manual adapter's Node, exit 0")
+        failed.append(f"{CHECKED} control")
+        print(f"FAIL control: BitcoinNode::signed_as_planned must answer CheckedSigned, and its bytes must reach Gate::prepared through the manual adapter's Node (exit {r.returncode})\n{r.stderr}")
+    else:
+        print("control: BitcoinNode::signed_as_planned answers CheckedSigned, and its bytes reach Gate::prepared through the manual adapter's Node, exit 0")
     crate, name, _ = PLAN_PROBE
     r = check(crate, name)
     expected = [f"error[E0616]: field `{f}` of struct `Planned` is private" for f in PLAN_FIELDS]
     errors = [line for line in r.stderr.splitlines() if line.startswith("error[")]
     if r.returncode == 0 or sorted(errors) != sorted(expected) or f"due to {len(expected)} previous errors" not in r.stderr:
-        sys.exit(f"FAIL {PLAN}: a plan's fields can be changed by hand outside our node, or the probe fails for another reason (exit {r.returncode}): expected exactly these errors: {', '.join(expected)}\n{r.stderr}")
-    print(f"{PLAN}: each of {', '.join(PLAN_FIELDS)} assigned outside our node: exit {r.returncode}, {len(expected)} E0616 errors and no other")
+        failed.append(PLAN)
+        print(f"FAIL {PLAN}: a plan's fields can be changed by hand outside our node, or the probe fails for another reason (exit {r.returncode}): expected exactly these errors: {', '.join(expected)}\n{r.stderr}")
+    else:
+        print(f"{PLAN}: each of {', '.join(PLAN_FIELDS)} assigned outside our node: exit {r.returncode}, {len(expected)} E0616 errors and no other")
     crate, name, _ = PLAN_CONTROL
     r = check(crate, name)
     if r.returncode != 0:
-        sys.exit(f"FAIL control: a plan's withdrawal, attempt, PSBT, txid, fee, change and coins must be readable through its accessors (exit {r.returncode})\n{r.stderr}")
-    print("control: a plan's withdrawal, attempt, PSBT, txid, fee, change and coins read through its accessors, exit 0")
+        failed.append(f"{PLAN} control")
+        print(f"FAIL control: a plan's withdrawal, attempt, PSBT, txid, fee, change and coins must be readable through its accessors (exit {r.returncode})\n{r.stderr}")
+    else:
+        print("control: a plan's withdrawal, attempt, PSBT, txid, fee, change and coins read through its accessors, exit 0")
+    if failed:
+        sys.exit(f"FAIL {CHECKED} and {PLAN}: {'; '.join(failed)}")
 print(f"PASS {GATE}: the manual node broadcasts only gated bytes, and only the gate makes them")
 print(f"PASS {PAIR}: the gate takes only a prepared record, which only Gate::prepared makes, and gated bytes are never copied")
 print(f"PASS {SPLIT}: a method that makes a signature needs CustodySign; CustodyWrite alone reaches none")
