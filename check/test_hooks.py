@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -797,6 +798,68 @@ async fn routed_from_the_pass(
     }
 }
 """
+KEYLESS = "a_keyless_node_has_no_wallet_opener"
+KEYLESS_PROBE = (
+    "fbx-custody-node",
+    "fbx-keyless-opener-probe",
+    """//! Probe: the node's constructors that load, create or open a wallet able to hold keys, and the
+//! wallet's passphrase, named from outside the crate.
+
+fn main() {
+    let _connect = fbx_custody_node::BitcoinNode::connect;
+    let _pilot = fbx_custody_node::BitcoinNode::connect_pilot;
+    let _unlock = fbx_custody_node::BitcoinNode::connect_pilot_with_unlock;
+    let _passphrase = fbx_custody_node::Passphrase::new;
+}
+""",
+)
+KEYLESS_ERRORS = [
+    "error[E0599]: no associated function or constant named `connect` found for struct `BitcoinNode` in the current scope",
+    "error[E0599]: no associated function or constant named `connect_pilot` found for struct `BitcoinNode` in the current scope",
+    "error[E0599]: no associated function or constant named `connect_pilot_with_unlock` found for struct `BitcoinNode` in the current scope",
+    "error[E0433]: cannot find `Passphrase` in `fbx_custody_node`",
+]
+KEYLESS_INCRATE = """
+/// Probe: the wallet's opening, its supervision and the passphrase's holder, named inside the node.
+#[allow(dead_code, reason = "a compile probe")]
+fn opened_inside_the_node(node: &BitcoinNode) {
+    let _open = BitcoinNode::open;
+    let _supervise = supervise;
+    let _opening = open_call_lock;
+    let _pilot = &node.pilot;
+}
+"""
+KEYLESS_INCRATE_ERRORS = [
+    "error[E0599]: no associated function or constant named `open` found for struct `BitcoinNode` in the current scope",
+    "error[E0425]: cannot find value `supervise` in this scope",
+    "error[E0425]: cannot find value `open_call_lock` in this scope",
+    "error[E0609]: no field `pilot` on type `&BitcoinNode`",
+]
+KEYLESS_CONTROL = (
+    "fbx-custody-node",
+    "fbx-keyless-control-probe",
+    """//! Probe: planning, the verifier's types and the `CustodyWrite` bound, in a node build without
+//! the hot wallet.
+
+use fbx_custody_api::{CustodyError, CustodyWrite, Terms};
+use fbx_custody_node::{BitcoinNode, CheckedSigned, Planned};
+
+fn writes<B: CustodyWrite>() {}
+
+async fn planned(node: &BitcoinNode, terms: &Terms) -> Result<Planned, CustodyError> {
+    node.planned(terms, 1).await
+}
+
+fn main() {
+    writes::<BitcoinNode>();
+    let _verifier: fn(&BitcoinNode, &Planned, &str) -> Result<CheckedSigned, CustodyError> =
+        BitcoinNode::signed_as_planned;
+    let _attempt: fn(&Planned) -> u32 = Planned::attempt;
+    let _planned = planned;
+}
+""",
+)
+NODE_LINE = re.compile(r"fbx-custody-node v\S+ \(.*\) \[(.*?)\]")
 
 env = {k: v for k, v in os.environ.items() if not (k.startswith("CARGO_") and k != "CARGO_HOME") and k not in {"RUSTFLAGS", "RUSTDOCFLAGS"}}
 env["CARGO_TARGET_DIR"] = str(TARGET)
@@ -805,12 +868,88 @@ with tempfile.TemporaryDirectory() as tmp:
     shutil.copytree(ROOT, work, ignore=shutil.ignore_patterns("target", ".git"))
     probes = [(crate, name, source) for crate, _, name, source, _ in HOOKS + GATE_PROBES + PAIR_PROBES + CHECKED_PROBES] + [GATE_CONTROL, SPLIT_PROBE, SPLIT_CONTROL, OUTCOMES_PROBE, OUTCOMES_HOT, CHECKED_CONTROL, PLAN_PROBE, PLAN_CONTROL]
     probes += [("fbx-custody-manual", name, source) for _, _, name, source, _, _ in PROVENANCE_PROBES + SEAL_PROBES] + [PROVENANCE_CONTROL, FIXTURE_POST[:3]]
+    probes += [KEYLESS_PROBE, KEYLESS_CONTROL]
     for crate, name, source in probes:
         bins = work / "crates" / crate / "src" / "bin"
         bins.mkdir(exist_ok=True)
         (bins / f"{name}.rs").write_text(source)
 
-    def check(crate, name, *profile, features=("--features", "test-util")):
+    def node_alone(target, features):
+        cmd = [*CARGO, "check", "-p", "fbx-custody-node", "--no-default-features", *features, *target, "--locked", "--color", "never"]
+        return " ".join(cmd[1:]), subprocess.run(cmd, cwd=work, env=env, capture_output=True, text=True)
+
+    def exactly(r, expected):
+        got = sorted(line for line in r.stderr.splitlines() if line.startswith("error["))
+        due = "due to 1 previous error" if len(expected) == 1 else f"due to {len(expected)} previous errors"
+        return r.returncode != 0 and got == sorted(expected) and due in r.stderr
+
+    def node_features(packages, features=()):
+        cmd = [*CARGO, "tree", "--locked", *[a for p in packages for a in ("-p", p)], "--no-default-features", *features, "-e", "normal,build", "--prefix", "none", "--format", "{p} [{f}]", "--color", "never"]
+        r = subprocess.run(cmd, cwd=work, env=env, capture_output=True, text=True)
+        found = [m.group(1) for m in map(NODE_LINE.match, r.stdout.splitlines()) if m]
+        features = None if r.returncode != 0 or not found else {f for line in found for f in line.split(",") if f}
+        return " ".join(cmd[1:]), r, features
+
+    failed = []
+    _, name, _ = KEYLESS_PROBE
+    for features in ((), ("--features", "test-util")):
+        cmd, r = node_alone(("--bin", name), features)
+        if exactly(r, KEYLESS_ERRORS):
+            print(f"{KEYLESS}: `{cmd}`: exit {r.returncode}, exactly {len(KEYLESS_ERRORS)} errors: {'; '.join(KEYLESS_ERRORS)}")
+        else:
+            failed.append(f"`{cmd}`")
+            print(f"FAIL {KEYLESS}: a node build without hot-wallet names connect, connect_pilot, connect_pilot_with_unlock or Passphrase, or the probe fails for another reason: `{cmd}` (exit {r.returncode}): expected exactly these errors: {'; '.join(KEYLESS_ERRORS)}\n{r.stderr}")
+    cmd, r = node_alone(("--bin", name), ("--features", "test-util,hot-wallet"))
+    if r.returncode != 0:
+        failed.append(f"control `{cmd}`")
+        print(f"FAIL control: the same probe must build with hot-wallet: `{cmd}` (exit {r.returncode})\n{r.stderr}")
+    else:
+        print(f"control: `{cmd}`: the same probe builds, exit 0")
+    lib_rs = work / "crates" / "fbx-custody-node" / "src" / "lib.rs"
+    node_lib = lib_rs.read_text()
+    lib_rs.write_text(node_lib + KEYLESS_INCRATE)
+    cmd, r = node_alone(("--lib",), ("--features", "test-util"))
+    if exactly(r, KEYLESS_INCRATE_ERRORS):
+        print(f"{KEYLESS}: in-crate probe, `{cmd}`: exit {r.returncode}, exactly {len(KEYLESS_INCRATE_ERRORS)} errors: {'; '.join(KEYLESS_INCRATE_ERRORS)}")
+    else:
+        failed.append(f"in-crate `{cmd}`")
+        print(f"FAIL {KEYLESS}: inside a node build without hot-wallet the wallet's opening, its supervision or the pilot's passphrase holder is named, or the probe fails for another reason: `{cmd}` (exit {r.returncode}): expected exactly these errors: {'; '.join(KEYLESS_INCRATE_ERRORS)}\n{r.stderr}")
+    cmd, r = node_alone(("--lib",), ("--features", "test-util,hot-wallet"))
+    lib_rs.write_text(node_lib)
+    if r.returncode != 0:
+        failed.append(f"in-crate control `{cmd}`")
+        print(f"FAIL control: the same in-crate probe must build with hot-wallet: `{cmd}` (exit {r.returncode})\n{r.stderr}")
+    else:
+        print(f"control: in-crate, `{cmd}`: the same probe builds, exit 0")
+    _, name, _ = KEYLESS_CONTROL
+    cmd, r = node_alone(("--bin", name), ())
+    if r.returncode != 0:
+        failed.append(f"keyless control `{cmd}`")
+        print(f"FAIL control: planning, signed_as_planned's types and the CustodyWrite bound must build without hot-wallet: `{cmd}` (exit {r.returncode})\n{r.stderr}")
+    else:
+        print(f"control: `{cmd}`: planning, signed_as_planned's types and the CustodyWrite bound build without hot-wallet, exit 0")
+    cmd, r, alone = node_features(["fbx-custody-node"])
+    if alone is None or "hot-wallet" in alone:
+        failed.append(f"`{cmd}`")
+        print(f"FAIL {KEYLESS}: the node alone with no default features has hot-wallet, or its features cannot be read: `{cmd}` (exit {r.returncode}): {alone}\n{r.stdout}{r.stderr}")
+    else:
+        print(f"{KEYLESS}: `{cmd}`: fbx-custody-node features {sorted(alone)}, no hot-wallet")
+    cmd, r, alone = node_features(["fbx-custody-node"], ("--features", "test-util"))
+    if alone != {"test-util"}:
+        failed.append(f"`{cmd}`")
+        print(f"FAIL {KEYLESS}: test-util alone must enable exactly test-util on the node, not hot-wallet: `{cmd}` (exit {r.returncode}): {alone}\n{r.stdout}{r.stderr}")
+    else:
+        print(f"{KEYLESS}: `{cmd}`: fbx-custody-node features ['test-util'], no hot-wallet")
+    cmd, r, mixed = node_features(["fbx-custody-node", "fbx-custody-drill"])
+    if mixed is None or "hot-wallet" not in mixed:
+        failed.append(f"contamination control `{cmd}`")
+        print(f"FAIL control: the node built in one invocation with the drill, which opts in, must show hot-wallet, so the probes above build the node alone: `{cmd}` (exit {r.returncode}): {mixed}\n{r.stdout}{r.stderr}")
+    else:
+        print(f"control: `{cmd}`: built with the drill the node has {sorted(mixed)}, so each probe above builds the node in its own invocation")
+    if failed:
+        sys.exit(f"FAIL {KEYLESS}: {'; '.join(failed)}")
+
+    def check(crate, name, *profile, features=("--features", "test-util,fbx-custody-node/hot-wallet")):
         return subprocess.run([*CARGO, "check", "-p", crate, *features, "--bin", name, "--locked", "--color", "never", *profile], cwd=work, env=env, capture_output=True, text=True)
 
     for crate, hook, name, _, missing in HOOKS:
@@ -853,7 +992,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
     def check_lib(source):
         pass_rs.write_text(original + source)
-        return subprocess.run([*CARGO, "check", "-p", "fbx-custody-service", "--features", "test-util", "--lib", "--locked", "--color", "never"], cwd=work, env=env, capture_output=True, text=True)
+        return subprocess.run([*CARGO, "check", "-p", "fbx-custody-service", "--features", "test-util,hot-wallet", "--lib", "--locked", "--color", "never"], cwd=work, env=env, capture_output=True, text=True)
 
     for what, source, expected in INCRATE_PROBES:
         r = check_lib(source)
@@ -967,6 +1106,7 @@ with tempfile.TemporaryDirectory() as tmp:
         print("control: an attempt watch and withdrawals answered restores through the manual node, becomes Restored against its row on the same exchange, and reaches Gate::prepared as Sealed::Journaled and Posted::read_back, exit 0")
     if failed:
         sys.exit(f"FAIL {PROVENANCE} and {SEALED}: {'; '.join(failed)}")
+print(f"PASS {KEYLESS}: a node build without hot-wallet, alone or with test-util, has no connect, connect_pilot, connect_pilot_with_unlock, Passphrase, wallet opening or its supervision; with hot-wallet they build; planning and the verifier build without it; test-util does not turn hot-wallet on")
 print(f"PASS {GATE}: the manual node broadcasts only gated bytes, and only the gate makes them")
 print(f"PASS {PAIR}: the gate takes only a prepared record, which only Gate::prepared makes, and gated bytes are never copied")
 print(f"PASS {SPLIT}: a method that makes a signature needs CustodySign; CustodyWrite alone reaches none")
