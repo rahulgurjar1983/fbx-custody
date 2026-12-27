@@ -151,6 +151,26 @@ this way. A row whose txid is not its bytes pages `exchange`, and nothing is bro
   fbx-custody-service --locked --test withdrawals
   a_journal_row_whose_txid_is_not_its_bytes_is_never_broadcast`: `PASS`.
 
+## Sealed posts and read-back (spec 6 slice S5c part 2e-1)
+
+`Gate::prepared` posts only a `Sealed` value: `Checked`, the verifier's `CheckedSigned`, or
+`Journaled`, `Restored` bytes read through the same `Exchange` client. Bytes of a withdrawal other
+than the id are refused with `CallError::Unsent`, and nothing is sent. The answer is a `Posted`:
+the record's position and the attempt's withdrawal, number and txid, with no bytes and no route
+to `Gated`. Only `Posted::read_back`, given `Restored` bytes of the same attempt through the same
+client, makes the `Prepared` that the gate takes. The raw serializer is private. The hot pass
+posts its own signatures through a crate-private route. Fixtures use `Exchange::prepared_for_test`,
+which only a debug build with the feature `test-util` has.
+
+- Verify: `python3 check/test_hooks.py`: `PASS only_checked_or_journal_restored_bytes_can_be_posted`
+  (its probes fail with exactly three E0308 and two E0624 errors, and `prepared_for_test` is
+  missing from a release build with and without `test-util`) and `PASS
+  a_prepared_record_cannot_gate_caller_supplied_bytes` (exactly three E0308); the controls build.
+  Then `cargo test -p fbx-custody-service --locked --lib`: `PASS`, and `eval
+  "$(check/bitcoind.sh)" && eval "$(check/exchange.sh)"` and `cargo test -p fbx-custody-manual
+  --locked --test session checked_bytes_of_another_withdrawal_are_never_posted_under_this_ones_id`:
+  `PASS`.
+
 ## The node backend (specs 3a-1, 3a-2 and 3a-3 slice 5)
 
 `fbx-custody-node` keeps one Bitcoin rail's keys in a Bitcoin Core descriptor wallet. For a test

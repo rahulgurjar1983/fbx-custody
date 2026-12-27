@@ -1013,7 +1013,7 @@ async fn journal_cells(
         live.extend(signed.inputs.iter().cloned());
         let client = world.client();
         client
-            .prepared(fenced(service), id, &signed, TICK)
+            .prepared_for_test(fenced(service), id, &signed, TICK)
             .await
             .expect("the cell's prepared");
         let answer = match newest {
@@ -1307,7 +1307,7 @@ async fn an_older_final_attempt_completes_without_sent() {
     first.renew().await;
     world
         .client()
-        .prepared(fenced(&first), id, &bump, TICK)
+        .prepared_for_test(fenced(&first), id, &bump, TICK)
         .await
         .expect("1c takes a next attempt from in_flight");
     drop(first);
@@ -1638,7 +1638,7 @@ async fn spenders_are_classified_before_any_plan() {
     journal.renew().await;
     world
         .client()
-        .prepared(fenced(&journal), other, &signed, TICK)
+        .prepared_for_test(fenced(&journal), other, &signed, TICK)
         .await
         .expect("the other withdrawal's prepared");
     assert_eq!(backend.broadcast(&signed).await, Ok(Broadcast::Broadcast));
@@ -2899,7 +2899,7 @@ async fn a_lost_prepared_race_broadcasts_the_journaled_bytes() {
         assert_ne!(ours.tx, theirs, "the two signatures' bytes differ");
         world
             .client()
-            .prepared(fenced, id, &ours, TICK)
+            .prepared_for_test(fenced, id, &ours, TICK)
             .await
             .expect("the second signature is journaled first");
         node.release("finalizepsbt");
@@ -4991,7 +4991,7 @@ async fn outcome_first_send() {
         .expect("the later withdrawal's attempt");
     world
         .client()
-        .prepared(fenced(&service), later, &signed, TICK)
+        .prepared_for_test(fenced(&service), later, &signed, TICK)
         .await
         .expect("the later withdrawal's prepared");
     let held = user.btc().await;

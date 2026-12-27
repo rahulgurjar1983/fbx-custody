@@ -24,6 +24,7 @@ use fbx_custody_api::{
     AccountId, Address, Amount, AttemptKind, BlockRef, Broadcast, Deposit, Outpoint, Pending,
     Signed, Spender, Status, Terms,
 };
+use fbx_custody_node::CheckedSigned;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Deserialize;
@@ -1950,11 +1951,28 @@ impl Exchange {
             .collect()
     }
 
+    /// `POST prepared`: a signed attempt of withdrawal `id`, before any broadcast, as the test
+    /// fixtures post bytes they made themselves. Only a debug build with the feature `test-util`
+    /// has it; any other build posts only through [`Gate::prepared`].
+    ///
+    /// # Errors
+    /// As [`Exchange::address`].
+    #[cfg(all(feature = "test-util", debug_assertions))]
+    pub async fn prepared_for_test(
+        &self,
+        fenced: Fenced,
+        id: u64,
+        signed: &Signed,
+        bound: Duration,
+    ) -> Result<Written, CallError> {
+        self.prepared(fenced, id, signed, bound).await
+    }
+
     /// `POST prepared`: a signed attempt of withdrawal `id`, before any broadcast.
     ///
     /// # Errors
     /// As [`Exchange::address`].
-    pub async fn prepared(
+    async fn prepared(
         &self,
         fenced: Fenced,
         id: u64,
@@ -2855,6 +2873,57 @@ pub enum Verdict {
     NewGeneration,
 }
 
+/// The only bytes [`Gate::prepared`] posts (spec 6, Interface).
+///
+/// A device's answer as the node's verifier checked it, or the journal's bytes of an attempt as
+/// restored against its row. A bare [`Signed`] is neither.
+#[derive(Debug, Clone, Copy)]
+pub enum Sealed<'a> {
+    /// A device's answer that [`fbx_custody_node::BitcoinNode::signed_as_planned`] checked.
+    Checked(&'a CheckedSigned),
+    /// The journal's bytes of an attempt, restored and checked against its row.
+    Journaled(&'a Restored),
+}
+
+/// What the writer answered for a `POST prepared`: the record's position and the posted
+/// attempt's withdrawal, number and txid, not its bytes (spec 6, Interface).
+///
+/// Only [`Gate::prepared`] makes one. It gives no [`Gated`]: only the journal's bytes of its
+/// attempt, read back through [`Posted::read_back`], do.
+#[derive(Debug)]
+pub struct Posted {
+    learned: Learned,
+    withdrawal: String,
+    attempt: u32,
+    txid: String,
+    link: Link,
+}
+
+impl Posted {
+    /// The posted attempt's txid.
+    #[must_use]
+    pub fn txid(&self) -> &str {
+        &self.txid
+    }
+
+    /// The record bound to `restored`, the journal's bytes of its attempt read back.
+    ///
+    /// `None` unless `restored` came through `exchange`, the client this record was posted
+    /// through, and is of the same withdrawal and attempt number, the record the writer answered.
+    #[must_use]
+    pub fn read_back(&self, exchange: &Exchange, restored: &Restored) -> Option<Prepared> {
+        let signed = restored.signed();
+        (self.link == exchange.link
+            && restored.through(exchange)
+            && signed.withdrawal == self.withdrawal
+            && signed.attempt == self.attempt)
+            .then(|| Prepared {
+                learned: self.learned,
+                signed: signed.clone(),
+            })
+    }
+}
+
 /// Journal bytes whose `prepared` record is inside the verified run (spec 6, Interface).
 ///
 /// The manual adapter's node broadcasts nothing else, and the service hands its backend nothing
@@ -2873,12 +2942,13 @@ impl Gated {
     }
 }
 
-/// A `prepared` record's position and the bytes of its attempt, as one value (spec 6, Interface).
+/// A `prepared` record's position and the journal's bytes of its attempt, as one value (spec 6,
+/// Interface).
 ///
-/// Only [`Gate::prepared`] makes one: the position the writer answered for these bytes, tagged
-/// with the generation noted when the call was sent. The writer answers a repeat of an attempt
-/// with its first record, so the journal's bytes of the same attempt, read back, may take the
-/// bytes' place through [`Prepared::read_back`] and nothing else. [`Gate::gated`] takes only this.
+/// Only [`Posted::read_back`] makes one: the position the writer answered, tagged with the
+/// generation noted when the call was sent, and [`Restored`] bytes of the same attempt through
+/// the same client. The writer answers a repeat of an attempt with its first record, so these are
+/// the journal's bytes, not the bytes posted. [`Gate::gated`] takes only this.
 #[derive(Debug)]
 pub struct Prepared {
     learned: Learned,
@@ -2886,23 +2956,10 @@ pub struct Prepared {
 }
 
 impl Prepared {
-    /// The bytes the record's position is bound to.
+    /// The journal's bytes the record's position is bound to.
     #[must_use]
     pub const fn signed(&self) -> &Signed {
         &self.signed
-    }
-
-    /// The same record bound to `journaled`, the journal's bytes of its attempt read back.
-    ///
-    /// `None` unless they are of the same withdrawal and attempt number, the record the writer
-    /// answered.
-    #[must_use]
-    pub fn read_back(&self, journaled: &Signed) -> Option<Self> {
-        (journaled.withdrawal == self.signed.withdrawal && journaled.attempt == self.signed.attempt)
-            .then(|| Self {
-                learned: self.learned,
-                signed: journaled.clone(),
-            })
     }
 }
 
@@ -2946,24 +3003,58 @@ impl Gate {
             .await
     }
 
-    /// `POST prepared` for `signed`, an attempt of withdrawal `id`: the answered position and these
-    /// bytes as one [`Prepared`], tagged with the generation noted when the call was sent.
+    /// `POST prepared` for `bytes`, an attempt of withdrawal `id`: the answered position, tagged
+    /// with the generation noted when the call was sent, as a [`Posted`] for these bytes' attempt.
     ///
     /// # Errors
-    /// As [`Exchange::prepared`].
+    /// [`CallError::Unsent`] for bytes of a withdrawal other than `id`, or journal bytes read
+    /// through another client than `exchange`; otherwise as [`Exchange::address`].
     pub async fn prepared(
+        &self,
+        exchange: &Exchange,
+        fenced: Fenced,
+        id: u64,
+        bytes: Sealed<'_>,
+        bound: Duration,
+    ) -> Result<Posted, CallError> {
+        let signed = match bytes {
+            Sealed::Checked(checked) => checked.signed(),
+            Sealed::Journaled(restored) if restored.through(exchange) => restored.signed(),
+            Sealed::Journaled(_) => {
+                return Err(CallError::Unsent(
+                    "the journal's bytes were read through another exchange client".to_owned(),
+                ));
+            }
+        };
+        self.hot_prepared(exchange, fenced, id, signed, bound).await
+    }
+
+    /// As [`Gate::prepared`], for bytes the service's own signer made: the hot pass's route.
+    ///
+    /// # Errors
+    /// As [`Gate::prepared`].
+    pub(crate) async fn hot_prepared(
         &self,
         exchange: &Exchange,
         fenced: Fenced,
         id: u64,
         signed: &Signed,
         bound: Duration,
-    ) -> Result<Prepared, CallError> {
+    ) -> Result<Posted, CallError> {
+        if signed.withdrawal != id.to_string() {
+            return Err(CallError::Unsent(format!(
+                "the bytes are of withdrawal {}, not {id}",
+                signed.withdrawal
+            )));
+        }
         let tag = self.noted;
         let written = exchange.prepared(fenced, id, signed, bound).await?;
-        Ok(Prepared {
+        Ok(Posted {
             learned: Self::learned(written.position, tag),
-            signed: signed.clone(),
+            withdrawal: signed.withdrawal.clone(),
+            attempt: signed.attempt,
+            txid: signed.txid.clone(),
+            link: exchange.link,
         })
     }
 
@@ -3021,10 +3112,15 @@ impl Gate {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use fbx_custody_api::{Amount, AttemptKind, Signed};
 
     use super::provenance::Link;
-    use super::{Exchange, Gate, Generation, Position, Prepared};
+    use super::{
+        CallError, Exchange, Fenced, Gate, Generation, Holder, Position, Posted, Restored, Sealed,
+        TICK, Watch,
+    };
 
     fn bytes(withdrawal: &str, attempt: u32, tx: &str) -> Signed {
         Signed {
@@ -3039,23 +3135,85 @@ mod tests {
         }
     }
 
+    /// A client of an exchange that is never there: a call it makes ends `Unreachable`.
+    fn exchange() -> Exchange {
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+        Exchange {
+            http: reqwest::Client::builder()
+                .no_proxy()
+                .tls_backend_preconfigured(tls)
+                .build()
+                .expect("a client"),
+            base: "https://localhost:1".parse().expect("a URL"),
+            link: Link::fresh(),
+        }
+    }
+
+    /// Attempts 1 and 2 of withdrawal 12 and attempt 1 of withdrawal 13, as the client `link`
+    /// decoded them.
+    fn watch(link: Link) -> Watch {
+        let row = |attempt: u32| {
+            serde_json::json!({
+                "attempt": attempt,
+                "kind": "send",
+                "tx": "journaled",
+                "txid": "journaled id",
+                "network_fee": "1000",
+                "change": 1,
+                "sent": false,
+                "broadcasts": []
+            })
+        };
+        Exchange::watch_on(
+            link,
+            serde_json::json!({
+                "dispositions": [],
+                "withdrawals": [
+                    {"id": 12, "state": "sending", "attempts": [row(1), row(2)], "outcomes": [], "failures": []},
+                    {"id": 13, "state": "sending", "attempts": [row(1)], "outcomes": [], "failures": []}
+                ]
+            }),
+        )
+        .expect("the rows decode")
+    }
+
+    fn restored(watch: &Watch, id: u64, attempt: u32, link: Link) -> Restored {
+        watch
+            .attempt(id, attempt)
+            .expect("the journal's attempt")
+            .restored_on(link, bytes(&id.to_string(), attempt, "journaled"))
+            .expect("the row's own bytes")
+    }
+
     #[test]
     fn a_prepared_record_takes_back_only_its_own_attempts_bytes() {
+        let exchange = exchange();
+        let ours = watch(exchange.link);
+        let other = Link::fresh();
+        let elsewhere = watch(other);
         let at = Position {
             generation: Generation(7),
             seq: 41,
         };
-        let posted = Prepared {
+        let posted = Posted {
             learned: Gate::learned(at, Some(Generation(7))),
-            signed: bytes("12", 1, "posted"),
+            withdrawal: "12".to_owned(),
+            attempt: 1,
+            txid: "posted id".to_owned(),
+            link: exchange.link,
         };
-        let journaled = bytes("12", 1, "journaled");
         let read_back = posted
-            .read_back(&journaled)
+            .read_back(&exchange, &restored(&ours, 12, 1, exchange.link))
             .expect("the journal's bytes of the attempt the writer answered");
         assert_eq!(
             read_back.signed(),
-            &journaled,
+            &bytes("12", 1, "journaled"),
             "the journal's bytes take the posted bytes' place"
         );
         assert_eq!(
@@ -3063,12 +3221,66 @@ mod tests {
             "the record's position and tag stay the writer's answer"
         );
         assert!(
-            posted.read_back(&bytes("12", 2, "journaled")).is_none(),
+            posted
+                .read_back(&exchange, &restored(&ours, 12, 2, exchange.link))
+                .is_none(),
             "another attempt of the withdrawal is another record"
         );
         assert!(
-            posted.read_back(&bytes("13", 1, "journaled")).is_none(),
+            posted
+                .read_back(&exchange, &restored(&ours, 13, 1, exchange.link))
+                .is_none(),
             "the same attempt number of another withdrawal is another record"
+        );
+        assert!(
+            posted
+                .read_back(&exchange, &restored(&elsewhere, 12, 1, other))
+                .is_none(),
+            "bytes read through another exchange client are not this record's"
+        );
+        let foreign = Posted {
+            link: other,
+            ..posted
+        };
+        assert!(
+            foreign
+                .read_back(&exchange, &restored(&ours, 12, 1, exchange.link))
+                .is_none(),
+            "a record posted through another client takes no bytes read through this one"
+        );
+    }
+
+    #[tokio::test]
+    async fn bytes_are_posted_only_under_their_own_withdrawal_through_their_own_client() {
+        let exchange = exchange();
+        let other = Link::fresh();
+        let fenced = Fenced {
+            holder: Holder::random(),
+            token: 1,
+        };
+        let gate = Gate::new();
+        let ours = restored(&watch(exchange.link), 12, 1, exchange.link);
+        let under_another_id = gate
+            .prepared(&exchange, fenced, 13, Sealed::Journaled(&ours), TICK)
+            .await;
+        assert!(
+            matches!(&under_another_id, Err(CallError::Unsent(why)) if why.contains("withdrawal 12, not 13")),
+            "withdrawal 12's bytes are not posted as withdrawal 13's: {under_another_id:?}"
+        );
+        let elsewhere = restored(&watch(other), 12, 1, other);
+        let through_another_client = gate
+            .prepared(&exchange, fenced, 12, Sealed::Journaled(&elsewhere), TICK)
+            .await;
+        assert!(
+            matches!(&through_another_client, Err(CallError::Unsent(why)) if why.contains("another exchange client")),
+            "bytes read through another client are not posted through this one: {through_another_client:?}"
+        );
+        let unrefused = gate
+            .prepared(&exchange, fenced, 12, Sealed::Journaled(&ours), TICK)
+            .await;
+        assert!(
+            matches!(&unrefused, Err(CallError::Unreachable(_))),
+            "the control: the row's own bytes under its own id are sent: {unrefused:?}"
         );
     }
 

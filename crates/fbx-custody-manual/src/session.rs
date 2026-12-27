@@ -7,9 +7,9 @@
 //! the verified run.
 //!
 //! It writes no file. The device's checked answer lives in its memory from the device to the
-//! journal's read-back after the `prepared` call, bound to the record's position as one
-//! [`Prepared`], and is dropped there. The journal's bytes, read back and checked against the
-//! attempt posted, then wait for the gate, and only their [`Gated`] form goes to the node.
+//! `prepared` call, which answers a [`Posted`] that holds no bytes. The journal's bytes, read back
+//! and checked against the attempt posted, are bound to the record's position as one
+//! [`Prepared`], then wait for the gate, and only their [`Gated`] form goes to the node.
 
 use std::fmt;
 use std::time::Duration;
@@ -21,8 +21,8 @@ use fbx_custody_api::{
 use fbx_custody_node::{BitcoinNode, CheckedSigned, Planned};
 use fbx_custody_service::{
     Attempt, CallError, Clock, Exchange, FIRST_CALL_BOUND, Fenced, Gate, Gated, JournaledAttempt,
-    Learned, Lease, Prepared, RailState, Renewal, Restored, Verdict, VerifiedRun, Watch,
-    Withdrawal, WithdrawalState,
+    Learned, Lease, Posted, Prepared, RailState, Renewal, Restored, Sealed, Verdict, VerifiedRun,
+    Watch, Withdrawal, WithdrawalState,
 };
 use tokio::sync::watch;
 
@@ -654,7 +654,7 @@ where
         planned: &Planned,
         ask_by: Duration,
         deadline: Duration,
-    ) -> Result<Prepared, Ended> {
+    ) -> Result<Posted, Ended> {
         let session = self.session;
         self.rail_open(&format!(
             "withdrawal {id} is authorized and nothing is signed or prepared"
@@ -691,13 +691,14 @@ where
             .min(deadline.saturating_sub(session.lease.now()));
         let posted = self
             .gate
-            .prepared(&session.exchange, fenced, id, checked.signed(), bound)
+            .prepared(&session.exchange, fenced, id, Sealed::Checked(&checked), bound)
             .await
             .map_err(|e| match e {
-                refusal @ CallError::Answer {
+                refusal @ (CallError::Answer {
                     status: 400..=499,
                     ..
-                } => refused("prepared", &refusal),
+                }
+                | CallError::Unsent(_)) => refused("prepared", &refusal),
                 _ => Ended::Refused(format!(
                     "withdrawal {id}: prepared was sent and its outcome is not known: read the journal (watch) before any next step"
                 )),
@@ -723,7 +724,7 @@ where
                 &self.session.exchange,
                 fenced,
                 id,
-                restored.signed(),
+                Sealed::Journaled(&restored),
                 self.bound(),
             )
             .await
@@ -785,9 +786,9 @@ where
     /// gated bytes to the node, the result to the journal and, once the node has them, `sent`.
     ///
     /// The bytes must be of the transaction `posted` names, and take the posted bytes' place in
-    /// its record only through [`Prepared::read_back`]. The node call goes under a fence checked
+    /// its record only through [`Posted::read_back`]. The node call goes under a fence checked
     /// just before it and is raced against the lease's loss.
-    async fn broadcast(&mut self, id: u64, number: u32, posted: Prepared) -> Result<Ended, Ended> {
+    async fn broadcast(&mut self, id: u64, number: u32, posted: Posted) -> Result<Ended, Ended> {
         let session = self.session;
         let watch = session
             .exchange
@@ -800,13 +801,13 @@ where
             )));
         };
         let restored = self.restored(&attempt)?;
-        let txid = &posted.signed().txid;
-        if restored.signed().txid != *txid || attempt.txid != *txid {
+        let txid = posted.txid();
+        if restored.signed().txid != txid || attempt.txid != txid {
             return Err(Ended::Refused(format!(
                 "withdrawal {id}: the journal's attempt {number} is not the one posted"
             )));
         }
-        let read_back = posted.read_back(restored.signed());
+        let read_back = posted.read_back(&session.exchange, &restored);
         drop(posted);
         let Some(prepared) = read_back else {
             return Err(Ended::Refused(format!(
