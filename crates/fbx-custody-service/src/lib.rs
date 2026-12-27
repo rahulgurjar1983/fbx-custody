@@ -3022,7 +3022,8 @@ impl Gate {
 mod tests {
     use fbx_custody_api::{Amount, AttemptKind, Signed};
 
-    use super::{Gate, Generation, Position, Prepared};
+    use super::provenance::Link;
+    use super::{Exchange, Gate, Generation, Position, Prepared};
 
     fn bytes(withdrawal: &str, attempt: u32, tx: &str) -> Signed {
         Signed {
@@ -3067,6 +3068,68 @@ mod tests {
         assert!(
             posted.read_back(&bytes("13", 1, "journaled")).is_none(),
             "the same attempt number of another withdrawal is another record"
+        );
+    }
+
+    #[test]
+    fn only_bytes_that_decode_as_their_journal_row_are_restored() {
+        let link = Link::fresh();
+        let watch = Exchange::watch_on(
+            link,
+            serde_json::json!({
+                "dispositions": [],
+                "withdrawals": [{
+                    "id": 12,
+                    "state": "sending",
+                    "attempts": [{
+                        "attempt": 1,
+                        "kind": "send",
+                        "tx": "journaled",
+                        "txid": "journaled id",
+                        "network_fee": "1000",
+                        "change": 1,
+                        "sent": false,
+                        "broadcasts": []
+                    }],
+                    "outcomes": [],
+                    "failures": []
+                }]
+            }),
+        )
+        .expect("the row decodes");
+        let journaled = watch.attempt(12, 1).expect("the journal's attempt");
+        assert_eq!(journaled.withdrawal(), 12, "the enclosing withdrawal");
+        assert_eq!(journaled.row().txid, "journaled id", "the row as decoded");
+        let row = || bytes("12", 1, "journaled");
+        let restored = journaled
+            .restored_on(link, row())
+            .expect("the row's own bytes are restored");
+        assert_eq!(restored.signed(), &row(), "the decoded bytes, unchanged");
+        let changed = |change: fn(&mut Signed)| {
+            let mut decoded = row();
+            change(&mut decoded);
+            decoded
+        };
+        for (what, decoded) in [
+            ("another txid", changed(|s| s.txid = "other id".to_owned())),
+            ("other bytes", changed(|s| s.tx = "other".to_owned())),
+            ("another attempt number", changed(|s| s.attempt = 2)),
+            (
+                "another withdrawal",
+                changed(|s| s.withdrawal = "13".to_owned()),
+            ),
+            ("another kind", changed(|s| s.kind = AttemptKind::Bump)),
+            ("another fee", changed(|s| s.fee = Amount::from(999_u64))),
+            ("another change", changed(|s| s.change = None)),
+        ] {
+            assert!(
+                journaled.restored_on(link, decoded).is_none(),
+                "{what} than the row's is not restored"
+            );
+        }
+        assert!(
+            journaled.restored_on(Link::fresh(), row()).is_none(),
+            "a row read through another exchange client restores nothing"
         );
     }
 }

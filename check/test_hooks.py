@@ -391,13 +391,186 @@ fn main() {
 }
 """,
 )
+PROVENANCE = "a_raw_restore_or_a_hand_built_attempt_is_no_journal_provenance"
+SEALED = "journal_provenance_cannot_be_made_or_changed_by_hand"
+PROVENANCE_PROBES = [
+    (
+        PROVENANCE,
+        "the backend's raw restore, or an attempt built by hand, taken as journal provenance",
+        "fbx-provenance-raw-probe",
+        """//! Probe: the backend's raw `restore` bytes, or an attempt built by hand, taken as journal
+//! provenance.
 
-env = {k: v for k, v in os.environ.items() if not (k.startswith("CARGO_") and k != "CARGO_HOME") and k not in {"RUSTFLAGS", "RUSTDOCFLAGS"}}
+use fbx_custody_api::{Amount, AttemptKind, CustodyWrite, Signed};
+use fbx_custody_service::{Attempt, Exchange, JournaledAttempt, Restored};
+
+fn raw<B: CustodyWrite>(backend: &B) -> Option<Restored> {
+    let signed: Signed = backend
+        .restore("1", 1, AttemptKind::Send, "00", Amount::from(1u64), None)
+        .ok()?;
+    Some(Restored::from(signed))
+}
+
+fn hand_built(exchange: &Exchange, signed: Signed) -> Option<Restored> {
+    let attempt = Attempt {
+        attempt: 1,
+        kind: AttemptKind::Send,
+        tx: signed.tx.clone(),
+        txid: signed.txid.clone(),
+        network_fee: 1,
+        change: None,
+        sent: false,
+        broadcasts: Vec::new(),
+    };
+    let _journaled = JournaledAttempt::from(attempt.clone());
+    JournaledAttempt::restored(&attempt, exchange, signed)
+}
+
+fn main() {
+    let _raw = raw::<fbx_custody_node::BitcoinNode>;
+    let _hand_built = hand_built;
+}
+""",
+        ["error[E0308]"] * 3,
+        [
+            "expected `Restored`, found `Signed`",
+            "expected `JournaledAttempt`, found `Attempt`",
+            "expected `&JournaledAttempt`, found `&Attempt`",
+        ],
+    ),
+    (
+        SEALED,
+        "a journaled attempt and restored bytes made by struct literals",
+        "fbx-provenance-forge-probe",
+        """//! Probe: a journaled attempt and restored bytes made by struct literals.
+
+use fbx_custody_api::Signed;
+use fbx_custody_service::{Attempt, JournaledAttempt, Restored};
+
+fn forged(attempt: Attempt, signed: Signed) -> (JournaledAttempt, Restored) {
+    (
+        JournaledAttempt {
+            withdrawal: 1,
+            row: attempt,
+            link: todo!(),
+        },
+        Restored {
+            signed,
+            link: todo!(),
+        },
+    )
+}
+
+fn main() {
+    let _probe = forged;
+}
+""",
+        ["error[E0451]"] * 2,
+        ["of struct `JournaledAttempt` are private", "of struct `Restored` are private"],
+    ),
+    (
+        SEALED,
+        "a journaled attempt's withdrawal or row, or restored bytes, assigned by hand, or restored bytes cloned",
+        "fbx-provenance-tamper-probe",
+        """//! Probe: a journaled attempt's withdrawal or row, or restored bytes, assigned by hand, and
+//! restored bytes cloned.
+
+use fbx_custody_api::Signed;
+use fbx_custody_service::{Attempt, JournaledAttempt, Restored};
+
+fn cloneable<T: Clone>() {}
+
+fn altered(journaled: &mut JournaledAttempt, restored: &mut Restored, attempt: Attempt, signed: Signed) {
+    journaled.withdrawal = 2;
+    journaled.row = attempt;
+    restored.signed = signed;
+}
+
+fn main() {
+    cloneable::<Restored>();
+    let _probe = altered;
+}
+""",
+        ["error[E0616]"] * 3 + ["error[E0277]"],
+        [
+            "field `withdrawal` of struct `JournaledAttempt` is private",
+            "field `row` of struct `JournaledAttempt` is private",
+            "field `signed` of struct `Restored` is private",
+            "the trait bound `Restored: Clone` is not satisfied",
+        ],
+    ),
+    (
+        SEALED,
+        "a journaled attempt's row changed through its read-only view",
+        "fbx-provenance-deref-probe",
+        """//! Probe: a journaled attempt's row changed by hand through its read-only view.
+
+use fbx_custody_service::JournaledAttempt;
+
+fn altered(journaled: &mut JournaledAttempt) {
+    journaled.tx.push_str("00");
+    journaled.txid = String::new();
+    journaled.network_fee = 0;
+    journaled.change = None;
+}
+
+fn main() {
+    let _probe = altered;
+}
+""",
+        ["error[E0596]"] + ["error[E0594]"] * 3,
+        [
+            "cannot borrow data in dereference of `JournaledAttempt` as mutable",
+            "cannot assign to data in dereference of `JournaledAttempt`",
+        ],
+    ),
+]
+PROVENANCE_CONTROL = (
+    "fbx-custody-manual",
+    "fbx-provenance-control-probe",
+    """//! Probe: an attempt the exchange's `watch` and `withdrawals` answered, restored by the manual
+//! adapter's node and checked against its row, then posted and read back.
+
+use std::time::Duration;
+
+use fbx_custody_manual::Node;
+use fbx_custody_service::{Exchange, Fenced, Gate, JournaledAttempt, Restored};
+
+async fn restored<N: Node>(node: &N, gate: &Gate, exchange: &Exchange, fenced: Fenced) {
+    let bound = Duration::from_secs(1);
+    if let Ok(watch) = exchange.watch("BTC/bitcoin-regtest", bound).await
+        && let Some(journaled) = watch.attempt(1, 1)
+        && let Ok(decoded) = node.restore(journaled.withdrawal(), journaled.row())
+        && let Some(restored) = journaled.restored(exchange, decoded)
+        && let Ok(posted) = gate
+            .prepared(exchange, fenced, 1, restored.signed(), bound)
+            .await
+    {
+        let _read_back = posted.read_back(restored.signed());
+        let _through: bool = restored.through(exchange);
+    }
+    if let Ok(listed) = exchange.withdrawals("BTC/bitcoin-regtest", bound).await
+        && let Some(journaled) = listed.first().and_then(|w| w.attempts.last())
+        && let Ok(decoded) = node.restore(journaled.withdrawal(), journaled)
+    {
+        let _journaled: &JournaledAttempt = journaled;
+        let _restored: Option<Restored> = journaled.restored(exchange, decoded);
+    }
+}
+
+fn main() {
+    let _probe = restored::<fbx_custody_node::BitcoinNode>;
+}
+""",
+)
+
+env ={k: v for k, v in os.environ.items() if not (k.startswith("CARGO_") and k != "CARGO_HOME") and k not in {"RUSTFLAGS", "RUSTDOCFLAGS"}}
 env["CARGO_TARGET_DIR"] = str(TARGET)
 with tempfile.TemporaryDirectory() as tmp:
     work = Path(tmp) / "ws"
     shutil.copytree(ROOT, work, ignore=shutil.ignore_patterns("target", ".git"))
     probes = [(crate, name, source) for crate, _, name, source, _ in HOOKS + GATE_PROBES + PAIR_PROBES + CHECKED_PROBES] + [GATE_CONTROL, SPLIT_PROBE, SPLIT_CONTROL, OUTCOMES_PROBE, OUTCOMES_HOT, CHECKED_CONTROL, PLAN_PROBE, PLAN_CONTROL]
+    probes += [("fbx-custody-manual", name, source) for _, _, name, source, _, _ in PROVENANCE_PROBES] + [PROVENANCE_CONTROL]
     for crate, name, source in probes:
         bins = work / "crates" / crate / "src" / "bin"
         bins.mkdir(exist_ok=True)
@@ -492,9 +665,29 @@ with tempfile.TemporaryDirectory() as tmp:
         print("control: a plan's withdrawal, attempt, PSBT, txid, fee, change and coins read through its accessors, exit 0")
     if failed:
         sys.exit(f"FAIL {CHECKED} and {PLAN}: {'; '.join(failed)}")
+    for owner, what, name, _, codes, texts in PROVENANCE_PROBES:
+        r = check("fbx-custody-manual", name)
+        got = sorted(line.split(":", 1)[0] for line in r.stderr.splitlines() if line.startswith("error["))
+        due = f"due to {len(codes)} previous errors"
+        if r.returncode == 0 or got != sorted(codes) or due not in r.stderr or not all(t in r.stderr for t in texts):
+            failed.append(f"{owner}: {what}")
+            print(f"FAIL {owner}: {what} builds, or fails for another reason (exit {r.returncode}): expected exactly {', '.join(codes)} and the texts {', '.join(texts)}\n{r.stderr}")
+        else:
+            print(f"{owner}: {what}: exit {r.returncode}, exactly {', '.join(codes)}: {', '.join(texts)}")
+    crate, name, _ = PROVENANCE_CONTROL
+    r = check(crate, name)
+    if r.returncode != 0:
+        failed.append(f"{PROVENANCE} control")
+        print(f"FAIL control: an attempt watch and withdrawals answered must restore through the manual node, become Restored against its row on the same exchange, and reach Gate::prepared and Prepared::read_back (exit {r.returncode})\n{r.stderr}")
+    else:
+        print("control: an attempt watch and withdrawals answered restores through the manual node, becomes Restored against its row on the same exchange, and reaches Gate::prepared and Prepared::read_back, exit 0")
+    if failed:
+        sys.exit(f"FAIL {PROVENANCE} and {SEALED}: {'; '.join(failed)}")
 print(f"PASS {GATE}: the manual node broadcasts only gated bytes, and only the gate makes them")
 print(f"PASS {PAIR}: the gate takes only a prepared record, which only Gate::prepared makes, and gated bytes are never copied")
 print(f"PASS {SPLIT}: a method that makes a signature needs CustodySign; CustodyWrite alone reaches none")
 print(f"PASS {OUTCOMES}: the outcome pass runs over a backend without signing, and only the hot pass needs CustodySign")
 print(f"PASS {CHECKED}: only BitcoinNode::signed_as_planned makes CheckedSigned, which has no other constructor and no Clone, and its bytes still reach the post")
 print(f"PASS {PLAN}: a plan's fields are read through accessors and cannot be assigned outside our node")
+print(f"PASS {PROVENANCE}: only a JournaledAttempt that watch or withdrawals decoded makes Restored bytes; a raw restore or a hand-built Attempt does not")
+print(f"PASS {SEALED}: a JournaledAttempt and Restored bytes have no struct literal, no assignable field, no write through the row and no Clone of Restored outside the service")
