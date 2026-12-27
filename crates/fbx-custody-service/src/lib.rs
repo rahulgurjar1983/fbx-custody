@@ -3286,8 +3286,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_prepared_record_is_gated_only_through_the_client_it_was_posted_through() {
-        let exchange = exchange();
         let other = exchange();
+        let exchange = exchange();
         let posted = Posted {
             learned: Gate::learned(
                 Position {
