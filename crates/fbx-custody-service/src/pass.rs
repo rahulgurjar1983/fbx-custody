@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use fbx_custody_api::{
     Acceptance, Address, Amount, AttemptKind, BlockRef, Broadcast, Cursor, CustodyError,
-    CustodyWrite, Identity, Outpoint, Pending, Reserved, Signed, Status, Terms, Tip,
+    CustodySign, CustodyWrite, Identity, Outpoint, Pending, Reserved, Signed, Status, Terms, Tip,
 };
 
 use crate::{
@@ -234,7 +234,7 @@ pub struct Service<C, B> {
     overran: HashSet<String>,
 }
 
-impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
+impl<C: Clock, B: CustodySign + Sync> Service<C, B> {
     /// A service over `rails`, with a watch window of `watch_blocks` past finality.
     pub fn new(
         exchange: Exchange,
@@ -738,7 +738,7 @@ struct Run<'a, C, B> {
     pending: Vec<Pending>,
 }
 
-impl<C: Clock, B: CustodyWrite + Sync> Run<'_, C, B> {
+impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B> {
     async fn run(mut self) -> Report {
         let end = match self.steps().await {
             Ok(()) => End::Clean,

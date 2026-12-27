@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock, PoisonError};
 
 use fbx_custody_api::{
-    Acceptance, Address, Amount, AttemptKind, BlockRef, Broadcast, CustodyError, CustodyWrite,
-    Network, Outpoint, Reserved, Signed, Spender, Status, Terms,
+    Acceptance, Address, Amount, AttemptKind, BlockRef, Broadcast, CustodyError, CustodySign,
+    CustodyWrite, Network, Outpoint, Reserved, Signed, Spender, Status, Terms,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1279,7 +1279,7 @@ fn overflow(what: &str) -> CustodyError {
 }
 
 impl BitcoinNode {
-    /// [`CustodyWrite::sign`], and with `reserving` [`CustodyWrite::sign_reserving`]: a send or
+    /// [`CustodySign::sign`], and with `reserving` [`CustodySign::sign_reserving`]: a send or
     /// bump is refused before the wallet signs when its cancel reserve is above `fee_cap`. A fee
     /// cap or amount above `u64` satoshis is [`CustodyError::Amount`] before any call.
     async fn sign_inner(
@@ -1391,7 +1391,7 @@ fn reserve_holds(
     Ok(())
 }
 
-impl CustodyWrite for BitcoinNode {
+impl CustodySign for BitcoinNode {
     async fn prepare(
         &self,
         withdrawal: &str,
@@ -1593,6 +1593,26 @@ impl CustodyWrite for BitcoinNode {
             .await
     }
 
+    async fn sign(
+        &self,
+        terms: &Terms,
+        replaces: &[Signed],
+        fee_cap: Amount,
+    ) -> Result<Signed, CustodyError> {
+        self.sign_inner(terms, replaces, fee_cap, false).await
+    }
+
+    async fn sign_reserving(
+        &self,
+        terms: &Terms,
+        replaces: &[Signed],
+        fee_cap: Amount,
+    ) -> Result<Signed, CustodyError> {
+        self.sign_inner(terms, replaces, fee_cap, true).await
+    }
+}
+
+impl CustodyWrite for BitcoinNode {
     async fn plan(
         &self,
         withdrawal: &str,
@@ -1726,24 +1746,6 @@ impl CustodyWrite for BitcoinNode {
             Address::new(to.to_string()),
             Amount::from(only.value.to_sat()),
         ))
-    }
-
-    async fn sign(
-        &self,
-        terms: &Terms,
-        replaces: &[Signed],
-        fee_cap: Amount,
-    ) -> Result<Signed, CustodyError> {
-        self.sign_inner(terms, replaces, fee_cap, false).await
-    }
-
-    async fn sign_reserving(
-        &self,
-        terms: &Terms,
-        replaces: &[Signed],
-        fee_cap: Amount,
-    ) -> Result<Signed, CustodyError> {
-        self.sign_inner(terms, replaces, fee_cap, true).await
     }
 
     fn restore(
