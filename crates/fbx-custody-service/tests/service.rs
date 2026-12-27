@@ -1127,6 +1127,33 @@ async fn a_lease_epoch_has_one_owner() {
     back.send(answer).expect("the answer goes on");
     let late = late.await.expect("the late take");
     on.kept("dropped and taken again meanwhile", &retaken, &late);
+
+    let client = on.client.clone();
+    let mut stranger = Lease::new(Holder::random(), on.clock.clone());
+    let standby = on.passed(stranger.take(&client)).await;
+    assert_eq!(standby, Err(NotHeld::Standby), "control: another holder");
+    for (case, seconds, change, ends) in [
+        ("only dropped", 0, None, "Err(Superseded)"),
+        ("at its deadline", 30, None, "Err(Late)"),
+        ("unusable", 0, Some(-1), "Err(Failed(Decode("),
+    ] {
+        on.lease = Lease::new(on.holder, on.clock.clone());
+        let (taking, (mut answer, back)) = on.taking().await;
+        on.clock.advance(Duration::from_secs(seconds));
+        if case == "only dropped" {
+            on.lease.drop_lease();
+        }
+        if let Some(lease_ms) = change {
+            answer["lease_ms"] = serde_json::json!(lease_ms);
+        }
+        back.send(answer).expect("the answer goes on");
+        let taken = format!("{:?}", taking.await.expect("the take"));
+        assert!(
+            taken.starts_with(ends) && on.lease.history().iter().all(Option::is_none),
+            "control: {case}: {taken}, {:?}",
+            on.lease.history()
+        );
+    }
     assert!(on.wrong.is_empty(), "{}", on.wrong.join("\n"));
 }
 
