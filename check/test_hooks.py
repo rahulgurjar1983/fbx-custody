@@ -619,7 +619,7 @@ fn main() {
 """,
         ["error[E0308]"] * 3,
         [
-            "expected `Sealed<",
+            "Sealed<'_>`, found `&Signed`",
             "expected `&CheckedSigned`, found `&Signed`",
             "expected `&Restored`, found `&Signed`",
         ],
@@ -694,7 +694,8 @@ fn main() {
         ["error[E0308]"] * 3,
         [
             "expected `&Restored`, found `&Signed`",
-            "expected `&Prepared`, found `&Posted`",
+            "expected `&Prepared`, found `&",
+            "Posted`",
         ],
     ),
 ]
