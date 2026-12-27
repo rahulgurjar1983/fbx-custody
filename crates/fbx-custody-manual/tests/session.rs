@@ -17,7 +17,7 @@ mod pilot;
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
@@ -1893,6 +1893,122 @@ async fn checked_bytes_of_another_withdrawal_are_never_posted_under_this_ones_id
     assert!(
         matches!(&ended, Ended::Refused(text) if text.contains("prepared: nothing is sent to the exchange") && text.contains(&format!("withdrawal {other}, not {}", world.id))),
         "withdrawal {other}'s checked bytes are refused before the post: {ended:?}"
+    );
+    let signed = signed.lock().expect("the device's log").clone();
+    assert_eq!(signed.len(), 1, "the device signed once");
+    let records = world.records().await;
+    assert!(
+        records
+            .iter()
+            .all(|r| r["kind"] != "withdrawal_prepared" && !r.to_string().contains(&signed[0])),
+        "nothing is posted: {:?}",
+        pilot::kinds(&records)
+    );
+    let txid = bitcoin::consensus::encode::deserialize_hex::<bitcoin::Transaction>(&signed[0])
+        .expect("a transaction")
+        .compute_txid()
+        .to_string();
+    assert!(!world.seen(&txid), "the node never has it");
+}
+
+/// Our node, except that it plans each send as the attempt after the asked one: the same
+/// withdrawal, coins, payment and change, so the device's answer passes the verifier as checked
+/// bytes of this withdrawal's next attempt, a plan other than the one authorized.
+struct Later {
+    node: BitcoinNode,
+}
+
+impl Node for Later {
+    async fn plan(
+        &self,
+        withdrawal: &str,
+        attempt: u32,
+        to: &Address,
+        amount: u64,
+        live: &[Outpoint],
+    ) -> Result<Terms, CustodyError> {
+        Node::plan(&self.node, withdrawal, attempt, to, amount, live).await
+    }
+
+    async fn planned(&self, terms: &Terms, fee_cap: u64) -> Result<Planned, CustodyError> {
+        let later = Terms {
+            attempt: terms.attempt.saturating_add(1),
+            ..terms.clone()
+        };
+        Node::planned(&self.node, &later, fee_cap).await
+    }
+
+    fn signed_as_planned(
+        &self,
+        planned: &Planned,
+        hex: &str,
+    ) -> Result<CheckedSigned, CustodyError> {
+        Node::signed_as_planned(&self.node, planned, hex)
+    }
+
+    fn restore(&self, id: u64, attempt: &Attempt) -> Result<Signed, CustodyError> {
+        Node::restore(&self.node, id, attempt)
+    }
+
+    async fn broadcast(&self, gated: &Gated) -> Result<Broadcast, CustodyError> {
+        Node::broadcast(&self.node, gated).await
+    }
+
+    async fn status(&self, signed: &Signed) -> Result<Status, CustodyError> {
+        Node::status(&self.node, signed).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn checked_bytes_of_another_attempt_are_never_posted_for_this_one() {
+    let world = World::new().await;
+    let rewriter = Rewriter::start(&world.pki, world.server.custody_port).await;
+    let posts = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&posts);
+    rewriter.rewrite(PREPARED_PATH, move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+    let clock = TestClock::default();
+    let lease = Lease::new(world.holder, clock.clone());
+    let driver = Driver::start(&clock, &lease);
+    let owner = Owner::reads(&world.chain, &clock, Duration::ZERO).await;
+    let signed = owner.signed();
+    let session = Session::new(
+        world.pki.client_of(rewriter.port),
+        lease,
+        RAIL,
+        &world.journal,
+        Later {
+            node: world.chain.backend().await,
+        },
+        owner,
+        FEE_CAP,
+    );
+    let steps = async {
+        verify_record(&world, &driver, "attempt_authorized").await;
+        let prepared = driver
+            .wait_for("withdrawal_prepared", || async {
+                if let Some(record) = world.record("withdrawal_prepared").await {
+                    return Some(Some(record));
+                }
+                driver.has_ended().then_some(None)
+            })
+            .await;
+        if let Some(prepared) = prepared {
+            world
+                .verify_through(prepared["seq"].as_u64().expect("a seq"))
+                .await;
+        }
+    };
+    let (ended, ()) = driver.both(session.withdraw(world.id), steps).await;
+    assert!(
+        matches!(&ended, Ended::Refused(text) if text.contains("prepared: nothing is sent to the exchange") && text.contains("the bytes are of attempt 2, not 1")),
+        "checked bytes of attempt 2 are refused before the post of attempt 1: {ended:?}"
+    );
+    assert_eq!(
+        posts.load(Ordering::SeqCst),
+        0,
+        "no prepared call reaches the exchange"
     );
     let signed = signed.lock().expect("the device's log").clone();
     assert_eq!(signed.len(), 1, "the device signed once");

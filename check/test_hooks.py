@@ -112,7 +112,7 @@ async fn gated<N: Node>(
     if let Ok(decoded) = node.restore(journaled.withdrawal(), journaled.row())
         && let Some(restored) = journaled.restored(exchange, decoded)
         && let Ok(posted) = gate
-            .prepared(exchange, fenced, 1, Sealed::Journaled(&restored), bound)
+            .prepared(exchange, fenced, 1, 1, Sealed::Journaled(&restored), bound)
             .await
         && let Some(read_back) = posted.read_back(exchange, &restored)
         && let Ok(Ok(gated)) = gate.gated(exchange, &read_back, bound).await
@@ -159,7 +159,11 @@ fn forged(
     learned: fbx_custody_service::Learned,
     signed: fbx_custody_api::Signed,
 ) -> fbx_custody_service::Prepared {
-    fbx_custody_service::Prepared { learned, signed }
+    fbx_custody_service::Prepared {
+        learned,
+        signed,
+        link: todo!(),
+    }
 }
 
 fn main() {
@@ -332,7 +336,7 @@ async fn posted<N: Node>(
     if let Ok(checked) = node.signed_as_planned(planned, hex) {
         let bound = Duration::from_secs(1);
         let _posted = gate
-            .prepared(exchange, fenced, 1, Sealed::Checked(&checked), bound)
+            .prepared(exchange, fenced, 1, planned.attempt(), Sealed::Checked(&checked), bound)
             .await;
     }
 }
@@ -548,7 +552,7 @@ async fn restored<N: Node>(node: &N, gate: &Gate, exchange: &Exchange, fenced: F
         && let Ok(decoded) = node.restore(journaled.withdrawal(), journaled.row())
         && let Some(restored) = journaled.restored(exchange, decoded)
         && let Ok(posted) = gate
-            .prepared(exchange, fenced, 1, Sealed::Journaled(&restored), bound)
+            .prepared(exchange, fenced, 1, 1, Sealed::Journaled(&restored), bound)
             .await
     {
         let _read_back = posted.read_back(exchange, &restored);
@@ -604,12 +608,12 @@ async fn posted(
         fee: Amount::from(1u64),
         change: None,
     };
-    let _bare = gate.prepared(exchange, fenced, 1, bare, bound).await;
+    let _bare = gate.prepared(exchange, fenced, 1, 1, bare, bound).await;
     let _copy = gate
-        .prepared(exchange, fenced, 1, Sealed::Checked(&copy), bound)
+        .prepared(exchange, fenced, 1, 1, Sealed::Checked(&copy), bound)
         .await;
     let _hand_built = gate
-        .prepared(exchange, fenced, 1, Sealed::Journaled(&hand_built), bound)
+        .prepared(exchange, fenced, 1, 1, Sealed::Journaled(&hand_built), bound)
         .await;
 }
 
@@ -639,7 +643,7 @@ use fbx_custody_service::{Exchange, Fenced, Gate};
 async fn raw(gate: &Gate, exchange: &Exchange, fenced: Fenced, signed: &Signed) {
     let bound = Duration::from_secs(1);
     let _raw = exchange.prepared(fenced, 1, signed, bound).await;
-    let _hot = gate.hot_prepared(exchange, fenced, 1, signed, bound).await;
+    let _hot = gate.hot_prepared(exchange, fenced, 1, 1, signed, bound).await;
 }
 
 fn main() {
@@ -711,6 +715,89 @@ fn main() {
     "named `prepared_for_test` found for struct `Exchange`",
 )
 
+INCRATE = "the_pass_cannot_make_gate_types_or_journal_provenance_or_call_the_raw_post"
+INCRATE_PROBES = [
+    (
+        "gated bytes made by a struct literal in the pass",
+        """
+/// Probe: gated bytes made by a struct literal in the pass.
+#[allow(dead_code, reason = "a compile probe")]
+fn forged_in_the_pass(signed: fbx_custody_api::Signed) -> crate::Gated {
+    crate::Gated { signed }
+}
+""",
+        ["error[E0451]: field `signed` of struct `Gated` is private"],
+    ),
+    (
+        "a read-back record's bytes or a posted record's attempt changed, the raw serializer called, the client's link read and the journal decoders named, in the pass",
+        """
+/// Probe: a read-back record's bytes or a posted record's attempt changed, the raw serializer
+/// called, the client's link read and the journal decoders named, in the pass.
+#[allow(dead_code, reason = "a compile probe")]
+async fn reached_from_the_pass(
+    exchange: &crate::Exchange,
+    fenced: crate::Fenced,
+    signed: fbx_custody_api::Signed,
+    prepared: &mut crate::Prepared,
+    posted: &mut crate::Posted,
+) {
+    prepared.signed = signed.clone();
+    posted.attempt = 2;
+    let _raw = exchange
+        .prepared(fenced, 1, &signed, std::time::Duration::from_secs(1))
+        .await;
+    let _link = exchange.link;
+    let _restored_on = crate::JournaledAttempt::restored_on;
+    let _decoded = crate::Exchange::watch_on;
+}
+""",
+        [
+            "error[E0616]: field `signed` of struct `Prepared` is private",
+            "error[E0616]: field `attempt` of struct `Posted` is private",
+            "error[E0624]: method `prepared` is private",
+            "error[E0616]: field `link` of struct `Exchange` is private",
+            "error[E0624]: method `restored_on` is private",
+            "error[E0624]: associated function `watch_on` is private",
+        ],
+    ),
+    (
+        "the journal rows' maker and the client link's constructor named in the pass",
+        """
+/// Probe: the journal rows' maker and the client link's constructor, named in the pass.
+#[allow(dead_code, reason = "a compile probe")]
+fn named_from_the_pass() {
+    let _rows = crate::provenance::rows;
+    let _fresh = crate::provenance::Link::fresh;
+}
+""",
+        [
+            "error[E0603]: function `rows` is private",
+            "error[E0603]: struct `Link` is private",
+            "error[E0624]: associated function `fresh` is private",
+        ],
+    ),
+]
+INCRATE_CONTROL = """
+/// Probe: the hot pass's one route to a post, then the public read-back and gate, in the pass.
+#[allow(dead_code, reason = "a compile probe")]
+async fn routed_from_the_pass(
+    gate: &mut crate::Gate,
+    exchange: &crate::Exchange,
+    fenced: crate::Fenced,
+    signed: &fbx_custody_api::Signed,
+    journaled: &crate::JournaledAttempt,
+    decoded: fbx_custody_api::Signed,
+) {
+    let bound = std::time::Duration::from_secs(1);
+    if let Ok(posted) = gate.hot_prepared(exchange, fenced, 1, 1, signed, bound).await
+        && let Some(restored) = journaled.restored(exchange, decoded)
+        && let Some(prepared) = posted.read_back(exchange, &restored)
+    {
+        let _gated = gate.gated(exchange, &prepared, bound).await;
+    }
+}
+"""
+
 env = {k: v for k, v in os.environ.items() if not (k.startswith("CARGO_") and k != "CARGO_HOME") and k not in {"RUSTFLAGS", "RUSTDOCFLAGS"}}
 env["CARGO_TARGET_DIR"] = str(TARGET)
 with tempfile.TemporaryDirectory() as tmp:
@@ -761,8 +848,31 @@ with tempfile.TemporaryDirectory() as tmp:
             print(f"FAIL {POSTED}: Exchange::prepared_for_test is reachable in a release build {label}, or the probe fails for another reason (exit {r.returncode}): expected exactly one error: {missing}\n{r.stderr}")
         else:
             print(f"{POSTED}: Exchange::prepared_for_test, release profile {label}: exit {r.returncode}, exactly one error: {missing}")
+    pass_rs = work / "crates" / "fbx-custody-service" / "src" / "pass.rs"
+    original = pass_rs.read_text()
+
+    def check_lib(source):
+        pass_rs.write_text(original + source)
+        return subprocess.run([*CARGO, "check", "-p", "fbx-custody-service", "--features", "test-util", "--lib", "--locked", "--color", "never"], cwd=work, env=env, capture_output=True, text=True)
+
+    for what, source, expected in INCRATE_PROBES:
+        r = check_lib(source)
+        got = sorted(line for line in r.stderr.splitlines() if line.startswith("error["))
+        due = "due to 1 previous error" if len(expected) == 1 else f"due to {len(expected)} previous errors"
+        if r.returncode == 0 or got != sorted(expected) or due not in r.stderr:
+            failed.append(f"{INCRATE}: {what}")
+            print(f"FAIL {INCRATE}: {what} builds inside the service crate, or fails for another reason (exit {r.returncode}): expected exactly these errors: {'; '.join(expected)}\n{r.stderr}")
+        else:
+            print(f"{INCRATE}: {what}: exit {r.returncode}, exactly {len(expected)} errors: {'; '.join(expected)}")
+    r = check_lib(INCRATE_CONTROL)
+    pass_rs.write_text(original)
+    if r.returncode != 0:
+        failed.append(f"{INCRATE} control")
+        print(f"FAIL control: the pass must reach a post through Gate::hot_prepared, then Posted::read_back with Restored bytes and Gate::gated (exit {r.returncode})\n{r.stderr}")
+    else:
+        print("control: the pass reaches a post through Gate::hot_prepared, then Posted::read_back with Restored bytes and Gate::gated, exit 0")
     if failed:
-        sys.exit(f"FAIL {POSTED} and {READBACK}: {'; '.join(failed)}")
+        sys.exit(f"FAIL {POSTED}, {READBACK} and {INCRATE}: {'; '.join(failed)}")
 
     for crate, what, name, _, errors in GATE_PROBES:
         r = check(crate, name)
@@ -867,3 +977,4 @@ print(f"PASS {PROVENANCE}: only a JournaledAttempt that watch or withdrawals dec
 print(f"PASS {SEALED}: a JournaledAttempt and Restored bytes have no struct literal, no assignable field, no write through the row and no Clone of Restored outside the service")
 print(f"PASS {POSTED}: Gate::prepared takes only Sealed::Checked or Sealed::Journaled; no bare, copied or hand-built Signed reaches a post from outside the service, and the fixtures' post exists only in a debug build with the feature test-util")
 print(f"PASS {READBACK}: only Posted::read_back with Restored bytes makes the Prepared the gate takes; a posted record with a bare or hand-built Signed, or alone, gives no Gated")
+print(f"PASS {INCRATE}: inside the service crate the pass makes no Gated, changes no Posted or Prepared, calls no raw serializer, reads no client link and names no journal decoder; it posts its own bytes through Gate::hot_prepared alone")
