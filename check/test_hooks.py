@@ -196,13 +196,39 @@ fn main() {
         ],
     ),
 ]
+SPLIT = "a_custody_write_bound_alone_reaches_no_signing_method"
+SPLIT_METHODS = ["prepare", "bump", "cancel", "sign", "sign_reserving"]
+
+
+def split_probe(bound):
+    return f"""//! Probe: each method that makes a signature, and a broadcast, reached through a `{bound}` bound.
+
+use fbx_custody_api::{{Address, Amount, {bound}, Signed, Terms}};
+
+async fn signs<B: {bound}>(backend: &B, to: &Address, terms: &Terms, signed: &Signed) {{
+    let _prepared = backend.prepare("w1", 1, to, Amount::from(1u64), &[]).await;
+    let _bumped = backend.bump(signed, 2).await;
+    let _cancelled = backend.cancel(std::slice::from_ref(signed), 2).await;
+    let _signed = backend.sign(terms, &[], Amount::from(1u64)).await;
+    let _reserving = backend.sign_reserving(terms, &[], Amount::from(1u64)).await;
+    let _sent = backend.broadcast(signed).await;
+}}
+
+fn main() {{
+    let _probe = signs::<fbx_custody_node::BitcoinNode>;
+}}
+"""
+
+
+SPLIT_PROBE = ("fbx-custody-service", "fbx-sign-split-probe", split_probe("CustodyWrite"))
+SPLIT_CONTROL = ("fbx-custody-service", "fbx-sign-split-control", split_probe("CustodySign"))
 
 env = {k: v for k, v in os.environ.items() if not (k.startswith("CARGO_") and k != "CARGO_HOME") and k not in {"RUSTFLAGS", "RUSTDOCFLAGS"}}
 env["CARGO_TARGET_DIR"] = str(TARGET)
 with tempfile.TemporaryDirectory() as tmp:
     work = Path(tmp) / "ws"
     shutil.copytree(ROOT, work, ignore=shutil.ignore_patterns("target", ".git"))
-    probes = [(crate, name, source) for crate, _, name, source, _ in HOOKS + GATE_PROBES + PAIR_PROBES] + [GATE_CONTROL]
+    probes = [(crate, name, source) for crate, _, name, source, _ in HOOKS + GATE_PROBES + PAIR_PROBES] + [GATE_CONTROL, SPLIT_PROBE, SPLIT_CONTROL]
     for crate, name, source in probes:
         bins = work / "crates" / crate / "src" / "bin"
         bins.mkdir(exist_ok=True)
@@ -242,5 +268,18 @@ with tempfile.TemporaryDirectory() as tmp:
     if r.returncode != 0:
         sys.exit(f"FAIL control: journal bytes restored by the manual node must reach its broadcast through Gate::prepared, Prepared::read_back and Gate::gated (exit {r.returncode})\n{r.stderr}")
     print("control: journal bytes restored by the manual node reach its broadcast through Gate::prepared, Prepared::read_back and Gate::gated, exit 0")
+    crate, name, _ = SPLIT_PROBE
+    r = check(crate, name)
+    expected = [f"error[E0599]: no method named `{m}` found" for m in SPLIT_METHODS]
+    errors = [line for line in r.stderr.splitlines() if line.startswith("error[")]
+    if r.returncode == 0 or len(errors) != len(expected) or not all(any(line.startswith(e) for line in errors) for e in expected):
+        sys.exit(f"FAIL {SPLIT}: a CustodyWrite bound alone reaches a method that makes a signature, or the probe fails for another reason (exit {r.returncode}): expected exactly these errors: {', '.join(expected)}\n{r.stderr}")
+    print(f"{SPLIT}: prepare, bump, cancel, sign and sign_reserving through a CustodyWrite bound alone: exit {r.returncode}, {', '.join(expected)}")
+    crate, name, _ = SPLIT_CONTROL
+    r = check(crate, name)
+    if r.returncode != 0:
+        sys.exit(f"FAIL control: prepare, bump, cancel, sign, sign_reserving and broadcast must build through a CustodySign bound (exit {r.returncode})\n{r.stderr}")
+    print("control: prepare, bump, cancel, sign, sign_reserving and broadcast build through a CustodySign bound, exit 0")
 print(f"PASS {GATE}: the manual node broadcasts only gated bytes, and only the gate makes them")
 print(f"PASS {PAIR}: the gate takes only a prepared record, which only Gate::prepared makes, and gated bytes are never copied")
+print(f"PASS {SPLIT}: a method that makes a signature needs CustodySign; CustodyWrite alone reaches none")
