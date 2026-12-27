@@ -216,6 +216,7 @@ struct Mark {
     quarantined: Vec<Link>,
 }
 
+#[cfg(feature = "hot-wallet")]
 impl Mark {
     fn quarantine(&mut self, link: &Link) {
         if !self.quarantined.iter().any(|q| q.rpc.url == link.rpc.url) {
@@ -276,6 +277,7 @@ fn wallet_exclusion(name: &str) -> Arc<Shared> {
 }
 
 /// Locks the wallet and confirms Bitcoin Core reports it locked.
+#[cfg(feature = "hot-wallet")]
 async fn lock_and_confirm(link: &Link) -> Result<(), CustodyError> {
     link.call::<Value>("walletlock", json!([]), true).await?;
     let rules: WalletRules = link.call("getwalletinfo", json!([]), true).await?;
@@ -391,6 +393,7 @@ async fn supervise(
 /// Runs one signing call of a backend without the pilot's rules, holding the wallet's exclusion
 /// until the call answers or passes its bound: it first locks and confirms the wallet on each
 /// quarantined node, and never opens the wallet.
+#[cfg(feature = "hot-wallet")]
 async fn plain(
     link: Link,
     mut mark: tokio::sync::OwnedMutexGuard<Mark>,
@@ -789,13 +792,13 @@ impl BitcoinNode {
     /// quarantined node and runs the call without opening the wallet; under them it supervises an
     /// opening of the wallet for this call alone. A caller that gives up while waiting has opened
     /// nothing; one that gives up later stops nothing.
+    #[cfg(feature = "hot-wallet")]
     async fn signing<T: DeserializeOwned>(
         &self,
         method: &'static str,
         params: Value,
     ) -> Result<T, CustodyError> {
         let mark = self.wallet.take().await;
-        #[cfg(feature = "hot-wallet")]
         let supervisor = match &self.pilot {
             None => tokio::spawn(plain(self.link.clone(), mark, method, params)),
             Some(pilot) => tokio::spawn(supervise(
@@ -808,8 +811,6 @@ impl BitcoinNode {
                 params,
             )),
         };
-        #[cfg(not(feature = "hot-wallet"))]
-        let supervisor = tokio::spawn(plain(self.link.clone(), mark, method, params));
         let answer = supervisor.await.map_err(|e| {
             CustodyError::Quarantined(format!("the task that supervises {method} ended: {e}"))
         })??;

@@ -4,9 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock, PoisonError};
 
+#[cfg(feature = "hot-wallet")]
+use fbx_custody_api::CustodySign;
 use fbx_custody_api::{
-    Acceptance, Address, Amount, AttemptKind, BlockRef, Broadcast, CustodyError, CustodySign,
-    CustodyWrite, Network, Outpoint, Reserved, Signed, Spender, Status, Terms,
+    Acceptance, Address, Amount, AttemptKind, BlockRef, Broadcast, CustodyError, CustodyWrite,
+    Network, Outpoint, Reserved, Signed, Spender, Status, Terms,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -59,12 +61,14 @@ struct Funded {
     changepos: i64,
 }
 
+#[cfg(feature = "hot-wallet")]
 #[derive(Deserialize)]
 struct Processed {
     psbt: String,
     complete: bool,
 }
 
+#[cfg(feature = "hot-wallet")]
 #[derive(Deserialize)]
 struct Finalized {
     hex: Option<String>,
@@ -187,6 +191,7 @@ enum Maker {
     Off { tx: Decoded, fork: u64 },
 }
 
+#[cfg(feature = "hot-wallet")]
 #[derive(Deserialize)]
 struct Bumped {
     psbt: String,
@@ -328,6 +333,7 @@ impl BitcoinNode {
         self.call("decoderawtransaction", json!([hex]), false).await
     }
 
+    #[cfg(feature = "hot-wallet")]
     async fn sign_psbt(&self, psbt: String) -> Result<String, CustodyError> {
         let processed: Processed = self
             .signing("walletprocesspsbt", json!([psbt, true]))
@@ -350,6 +356,7 @@ impl BitcoinNode {
         }
     }
 
+    #[cfg(feature = "hot-wallet")]
     async fn signed(
         &self,
         withdrawal: &str,
@@ -777,6 +784,7 @@ impl BitcoinNode {
 
     /// Whether the transaction `txid` pays every payment `attempt` makes: the same scripts and
     /// amounts, change aside. A bump does; a cancel to the house does not.
+    #[cfg(feature = "hot-wallet")]
     async fn pays_like(&self, attempt: &Signed, spender: &Spender) -> Result<bool, CustodyError> {
         let ours = self.decode(&attempt.tx).await?;
         let change = attempt.change.and_then(|c| usize::try_from(c).ok());
@@ -825,6 +833,7 @@ impl BitcoinNode {
             .collect())
     }
 
+    #[cfg(feature = "hot-wallet")]
     async fn prepare_locked(
         &self,
         withdrawal: &str,
@@ -999,6 +1008,7 @@ impl BitcoinNode {
     }
 }
 
+#[cfg(feature = "hot-wallet")]
 impl BitcoinNode {
     /// Signs a cancel's terms: every reserved coin, all paid to the house less the cancel's fee,
     /// which is the replaced fees' sum plus its size at [`FEE_RATE`] + 1, as `cancel` pays. The
@@ -1099,6 +1109,7 @@ impl BitcoinNode {
     }
 }
 
+#[cfg(feature = "hot-wallet")]
 impl BitcoinNode {
     /// Signs a bump's terms without the wallet's funding: every reserved coin, `to` paid its
     /// amount, the rest less the fee to the house; the fee the replaced fees' sum plus the size
@@ -1190,6 +1201,7 @@ impl BitcoinNode {
 
 /// A cancel of `coins` coins replacing `replaces`: its size estimate in virtual bytes and its
 /// fee, the replaced fees' sum plus that size at [`FEE_RATE`] + 1.
+#[cfg(feature = "hot-wallet")]
 fn cancel_fee(coins: usize, replaces: &[Signed]) -> Result<(u64, u64), CustodyError> {
     let mut sum = 0u64;
     for a in replaces {
@@ -1278,6 +1290,7 @@ fn overflow(what: &str) -> CustodyError {
     }
 }
 
+#[cfg(feature = "hot-wallet")]
 impl BitcoinNode {
     /// [`CustodySign::sign`], and with `reserving` [`CustodySign::sign_reserving`]: a send or
     /// bump is refused before the wallet signs when its cancel reserve is above `fee_cap`. A fee
@@ -1363,6 +1376,7 @@ impl BitcoinNode {
 /// cancel replacing `replaces` and this attempt, over all their coins, needs, with this attempt's
 /// `fee` and a signed size of `size` less a byte for each of its `coins` (a lower size asks a
 /// higher fee rate of the cancel). Above `cap` it is an error before any signature.
+#[cfg(feature = "hot-wallet")]
 fn reserve_holds(
     coins: &[Outpoint],
     replaces: &[Signed],
@@ -1391,6 +1405,7 @@ fn reserve_holds(
     Ok(())
 }
 
+#[cfg(feature = "hot-wallet")]
 impl CustodySign for BitcoinNode {
     async fn prepare(
         &self,
