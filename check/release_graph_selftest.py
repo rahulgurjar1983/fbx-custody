@@ -1,0 +1,71 @@
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import release_graph as check
+
+DAEMON = (HERE / "release_graph" / "daemon.jsonl").read_text()
+DRILL = (HERE / "release_graph" / "drill.jsonl").read_text()
+API, NODE, SERVICE, LIBRARY, BINARY, FINISHED = DAEMON.splitlines(keepends=True)
+KEYLESS = b"!<arch>\ntestmempoolaccept"
+
+
+def third_party(name):
+    return API.replace("path+file:///home/runner/work/fbx-custody/fbx-custody/crates/fbx-custody-api#0.1.0", f"registry+https://github.com/rust-lang/crates.io-index#{name}@2.0.0")
+
+
+HOT_NODE = "fbx-custody-node has the features hot-wallet"
+STREAMS = {
+    "the drill's recorded contaminated stream": (DRILL, [HOT_NODE, "fbx-custody-drill is in the build", "the one executable", "rlib must be under"]),
+    "a hot node under a keyless service": (DAEMON.replace(NODE, NODE.replace('"features":[]', '"features":["hot-wallet"]')), [HOT_NODE]),
+    "a service with image-run and test-util": (DAEMON.replace(SERVICE, SERVICE.replace('"features":[]', '"features":["test-util","image-run"]')), ["fbx-custody-service has the features image-run, test-util"]),
+    "the Ethereum crate": (API.replace("fbx-custody-api", "fbx-custody-ethereum") + DAEMON, ["fbx-custody-ethereum is in the build"]),
+    "bip39": (third_party("bip39") + DAEMON, ["bip39, a mnemonic parser"]),
+    "tiny-bip39": (third_party("tiny-bip39") + DAEMON, ["tiny-bip39, a mnemonic parser"]),
+    "no node in the stream": (DAEMON.replace(NODE, ""), ["fbx-custody-node is not in the build", "rlib must be under"]),
+    "no executable": (DAEMON.replace(BINARY, ""), ["the one executable"]),
+    "another binary": (DAEMON.replace("fbx-custody-daemon", "fbx-custody-laptop"), ["the one executable"]),
+    "another package's binary": (DAEMON.replace(BINARY, BINARY.replace("fbx-custody-manual#", "fbx-custody-service#")), ["the one executable"]),
+    "an executable outside the target directory": (DAEMON.replace('"executable":"/TARGET', '"executable":"/elsewhere'), ["the one executable"]),
+    "an empty stream": ("", ["build-finished", "names no compiled unit", "is not in the build", "the one executable", "rlib must be under"]),
+    "a stream cut before its end": (DAEMON.replace(FINISHED, ""), ["build-finished"]),
+    "a stream cut inside its last line": (DAEMON[:-10], ["line 6 is not a cargo message", "build-finished"]),
+    "a failed build": (DAEMON.replace('"success":true', '"success":false'), ["build-finished"]),
+    "a unit with no features field": (DAEMON.replace(NODE, NODE.replace('"features":[],', "")), ["line 2 is not a cargo message", "fbx-custody-node is not in the build", "rlib must be under"]),
+}
+FILES = {f"a node rlib that names {command}": (KEYLESS + command.encode(), b"", ["the linked rlib"]) for command in check.COMMANDS}
+FILES |= {
+    "a node rlib the scan reads nothing from": (b"!<arch>\n", b"", ["the linked rlib"]),
+    "no node rlib on disk": (None, b"", ["rlib must be under"]),
+    "an executable that names walletprocesspsbt": (KEYLESS, b"walletprocesspsbt", ["the executable fbx-custody-daemon names"]),
+    "no executable on disk": (KEYLESS, None, ["the one executable"]),
+}
+
+
+def main():
+    cases = {"the daemon's recorded stream": (DAEMON, KEYLESS, b"", [])}
+    cases |= {what: (stream, KEYLESS, b"", texts) for what, (stream, texts) in STREAMS.items()}
+    cases |= {what: (DAEMON, rlib, executable, texts) for what, (rlib, executable, texts) in FILES.items()}
+    fails = 0
+    for what, (stream, rlib, executable, texts) in cases.items():
+        with tempfile.TemporaryDirectory() as tmp:
+            release = Path(tmp).resolve() / check.TRIPLE / "release"
+            (release / "deps").mkdir(parents=True)
+            for path, data in ((release / "deps" / "libfbx_custody_node-b06c5f9048891b63.rlib", rlib), (release / "fbx-custody-daemon", executable)):
+                if data is not None:
+                    path.write_bytes(data)
+            units, found = check.read(stream.replace("/TARGET", str(Path(tmp).resolve())))
+            found += check.judge(units, "fbx-custody-daemon", Path(tmp).resolve())
+        strange = [f for f in found if not any(text in f for text in texts)]
+        if strange or not all(any(text in f for f in found) for text in texts):
+            fails += 1
+            print(f"FAIL {what}: expected {texts}, found {found}")
+    if fails:
+        sys.exit(f"{fails} failed")
+    print(f"PASS: the release graph check takes the daemon's recorded stream and refuses the drill's recorded one and every planted one, each for its own reason ({len(cases)} checks)")
+
+
+if __name__ == "__main__":
+    main()
