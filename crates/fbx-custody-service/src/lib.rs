@@ -2962,3 +2962,56 @@ impl Gate {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use fbx_custody_api::{Amount, AttemptKind, Signed};
+
+    use super::{Gate, Generation, Position, Prepared};
+
+    fn bytes(withdrawal: &str, attempt: u32, tx: &str) -> Signed {
+        Signed {
+            withdrawal: withdrawal.to_owned(),
+            attempt,
+            kind: AttemptKind::Send,
+            tx: tx.to_owned(),
+            txid: format!("{tx} id"),
+            inputs: Vec::new(),
+            fee: Amount::from(1_000_u64),
+            change: Some(1),
+        }
+    }
+
+    #[test]
+    fn a_prepared_record_takes_back_only_its_own_attempts_bytes() {
+        let at = Position {
+            generation: Generation(7),
+            seq: 41,
+        };
+        let posted = Prepared {
+            learned: Gate::learned(at, Some(Generation(7))),
+            signed: bytes("12", 1, "posted"),
+        };
+        let journaled = bytes("12", 1, "journaled");
+        let read_back = posted
+            .read_back(&journaled)
+            .expect("the journal's bytes of the attempt the writer answered");
+        assert_eq!(
+            read_back.signed(),
+            &journaled,
+            "the journal's bytes take the posted bytes' place"
+        );
+        assert_eq!(
+            read_back.learned, posted.learned,
+            "the record's position and tag stay the writer's answer"
+        );
+        assert!(
+            posted.read_back(&bytes("12", 2, "journaled")).is_none(),
+            "another attempt of the withdrawal is another record"
+        );
+        assert!(
+            posted.read_back(&bytes("13", 1, "journaled")).is_none(),
+            "the same attempt number of another withdrawal is another record"
+        );
+    }
+}
