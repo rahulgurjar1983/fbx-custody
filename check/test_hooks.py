@@ -814,10 +814,10 @@ fn main() {
 """,
 )
 KEYLESS_ERRORS = [
-    "error[E0599]: no function or associated item named `connect` found for struct `BitcoinNode` in the current scope",
-    "error[E0599]: no function or associated item named `connect_pilot` found for struct `BitcoinNode` in the current scope",
-    "error[E0599]: no function or associated item named `connect_pilot_with_unlock` found for struct `BitcoinNode` in the current scope",
-    "error[E0433]: failed to resolve: could not find `Passphrase` in `fbx_custody_node`",
+    "error[E0599]: no associated function or constant named `connect` found for struct `BitcoinNode` in the current scope",
+    "error[E0599]: no associated function or constant named `connect_pilot` found for struct `BitcoinNode` in the current scope",
+    "error[E0599]: no associated function or constant named `connect_pilot_with_unlock` found for struct `BitcoinNode` in the current scope",
+    "error[E0433]: cannot find `Passphrase` in `fbx_custody_node`",
 ]
 KEYLESS_INCRATE = """
 /// Probe: the wallet's opening, its supervision and the passphrase's holder, named inside the node.
@@ -830,7 +830,7 @@ fn opened_inside_the_node(node: &BitcoinNode) {
 }
 """
 KEYLESS_INCRATE_ERRORS = [
-    "error[E0599]: no function or associated item named `open` found for struct `BitcoinNode` in the current scope",
+    "error[E0599]: no associated function or constant named `open` found for struct `BitcoinNode` in the current scope",
     "error[E0425]: cannot find value `supervise` in this scope",
     "error[E0425]: cannot find value `open_call_lock` in this scope",
     "error[E0609]: no field `pilot` on type `&BitcoinNode`",
