@@ -1485,11 +1485,14 @@ hand-rolled. Test (`tests/reconciliation.rs`): `a_reconciliation_over_its_bound_
 returns `OverBound` with no page and no `reconciliation` record while the node call is still held;
 a second such call pages once; released, the next one answers `"0"` with one record).
 
-**R4, the lease line is fresh and on time.** A `lease held` line is printed only under the lease's
-shared state, read at the moment of printing with its lock held: the lease held there, before
+**R4, the lease line is fresh and on time.** A `lease held` line is decided only from the lease's
+shared state, read with its lock held: the lease held there, before
 its deadline on the service's clock, and with the token the renewal took. A lease another task
 dropped after a renewal answered, or one past its deadline, prints no `lease held`. The line
-record (`LeaseLines`) lives in that shared state, and two calls print through it:
+record (`LeaseLines`) is shared by every clone under a lock of its own, held while a line is
+written, so lines come out in the order decided. The lease's own lock is released first (spec 6
+slice S6a part 3b-1), so a line can come out just after a drop and the next one corrects it. Two
+calls print through it:
 `Lease::say(renewal, out)` after each renewal (each change of state, and `lease held` again when
 due), and `Lease::say_held(out)` on its own timer every tick (5 s), which does not wait for a
 renewal in flight. `lease held` is due again 45 s (`HELD_LINE_EVERY`) after the last line, so with
