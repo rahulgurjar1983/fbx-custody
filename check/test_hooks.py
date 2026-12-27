@@ -255,7 +255,8 @@ OUTCOMES_PROBE = ("fbx-custody-service", "fbx-outcomes-probe", outcomes_probe("p
 OUTCOMES_HOT = ("fbx-custody-service", "fbx-outcomes-hot-probe", outcomes_probe("pass"))
 OUTCOMES_HOT_ERRORS = [
     "error[E0599]: the method `pass` exists for struct `Service<",
-    "trait bound `B: CustodySign` was not satisfied",
+    "the following trait bounds were not satisfied:",
+    "`B: CustodySign`",
     "due to 1 previous error",
 ]
 
