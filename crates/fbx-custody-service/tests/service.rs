@@ -2179,8 +2179,7 @@ async fn a_sick_instance_does_not_take_the_lease_back_from_a_standby() {
     let (pki, clock) = (Pki::new(), TestClock::default());
     let (exchange, asked) = lender(&pki, clock.clone()).await;
     let mut on = epochs_of(&pki, exchange.port, clock.clone()).await;
-    let elsewhere = Answerer::start(&pki, "{}".to_owned()).await;
-    let elsewhere = pki.client_of(elsewhere.port);
+    let elsewhere = pki.client_of(Answerer::start(&pki, "{}".to_owned()).await.port);
     let sick = Lease::new(Holder(1), clock.clone());
     let [one, two] = [sick.holder(), on.holder].map(|holder| holder.to_string());
     let (its, mut reader) = supervised(&pki.client_of(exchange.port), &sick);
@@ -2207,9 +2206,8 @@ async fn a_sick_instance_does_not_take_the_lease_back_from_a_standby() {
                 .reconciled(&reconciliation_from(began, End::Clean));
         }
         if (second % 10 == 0 && second <= 250) || second == 291 {
-            let ask = (now, one.clone(), second != 291);
-            recorded(&asked, &ask).await;
-            wanted.push(ask);
+            wanted.push((now, one.clone(), second != 291));
+            recorded(&asked, &wanted[wanted.len() - 1]).await;
         }
         if second >= 280 {
             let _time_to_ask = elsewhere.journal(LEASE).await;
@@ -2250,9 +2248,8 @@ async fn a_dead_monitor_loses_its_place_in_standby() {
     for (second, silent) in [(0, 20), (25, 32_400)] {
         let report = pass_ended(clock.now(), End::NotHolding);
         supervisor.progress().passes(&report);
-        let ask = asks(second, 2, false);
-        recorded(&asked, &ask).await;
-        wanted.push(ask);
+        wanted.push(asks(second, 2, false));
+        recorded(&asked, &wanted[wanted.len() - 1]).await;
         clock.advance(TICK);
         assert_eq!(idle(&mut reader).await, (second, 0), "it asks no more");
         clock.advance(Duration::from_secs(silent));
@@ -2279,8 +2276,7 @@ async fn a_standby_goes_back_to_the_first_pause() {
             other.lease(Holder(1), LEASE).await.expect("the lease");
             proxy.aim(exchange.port);
             supervisor.progress().passes(&report());
-            let ask = (clock.now(), holder.to_string(), false);
-            recorded(&asked, &ask).await;
+            recorded(&asked, &(clock.now(), holder.to_string(), false)).await;
             proxy.aim(1);
             clock.advance(TICK);
         }
@@ -2297,7 +2293,7 @@ async fn a_standby_goes_back_to_the_first_pause() {
 
 /// A clock that also counts the time `asleep`. Its waits, like a timer's, count only the time
 /// `awake`, so a suspension wakes nobody. The supervisor's reading number `last` from now, if
-/// not 0, is its last before one.
+/// not 0, is its last before one. A wait is counted once it has found that it must wait.
 #[derive(Debug, Clone, Default)]
 struct Suspends {
     awake: TestClock,
@@ -2320,9 +2316,15 @@ impl Clock for Suspends {
 
     fn until(&self, at: Duration) -> impl Future<Output = ()> + Send + use<> {
         let left = at.saturating_sub(self.now());
-        let wakes = self.awake.until(self.awake.now().saturating_add(left));
-        self.waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        wakes
+        let mut wakes = Box::pin(self.awake.until(self.awake.now().saturating_add(left)));
+        let mut waits = Some(std::sync::Arc::clone(&self.waits));
+        std::future::poll_fn(move |cx| {
+            let polled = wakes.as_mut().poll(cx);
+            if let Some(waits) = waits.take_if(|_waits| polled.is_pending()) {
+                waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            polled
+        })
     }
 }
 
