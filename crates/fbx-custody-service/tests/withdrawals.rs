@@ -5818,7 +5818,8 @@ async fn a_paused_rail_gets_no_first_broadcast() {
     assert_eq!(handed(0), 1, "it goes out once");
 }
 
-/// The pause is journaled while the node has the bytes, as a call handed over before it may land.
+/// The pause is journaled while the node has the bytes, as a call handed over before it may land. A
+/// new service, which remembers nothing of it, gives the attempt its `sent` alone.
 #[tokio::test]
 async fn a_refused_broadcast_leaves_the_other_withdrawals() {
     let made: [(_, &[&str]); 2] = [
@@ -5847,8 +5848,9 @@ async fn a_refused_broadcast_leaves_the_other_withdrawals() {
     assert_eq!(first_attempt(&world, one).await, (vec![], false));
 
     let handed = || broadcasts_of(&node, &sends[0].tx);
-    let mut later = ticks(&mut service, 2).await;
-    assert_eq!(handed(), 1, "no more bytes while paused");
+    let mut again = world.service_through(&node.url, FEE_CAP).await;
+    let mut later = ticks(&mut again, 3).await;
+    assert_eq!(handed(), 1, "none from a new service while paused");
     assert_eq!(first_attempt(&world, one).await, (vec![], true));
     world.resume().await;
     later.extend(ticks(&mut service, 2).await);
