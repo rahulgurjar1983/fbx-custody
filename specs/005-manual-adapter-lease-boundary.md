@@ -119,10 +119,12 @@ back from `watch`, after checking that their id is the one it posted.
     adds the wallet again and it is `active`, 24 hours later at the earliest, the same command pays
     it: never do that for a stolen wallet.
     **Bytes the node has already** (`InFlight` or `Final`), where a pause or the destination stops a
-    first broadcast, are recorded and never handed over (spec 6 slice 3b-5f). After a removal the
-    writer takes `broadcast` and `sent`. On a paused rail it refuses the first `broadcast` record, so
-    `sent` goes alone, as in 3a-3, 6d. The text says what is recorded. This is asked at the start of a
-    resumed session, before any wait, and again here. A node that does not say ends the session.
+    first broadcast, are recorded as `sent` alone and never handed over (spec 6 slice 3b-5f), as in
+    3a-3, 6d. On a paused rail the writer refuses the first `broadcast` record. After a removal it
+    would take one, but the service then no longer asks for the destination, and would send the bytes
+    to the removed wallet again if the node lost them. This is asked at the start of a resumed session,
+    before any wait, and again here. A node that does not say ends the session, and the text says that
+    the bytes may be out.
     Only the `Gated` bytes go to the node, under a fence checked just before, with the 10 s of lease
     left that the service asks (`RPC_BOUND`), and raced against the
     loss; then fenced `broadcast` and, once the node has them, `sent`. A refusal's reason from the
@@ -131,6 +133,17 @@ back from `watch`, after checking that their id is the one it posted.
     nothing is broadcast. When the exchange does not take the `broadcast` record, as after a pause in
     the last gap, the text says that the bytes are out; the same command records them, on the still
     paused rail as `sent` alone.
+
+What the exit code of `fbx-custody-manual` means; the line on standard error always says more:
+
+| Code | Meaning |
+| --- | --- |
+| 0 | `reach` read the listener; or `withdraw` handed the payment to the node, and its result is recorded |
+| 2 | refused: the text says why, whether the bytes may be on the network, and what is not recorded |
+| 3 | the lease was lost or the verified run is of a new generation: read the text, then run it again |
+| 4 | the payment was on the network before this run, on a paused rail or to a wallet that is no longer active: it is recorded as sent, and this run handed the node nothing |
+
+Any other code is a failure of the program itself: read the journal before any next step.
 
 ## Lease loss around a post or a broadcast
 
@@ -217,7 +230,9 @@ holds the lease, and waits at each renewal mark for the renewal.
 | `a_pause_during_the_gate_wait_sends_no_payment`, `a_pause_during_the_gate_wait_in_resume_sends_no_payment` | the operator pauses the rail while the preparation's backup lags: the node is handed nothing and nothing is recorded, in a fresh session and in a resumed one, and the text says what is known and what to do. The same command then says that it did nothing on the still paused rail; with a pause while the node has the bytes, that they are out and not recorded; and after the resume it records them |
 | `a_removed_destination_gets_no_first_broadcast`, `a_removed_destination_in_resume` | both operators remove the destination during that wait: no bytes, no record, and the text says that it was removed; the same command again ends the same way |
 | `a_rail_state_without_wallets_sends_nothing` | the last read's answer has no `wallets`, or null, or a state the client does not know: the session ends refused. It has no wallet, the destination in upper-case letters only, or the destination as `pending` or `suspended`: the text says so. The node is handed nothing each time |
-| `a_payment_the_node_has_is_recorded_after_its_wallet_was_removed`, `a_payment_the_node_has_is_recorded_as_sent_on_a_paused_rail`, `a_payment_the_node_has_is_recorded_after_the_gate_wait` | the node has the bytes with no record of it, and the wallet is removed or the rail paused, before the command or during the wait: `broadcast` and `sent` are journaled, or `sent` alone on the paused rail, the text says so, and the node is handed nothing. A node that does not answer, and a pause the read missed, each end the session with a text of its own |
+| `a_payment_the_node_has_is_recorded_after_its_wallet_was_removed`, `a_payment_the_node_has_is_recorded_as_sent_on_a_paused_rail`, `a_payment_the_node_has_is_recorded_after_the_gate_wait` | the node has the bytes with no record of it, and the wallet is removed or the rail paused, before the command or during the wait: `sent` alone is journaled, the text says so, and the node is handed nothing. A node that does not answer ends the session with a text that says the bytes may be out, on a paused rail too |
+| `a_recorded_payment_the_node_lost_never_goes_to_the_removed_wallet` | the node's mempool drops the recorded payment after two weeks: passes of the custody service hand the node nothing, and page that the destination was removed |
+| `a_recorded_payment_has_its_own_exit_code` | the binary ends with 4 when it only recorded the payment, and with 2 when run again |
 | `a_closing_rail_still_sends_a_prepared_payment`, `a_closing_rail_starts_no_request` | paused and closed during the wait, then resumed: the same command pays once. A request on a closing rail is refused, the device never asked |
 | `too_little_lease_left_sends_nothing` | 1 ms under `RPC_BOUND` of lease left before the send: the node is handed nothing; with exactly that much the payment goes out |
 | `broadcasts_the_journal_bytes_not_the_device_bytes` | `watch` serves the journal's attempt with its witnesses removed (same id): what the node is handed is those bytes, it refuses them, the journal records `refused`, and the device's valid bytes never reach it |
