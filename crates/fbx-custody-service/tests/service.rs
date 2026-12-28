@@ -1426,32 +1426,26 @@ fn a_round_is_due_from_its_oldest_check_and_a_passed_deadline_stands() {
 
 #[test]
 fn a_check_is_as_old_as_its_reads() {
-    let early = Duration::from_secs(1);
-    let mut wrong = Vec::new();
-    for case in ["the pass", "the reconciliation"] {
+    let (early, late) = (Duration::from_secs(1), Duration::from_secs(149));
+    let starts = [
+        (early, late),
+        (late, early),
+        (PROGRESS_BOUND, PROGRESS_BOUND),
+    ];
+    let due = starts.map(|(passed, reconciled)| {
         let (clock, on) = progress(&[RAIL]);
         on.passes(&pass(RAIL, End::Clean, None));
         on.reconciled(&reconciliation(End::Clean));
-        clock.advance(Duration::from_secs(149));
-        let (passed, reconciled) = if case == "the pass" {
-            (early, clock.now())
-        } else {
-            (clock.now(), early)
-        };
+        clock.advance(late);
         on.reconciled(&reconciliation_from(reconciled, End::Clean));
         on.passes(&pass_from(passed, None));
-        if on.deadline() != early.saturating_add(PROGRESS_BOUND) {
-            let due = on.deadline();
-            wrong.push(format!("{case} from 1 s, stuck to 149 s: due at {due:?}"));
-        }
-    }
-    let (_, on) = progress(&[RAIL]);
-    on.passes(&pass_from(PROGRESS_BOUND, None));
-    on.reconciled(&reconciliation_from(PROGRESS_BOUND, End::Clean));
-    if on.deadline() != PROGRESS_BOUND {
-        wrong.push(format!("a start still to come: due at {:?}", on.deadline()));
-    }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        on.deadline().saturating_sub(PROGRESS_BOUND)
+    });
+    assert_eq!(
+        due,
+        [early, early, late],
+        "a pass, then a reconciliation, from 1 s and stuck to 149 s; a start still to come"
+    );
 }
 
 #[test]
@@ -1464,23 +1458,21 @@ fn a_missing_backup_keeps_the_watcher_and_closes_signing() {
         (Some(Verdict::Inside), Backup::Inside),
     ] {
         let (clock, on) = progress(&[RAIL, OTHER]);
+        let backup = || on.snapshot().backup;
         on.passes(&pass(OTHER, End::Clean, Some(Verdict::Inside)));
-        let before = on.snapshot().backup;
+        let one_rail = backup();
         on.passes(&pass(RAIL, End::Clean, answered.clone()));
         on.reconciled(&reconciliation(End::Clean));
-        let found = (before, on.deadline(), on.snapshot().backup);
-        if found != (Backup::Unknown, PROGRESS_BOUND, told) {
-            wrong.push(format!("{answered:?} beside a rail inside: {found:?}"));
-        }
-        let failed = End::TipMoved(Step::Withdrawals);
-        on.passes(&pass(RAIL, failed, Some(Verdict::Inside)));
-        if on.snapshot().backup != Backup::Unknown {
-            wrong.push("a pass cut short vouches for the backup".to_owned());
-        }
+        let found = (on.deadline(), backup());
+        on.passes(&pass(RAIL, End::OverBound, Some(Verdict::Inside)));
+        let cut_short = backup();
         on.passes(&pass(RAIL, End::Clean, Some(Verdict::Inside)));
         clock.advance(PROGRESS_BOUND);
-        if on.snapshot().backup != Backup::Unknown {
-            wrong.push("a run that is over vouches for the backup".to_owned());
+        let unknown = [one_rail, cut_short, backup()];
+        if found != (PROGRESS_BOUND, told) || unknown != [Backup::Unknown; 3] {
+            wrong.push(format!(
+                "{answered:?}: {found:?}; one rail of two, cut short, over: {unknown:?}"
+            ));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -1513,11 +1505,10 @@ fn a_snapshot_names_each_check_missing_and_what_stands_against_it() {
     on.reconciled(&answered);
     on.reconciled(&reconciliation(End::OverBound));
     let stands = Snapshot {
-        deadline: START_BOUND,
         missing: [(rail(RAIL), Some(moved)), (asset, Some(End::OverBound))].into(),
         refused: [((RAIL.to_owned(), Step::Addresses), reason)].into(),
-        backup: Backup::Unknown,
         differences: [("BTC".to_owned(), -5)].into(),
+        ..whole.clone()
     };
     assert_eq!(on.snapshot(), stands, "each kept past an incomplete check");
 
@@ -1581,14 +1572,8 @@ fn the_bounds_outlast_one_skipped_reconciliation_in_the_worst_phase() {
     clock.advance(taken.saturating_add(TICK));
     let taken_late = left_after_a_skip(&clock, &on, Duration::ZERO);
 
-    let left = [after_a_round, at_once, taken_late];
-    let spare = TICK..TICK.saturating_mul(2);
-    assert!(
-        left.iter().all(|left| *left >= TICK)
-            && spare.contains(&after_a_round)
-            && spare.contains(&taken_late),
-        "a tick is left and not two, after a round, from a start and from a late one: {left:?}"
-    );
+    let left = [after_a_round, at_once, taken_late].map(|left| left.as_secs() / TICK.as_secs());
+    assert_eq!(left, [1, 2, 1], "ticks left at the worst, the first unused");
 }
 
 #[test]
