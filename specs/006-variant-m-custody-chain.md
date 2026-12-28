@@ -551,7 +551,7 @@ lines, its owner red first on hosted CI):
 | 3b-5b | No first broadcast starts once a pause was read, whichever step asks; a cancel and an attempt with any `broadcast` result still go. A refused `broadcast` record leaves its withdrawal, pages that the bytes are out, and they do not go again at that tip. A page says "not broadcast" only when the service knows it. Custody issue 98 stays open for 3b-5d | `a_paused_rail_gets_no_first_broadcast`, `a_refused_broadcast_leaves_the_other_withdrawals`, `a_pause_read_that_fails_or_is_late_starts_no_broadcast`, `a_pause_page_says_what_is_known_of_the_bytes`, `a_paused_rail_still_sends_a_cancel` (built: `service/tests/withdrawals.rs`) |
 | 3b-5c | Not built. After the first refused new `prepared` in a pass, no further new send is signed on that rail in that pass. It changes four expectations of `a_shortage_refuses_one_send_and_completes_the_other`: two pages in the first pass become one, two locked coins become one, the standing refusals name the first withdrawal alone, and two pages at the next tip become one | `a_shortage_signs_one_new_send_a_pass` |
 | 3b-5d | The manual adapter reads `rail_state` after its gate and right before each first broadcast, in `withdraw` and `resume`; one check (`RailState::stops`) judges the pause and asks that the destination is an `active` owner wallet. Closes custody issue 98; 112 stays open for 3b-5e | `a_pause_during_the_gate_wait_sends_no_payment`, `a_pause_during_the_gate_wait_in_resume_sends_no_payment`, `a_removed_destination_gets_no_first_broadcast`, `a_removed_destination_in_resume`, `a_rail_state_without_wallets_sends_nothing` (built: `manual/tests/session.rs`) |
-| 3b-5e | Not built. The service asks `RailState::stops` for the destination too, before a first broadcast: the address the bytes pay, on a journal with the pilot rules or with any owner wallet. A cancel stays exempt. Closes custody issue 112 | `a_removed_destination_gets_no_first_broadcast`, `a_rail_state_without_wallets_sends_nothing`, `a_cancel_still_goes_out_after_its_destination_was_removed` (`service/tests/withdrawals.rs`) |
+| 3b-5e | The service asks `RailState::stops` for the destination too, before a first broadcast: the address the bytes pay, on a journal with the pilot rules or with any owner wallet. A cancel stays exempt. Closes custody issue 112 | `a_removed_destination_gets_no_first_broadcast`, `a_rail_state_without_wallets_sends_nothing`, `a_cancel_still_goes_out_after_its_destination_was_removed` (built: `service/tests/withdrawals.rs`) |
 | 3b-6 | The monitor loop, with `Service::new` no longer taking a whole `Lease`: it holds passes to `PASS_BOUND` by a budget between items, never by cutting an honest long pass each time (a backlog with the backup missing credits its whole batch again each pass); keeps each run's pages and reports outside the timed future; pages a verified run missing for a set time, which nothing does today; never runs beside an old, stuck monitor; and allows for an exchange whose `lease_ms` is not `FIRST_CALL_BOUND`, which the bounds and `PAUSE_AFTER_NO_PROGRESS` assume. It passes and reports every pass with a lease or without one (a loop that waited for `Held` first would wait for ever); pages from the counts of `Reader::runs`, since `changed` also fires on each standby retry: restarts above a threshold, not every one, with the checks missed, and an `Idle` that lasts past `PASS_BOUND` and two ticks; and on `Stopped` pages and exits the process | The real loop on the test clock, not a copy of its shape |
 | 3c | Incomplete passes, fenced pause, takeover | `an_overrun_never_pauses_under_a_lost_lease`, `a_second_holder_acquires_while_the_device_is_blocked` |
 | 4a | Serialized authorization, first-write restriction, one-use offers. The snapshot is only a veto: `Missing` or `NewGeneration`, a difference that is not zero, a standing refusal that matters to the act, a passed deadline, or no complete round yet in the run (`last_round`). Then `Gate::check_all(&[])` at admission and the act's own gate check right before it; a new `Gate` answers `NewGeneration` first and must be primed | `a_reconnect_or_replacement_invalidates_the_old_offer` |
@@ -608,19 +608,21 @@ after its authorization expired is never taken as broadcast, and `watch` does no
 reorganisation takes out its block and its recovery completion is reopened, its bytes would go once
 at each new tip (custody issue 113).
 
-Every place where a payment's bytes can leave, after slice 3b-5d. All signing calls answer to memory,
+Every place where a payment's bytes can leave, after slice 3b-5e. All signing calls answer to memory,
 and no program prints a signed transaction.
 
 | Place | Pause read right before | Destination checked right before | Left between the check and the node |
 | --- | --- | --- | --- |
-| Service, `Run::broadcast`, a first broadcast: from `settle`, `retry` and `after_dead` | yes | no: slice 3b-5e | the lease left, checked in memory; then the node call |
+| Service, `Run::broadcast`, a first broadcast: from `settle`, `retry` and `after_dead` | yes | yes | the lease left, checked in memory; then the node call |
 | Service, the same call, an attempt with a `broadcast` result | no: the writer takes it on a paused rail | no: slice 6 | the same |
 | Service, the same call, a cancel: from the same steps, `cancel_ambiguous` and `ambiguous_cancel` | no: it pays the house | no: the same | the same |
 | Manual adapter, `Run::broadcast`, one call per session: from `fresh` (`withdraw`) and `resume` | yes | yes | the fence, checked in memory; then the node call |
 | Drill, `Drill::broadcast`: from `send`, `bump` and `rebroadcast` | no | no | it has no exchange, journal or rail, and its node may not be a mainnet one |
 
-A pause or a removal journaled in that last gap is missed: the accepted limit of 3a-3, 6d. Slice 3b-5d
-leaves two points open beside 3b-5e. A repeat of bytes the network once had still goes out after a
+A pause or a removal journaled in that last gap is missed: the accepted limit of 3a-3, 6d. Slices
+3b-5d and 3b-5e leave three points open. A sweep or a top-up on an Ethereum rail pays our own address, which is no
+owner wallet, so the check keeps it. S6f0 refuses both on the money journal; any other pilot journal
+needs an exemption before the service runs that rail. A repeat of bytes the network once had still goes out after a
 removal; Bitcoin Core also sends its wallet's own unconfirmed transactions again by itself, and asks
 nobody. And the device is still asked to sign when the destination was removed after the
 authorization; by its code the writer then refuses `prepared`, so nothing is journaled or sent.
