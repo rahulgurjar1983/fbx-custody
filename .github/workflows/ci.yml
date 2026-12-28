@@ -20,13 +20,13 @@ jobs:
       fail-fast: false
       matrix:
         task:
-          - "red 76735f686"
           - "lint"
           - "mutants 0"
           - "mutants 1"
           - "mutants 2"
           - "mutants 3"
           - "repeat 50"
+          - "repeat 51"
           - "hook 50"
     env:
       UV_VERSION: 0.13.5

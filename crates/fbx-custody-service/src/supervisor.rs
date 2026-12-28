@@ -25,9 +25,8 @@ use crate::{
 /// How long after one renewal was sent the next one is: a third of the 30 s custody lease.
 pub const RENEW_EVERY: Duration = Duration::from_secs(10);
 
-/// The pauses after runs that ended for any reason but the monitor's: each run without a complete
-/// round moves a step on, and the last step stays. A run with a round, or in which the exchange
-/// answered that another holder has the lease, goes back to the first: the exchange was well.
+/// The pauses after runs that ended for any reason but the monitor's: each run takes the next, up to
+/// the last; one with a complete round or another holder's lease (409 `held`) takes the first.
 pub const SHORT_PAUSES: [Duration; 5] = [
     TICK,
     Duration::from_secs(10),
