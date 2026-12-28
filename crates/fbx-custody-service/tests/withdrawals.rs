@@ -5731,12 +5731,17 @@ fn told(reports: &[Report], cause: &str) -> Vec<String> {
 /// The page of `send` on a paused rail: handed over by this service, or else the node `has` it or
 /// not.
 fn waits(send: &pilot::Prepared, has: Option<&str>) -> String {
+    stays(send, has, "the rail is paused (operator), nothing goes out")
+}
+
+/// The page of `send`, kept from its first broadcast by `why`; `has` as in [`waits`].
+fn stays(send: &pilot::Prepared, has: Option<&str>, why: &str) -> String {
     let (id, txid) = (send.id, &send.txid);
     let known = has.map_or_else(
         || format!("was handed to the node and no broadcast is recorded: look up {txid}"),
         |has| format!("may be on the network: look up {txid}; the node {has} it now"),
     );
-    format!("withdrawal {id}: attempt 1 {known}; the rail is paused (operator), nothing goes out")
+    format!("withdrawal {id}: attempt 1 {known}; {why}")
 }
 
 /// The results journaled for attempt 1 of withdrawal `id`, and whether it has its `sent`.
@@ -5981,9 +5986,23 @@ async fn a_pause_read_that_fails_or_is_late_starts_no_broadcast() {
 async fn a_paused_rail_still_sends_a_cancel() {
     let world = pilot::PilotWorld::new(pilot::Contradiction::UnsentNamedElsewhere).await;
     world.pause().await;
+    a_cancel_goes_out(&world).await;
+}
+
+/// The owner removes the wallet the withdrawal pays: a cancel pays the house.
+#[tokio::test]
+async fn a_cancel_still_goes_out_after_its_destination_was_removed() {
+    let world = pilot::PilotWorld::new(pilot::Contradiction::UnsentNamedElsewhere).await;
+    world.remove(&world.ambiguous.owner).await;
+    a_cancel_goes_out(&world).await;
+}
+
+/// The service cancels the world's `ambiguous` withdrawal: the node gets the cancel, its record is
+/// taken, and no page says that anything was kept back.
+async fn a_cancel_goes_out(world: &pilot::PilotWorld) {
     world.verify_head().await;
     let mut service = world.service_capped(5_000).await;
-    let (cancel, mut reports) = until_cancel_prepared(&world, &mut service).await;
+    let (cancel, mut reports) = until_cancel_prepared(world, &mut service).await;
     world.verify_head().await;
     let sent = tick_until(&mut service, "the cancel recorded", async || {
         let cancels = world.attempts_of("cancel").await;
@@ -5994,4 +6013,120 @@ async fn a_paused_rail_still_sends_a_cancel() {
     let txid = cancel["txid"].as_str().expect("a txid").to_owned();
     assert!(world.chain.mempool().contains(&txid));
     assert_eq!(told(&reports, "paused"), Vec::<String>::new());
+    assert_eq!(told(&reports, "destination"), Vec::<String>::new());
+}
+
+const REMOVED: &str = "its destination was removed, nothing goes out; only a cancel closes this withdrawal unpaid, and nothing makes that cancel yet";
+
+/// The owner removes the wallets of the first withdrawal and of the second, which a stranger's
+/// spend made dead, after both were prepared. The third goes out in the same pass. The first is
+/// recorded as sent and completed once the network has it by another way.
+#[tokio::test]
+async fn a_removed_destination_gets_no_first_broadcast() {
+    let made: [(_, &[&str]); 3] = [
+        (UnsentNamedElsewhere, &[]),
+        (StrangersSpend, &[]),
+        (UnsentNamedElsewhere, &[]),
+    ];
+    let (world, sends) = pilot::PilotWorld::of_sends(&made).await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut service = world.service_through(&node.url, FEE_CAP).await;
+    world.remove(&sends[0].to).await;
+    world.remove(&sends[1].to).await;
+    world.chain.mine_empty(1);
+    assert_eq!(service.tick().await[0].end, End::NewGeneration);
+    let mut reports = ticks(&mut service, 2).await;
+    let handed = || [0, 1, 2].map(|n: usize| broadcasts_of(&node, &sends[n].tx));
+    assert_eq!(handed(), [0, 0, 1], "only to the destination that stands");
+    let stay = [0, 1].map(|n| stays(&sends[n], Some("does not have"), REMOVED));
+    assert_eq!(told(&reports, "destination"), stay, "once at a tip");
+    world.chain.mine_empty(1);
+    let next = ticks(&mut service, 2).await;
+    assert_eq!(told(&next, "destination"), stay, "once at the next");
+    reports.extend(next);
+    let clean = |r: &Report| r.end == End::Clean && r.standing.is_empty();
+    assert!(reports.iter().all(clean), "{reports:?}");
+    assert_eq!(handed(), [0, 0, 1]);
+    assert_eq!(first_attempt(&world, sends[0].id).await, (vec![], false));
+    let recorded = (vec!["broadcast".to_owned()], true);
+    assert_eq!(first_attempt(&world, sends[2].id).await, recorded);
+
+    world.chain.send_raw(&sends[0].tx);
+    none_failed(&ticks(&mut service, 1).await);
+    let sent = first_attempt(&world, sends[0].id).await;
+    assert_eq!(sent, (vec![], true), "bytes the network has are recorded");
+    world.chain.mine(6);
+    none_failed(&ticks(&mut service, 3).await);
+    assert_eq!(world.watched_as(sends[0].id).await["state"], "completed");
+    assert_eq!(handed(), [0, 0, 1], "and never sent by the service");
+}
+
+/// The exchange's answer about the owner's wallets is changed on its way. One that cannot be read
+/// ends the pass; one that does not name the destination, letter for letter, as `active` keeps the
+/// bytes, and so does a removal when `watch` names no authorization, as on a test journal.
+#[tokio::test]
+async fn a_rail_state_without_wallets_sends_nothing() {
+    let made: [(_, &[&str]); 1] = [(UnsentNamedElsewhere, &[])];
+    let (world, sends) = pilot::PilotWorld::of_sends(&made).await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let rewriter = Rewriter::start(&world.pki, world.server.custody_port).await;
+    let answer = Arc::new(Mutex::new(json!("missing")));
+    let (wallets, test_journal) = (Arc::clone(&answer), Arc::clone(&answer));
+    rewriter.rewrite(RAIL_STATE, move |body| {
+        let wallets = wallets.lock().expect("the answer").clone();
+        if wallets == "missing" {
+            body.as_object_mut().expect("a body").remove("wallets");
+        } else if !wallets.is_string() {
+            body["wallets"] = wallets;
+        }
+    });
+    rewriter.rewrite(WATCH, move |body| {
+        if test_journal.lock().expect("the answer")[0]["state"] == "removed" {
+            for w in body["withdrawals"].as_array_mut().expect("withdrawals") {
+                w.as_object_mut().expect("one").remove("authorizations");
+            }
+        }
+    });
+    let backend = BitcoinNode::connect(world.chain.rpc_at(&node.url, &world.chain.wallet_name));
+    let client = world.pki.client_of(rewriter.port);
+    let mut service = World::custodian(client, world.holder, backend.await.expect("a backend"));
+    let set = |to: Value| *answer.lock().expect("the answer") = to;
+    let handed = || broadcasts_of(&node, &sends[0].tx);
+    world.chain.mine_empty(1);
+    assert_eq!(service.tick().await[0].end, End::NewGeneration);
+    let to = &sends[0].to;
+    let as_state = |state: &str| json!([{"address": to, "state": state}]);
+    for unread in [json!("missing"), Value::Null, as_state("frozen")] {
+        set(unread.clone());
+        let reports = service.tick().await;
+        let ended =
+            matches!(&reports[0].end, End::Failed { step, .. } if *step == Step::Withdrawals);
+        assert!(ended && handed() == 0, "{unread}: {reports:?}");
+    }
+    let shouted = json!({"address": to.to_uppercase(), "state": "active"});
+    let until =
+        |state: &str| format!("its destination is {state}, nothing goes out until it is active");
+    let absent = "its destination is not a wallet of the owner's, nothing goes out".to_owned();
+    for (read, why) in [
+        (json!([]), absent.clone()),
+        (as_state("pending"), until("pending")),
+        (as_state("suspended"), until("suspended")),
+        (
+            json!([shouted, {"address": to, "state": "removed"}]),
+            REMOVED.to_owned(),
+        ),
+        (as_state("removed"), String::new()),
+    ] {
+        set(read.clone());
+        let reports = service.tick().await;
+        let stay: Vec<String> = Some(stays(&sends[0], Some("does not have"), &why))
+            .filter(|_| !why.is_empty())
+            .into_iter()
+            .collect();
+        assert_eq!(told(&reports, "destination"), stay, "{read}: {reports:?}");
+        assert_eq!((&reports[0].end, handed()), (&End::Clean, 0), "{read}");
+    }
+    set(json!("as it is"));
+    ticks(&mut service, 2).await;
+    assert_eq!(handed(), 1, "the exchange's own answer lets it go");
 }
