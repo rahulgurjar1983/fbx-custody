@@ -13,8 +13,8 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use common::{
-    Answerer, Authority, Pki, Proxy, REGTEST, Redirector, Rewriter, Server, lender, owner_file,
-    poll,
+    Answerer, Ask, Asked, Authority, Pki, Proxy, REGTEST, Redirector, Rewriter, Server, lender,
+    owner_file, poll,
 };
 use fbx_custody_service::pass::{
     End, Point, RECONCILE_BOUND, RECONCILE_EVERY, Reconciliation, Report, Step,
@@ -1069,7 +1069,13 @@ async fn epochs() -> (Pki, Server, Epochs) {
     let pki = Pki::new();
     let server = Server::start(&pki).await;
     journal_of(&pki, &server).await;
-    let rewriter = Rewriter::start(&pki, server.custody_port).await;
+    let on = epochs_of(&pki, server.custody_port, TestClock::default()).await;
+    (pki, server, on)
+}
+
+/// A lease of the exchange at `port` on `clock`, each answer waiting for the test.
+async fn epochs_of(pki: &Pki, port: u16, clock: TestClock) -> Epochs {
+    let rewriter = Rewriter::start(pki, port).await;
     let (came, coming) = tokio::sync::mpsc::unbounded_channel::<Answer>();
     rewriter.rewrite("/internal/v1/lease", move |answer| {
         let (back, sent_on) = std::sync::mpsc::channel();
@@ -1077,8 +1083,8 @@ async fn epochs() -> (Pki, Server, Epochs) {
             *answer = tokio::task::block_in_place(|| sent_on.recv()).unwrap_or_default();
         }
     });
-    let (holder, clock) = (Holder::random(), TestClock::default());
-    let on = Epochs {
+    let holder = Holder::random();
+    Epochs {
         client: pki.client_of(rewriter.port),
         rewriter,
         coming,
@@ -1086,8 +1092,7 @@ async fn epochs() -> (Pki, Server, Epochs) {
         clock: clock.clone(),
         lease: Lease::new(holder, clock),
         wrong: Vec::new(),
-    };
-    (pki, server, on)
+    }
 }
 
 impl Epochs {
@@ -1767,6 +1772,12 @@ async fn soon(what: &str, seen: impl Fn() -> bool) {
     there.unwrap_or_else(|_late| panic!("{what}: not within 10 s"));
 }
 
+/// Ends once a lender has seen `ask`.
+async fn recorded(asked: &Asked, ask: &Ask) {
+    let seen = || asked.lock().expect("the record").contains(ask);
+    soon(&format!("{ask:?}"), seen).await;
+}
+
 /// Ends once `lease` is held to `deadline`.
 async fn published<C: Clock>(lease: &Lease<C>, deadline: Duration) {
     let there = || lease.holding().map(|held| held.deadline) == Some(deadline);
@@ -2035,6 +2046,8 @@ async fn a_standby_keeps_its_whole_start_bound() {
         let held = serde_json::json!({ "code": "held" });
         back.send(held).expect("the answer goes on");
         on.clock.advance(TICK);
+        let report = pass_ended(on.clock.now(), End::NotHolding);
+        supervisor.progress().passes(&report);
     }
     let _asked_again = on.answer().await;
     let (now, due) = (on.clock.now(), supervisor.progress().deadline());
@@ -2164,49 +2177,122 @@ async fn a_pause_fits_why_the_run_before_it_ended() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sick_instance_does_not_take_the_lease_back_from_a_standby() {
     let (pki, clock) = (Pki::new(), TestClock::default());
-    let time = clock.clone();
-    let (exchange, asked) = lender(&pki, move || time.now()).await;
-    let client = pki.client_of(exchange.port);
-    let [sick, healthy] = [1, 2].map(|id| Lease::new(Holder(id), clock.clone()));
-    let [one, two] = [&sick, &healthy].map(|lease| lease.holder().to_string());
-    let (mut wanted, seconds) = (Vec::new(), Duration::from_secs);
-    let (its, mut reader) = supervised(&client, &sick);
+    let (exchange, asked) = lender(&pki, clock.clone()).await;
+    let mut on = epochs_of(&pki, exchange.port, clock.clone()).await;
+    let elsewhere = Answerer::start(&pki, "{}".to_owned()).await;
+    let elsewhere = pki.client_of(elsewhere.port);
+    let sick = Lease::new(Holder(1), clock.clone());
+    let [one, two] = [sick.holder(), on.holder].map(|holder| holder.to_string());
+    let (its, mut reader) = supervised(&pki.client_of(exchange.port), &sick);
     published(&sick, LEASE).await;
-    let (other, _reader) = supervised(&client, &healthy);
-    let started = TICK.saturating_add(Duration::from_nanos(1));
-    for tick in (0..=295).step_by(5) {
-        if tick == 255 {
-            let due = started.saturating_add(PROGRESS_BOUND);
+    clock.advance(Duration::from_secs(4));
+    let (standby, _reader) = supervised(&on.client, &on.lease);
+    let began = TICK.saturating_add(Duration::from_nanos(1));
+    let (mut wanted, mut slow) = (vec![(Duration::ZERO, one.clone(), true)], None);
+    for second in 4..=291 {
+        if second == 251 {
+            let due = began.saturating_add(PROGRESS_BOUND);
             clock.advance(due.saturating_sub(clock.now()));
             let why = over(&mut reader).await.why;
             assert_eq!(why, Why::Lost(NotHeld::NoProgress), "just after a renewal");
         }
-        clock.advance(seconds(tick).saturating_sub(clock.now()));
-        for monitor in [its.progress(), other.progress()] {
-            monitor.passes(&pass_ended(clock.now(), End::NotHolding));
+        let now = Duration::from_secs(second);
+        clock.advance(now.saturating_sub(clock.now()));
+        for monitor in [its.progress(), standby.progress()] {
+            monitor.passes(&pass_ended(now, End::NotHolding));
         }
-        if tick == 10 {
-            its.progress().passes(&pass_from(started, None));
-            let reconciled = reconciliation_from(started, End::Clean);
-            its.progress().reconciled(&reconciled);
+        if second == 10 {
+            its.progress().passes(&pass_from(began, None));
+            its.progress()
+                .reconciled(&reconciliation_from(began, End::Clean));
         }
-        for (asks, holder, given) in [
-            (tick % 10 == 0 && tick <= 250, &one, true),
-            (tick <= 275, &two, false),
-            (tick == 280 || tick == 290, &two, true),
-            (tick == 295, &one, false),
-        ] {
-            let ask = (seconds(tick), holder.clone(), given);
-            if asks {
-                let seen = || asked.lock().expect("the record").contains(&ask);
-                soon(&format!("{ask:?}"), seen).await;
-                wanted.push(ask);
+        if (second % 10 == 0 && second <= 250) || second == 291 {
+            let ask = (now, one.clone(), second != 291);
+            recorded(&asked, &ask).await;
+            wanted.push(ask);
+        }
+        if second >= 280 {
+            let _time_to_ask = elsewhere.journal(LEASE).await;
+        }
+        if second == 288 {
+            let (answer, back): Answer = slow.take().expect("the answer of 279 s");
+            back.send(answer).expect("the answer goes on");
+        }
+        if (second % 5 == 4 && second <= 279) || second == 288 {
+            let (answer, back) = on.answer().await;
+            wanted.push((now, two.clone(), second == 288));
+            if second == 279 {
+                slow = Some((answer, back));
+            } else {
+                back.send(answer).expect("the answer goes on");
             }
         }
+        if second == 288 {
+            let asked = asked.lock().expect("the record");
+            let after = |(at, _, given): &&Ask| *given && at.as_secs() > 250;
+            let first = asked.iter().find(after);
+            assert_eq!(first, wanted.last(), "who got the lease after the sick run");
+        }
     }
-    let mut asked = asked.lock().expect("the record").clone();
-    asked.sort();
+    let asked = asked.lock().expect("the record").clone();
     assert_eq!(asked, wanted, "every request the exchange saw");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dead_monitor_loses_its_place_in_standby() {
+    let (pki, clock) = (Pki::new(), TestClock::default());
+    let (exchange, asked) = lender(&pki, clock.clone()).await;
+    let client = pki.client_of(exchange.port);
+    client.lease(Holder(1), LEASE).await.expect("the lease");
+    let (supervisor, mut reader) = supervised(&client, &Lease::new(Holder(2), clock.clone()));
+    let asks = |seconds, id, given| (Duration::from_secs(seconds), Holder(id).to_string(), given);
+    let mut wanted = vec![asks(0, 1, true)];
+    for (second, silent) in [(0, 20), (25, 32_400)] {
+        let report = pass_ended(clock.now(), End::NotHolding);
+        supervisor.progress().passes(&report);
+        let ask = asks(second, 2, false);
+        recorded(&asked, &ask).await;
+        wanted.push(ask);
+        clock.advance(TICK);
+        assert_eq!(idle(&mut reader).await, (second, 0), "it asks no more");
+        clock.advance(Duration::from_secs(silent));
+    }
+    client.lease(Holder(3), LEASE).await.expect("the lease");
+    wanted.push(asks(32_430, 3, true));
+    let asked = asked.lock().expect("the record").clone();
+    assert_eq!(asked, wanted, "every request: none by the silent one");
+    assert_eq!(reader.runs().begun, 1, "all in one run");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_standby_goes_back_to_the_first_pause() {
+    let (pki, clock) = (Pki::new(), TestClock::default());
+    let (exchange, asked) = lender(&pki, clock.clone()).await;
+    let (proxy, holder) = (Proxy::start(exchange.port).await, Holder(2));
+    let other = pki.client_of(exchange.port);
+    other.lease(Holder(1), LEASE).await.expect("the lease");
+    let lease = Lease::new(holder, clock.clone());
+    let (supervisor, mut reader) = supervised(&pki.client_of(proxy.port), &lease);
+    for (ends, (answers, pause)) in (1..).zip([(true, 5), (false, 10), (false, 20), (true, 5)]) {
+        let report = || pass_ended(clock.now(), End::NotHolding);
+        if answers {
+            other.lease(Holder(1), LEASE).await.expect("the lease");
+            proxy.aim(exchange.port);
+            supervisor.progress().passes(&report());
+            let ask = (clock.now(), holder.to_string(), false);
+            recorded(&asked, &ask).await;
+            proxy.aim(1);
+            clock.advance(TICK);
+        }
+        supervisor.progress().passes(&report());
+        let why = over(&mut reader).await.why;
+        let failed = matches!(why, Why::NotTaken(NotHeld::Failed(_)));
+        assert!(failed, "the exchange is away: {why:?}");
+        let since = clock.now().as_secs() + pause;
+        clock.advance(Duration::from_secs(pause));
+        assert_eq!(idle(&mut reader).await, (since, ends), "after end {ends}");
+        clock.advance(TICK);
+    }
 }
 
 /// A clock that also counts the time `asleep`. Its waits, like a timer's, count only the time
@@ -2244,7 +2330,11 @@ impl Clock for Suspends {
 async fn a_suspension_ends_the_epoch_within_a_tick_of_the_return() {
     let (_pki, _server, mut on) = epochs().await;
     let order = std::sync::atomic::Ordering::SeqCst;
-    for case in ["while it waits", "between two readings"] {
+    for (case, also) in [
+        ("while it waits", "None"),
+        ("between two readings", "Some(Over)"),
+        ("as a renewal fails", "Some(Failed(Decode("),
+    ] {
         let clock = Suspends::default();
         let lease = Lease::new(on.holder, clock.clone());
         let (_supervisor, mut reader) = supervised(&on.client, &lease);
@@ -2256,12 +2346,21 @@ async fn a_suspension_ends_the_epoch_within_a_tick_of_the_return() {
             clock.asleep.advance(START_BOUND);
             assert_eq!(reader.state(), State::Ending, "a reader knows at once");
             clock.awake.advance(TICK);
-        } else {
+        } else if case == "between two readings" {
             clock.last.store(2, order);
             back.send(answer).expect("the answer goes on");
+        } else {
+            back.send(answer).expect("the answer goes on");
+            published(&lease, LEASE).await;
+            clock.awake.advance(RENEW_EVERY);
+            let (_, back) = on.answer().await;
+            clock.last.store(1, order);
+            back.send(serde_json::json!({})).expect("the answer");
         }
-        let why = over(&mut reader).await.why;
-        assert_eq!(why, Why::Lost(NotHeld::NoProgress), "{case}");
+        let ended = over(&mut reader).await;
+        assert_eq!(ended.why, Why::Lost(NotHeld::NoProgress), "{case}");
+        let told = format!("{:?}", ended.also);
+        assert!(told.starts_with(also), "{case}: also {told}");
         assert_eq!(deadlines(&lease), [0, 30, 0], "{case}: never renewed");
     }
 }

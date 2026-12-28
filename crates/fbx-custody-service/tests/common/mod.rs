@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use fbx_custody_service::{Exchange, Holder};
+use fbx_custody_service::{Clock, Exchange, Holder};
 use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose, PublicKeyData,
@@ -1119,29 +1119,27 @@ impl Answerer {
     }
 }
 
-/// Each request for the lease that a [`lender`] saw: when, whose, and whether it gave the lease.
-pub type Asked = Arc<std::sync::Mutex<Vec<(Duration, String, bool)>>>;
+/// A request for the lease that a [`lender`] saw: when, whose, and whether it gave the lease.
+pub type Ask = (Duration, String, bool);
 
-/// An exchange with a lease alone, which it keeps by holder as the writer does: for 30 s of `now`
-/// after each grant it gives another holder 409 `held`.
-pub async fn lender(
-    pki: &Pki,
-    now: impl Fn() -> Duration + Send + Sync + 'static,
-) -> (Answerer, Asked) {
+/// Every request a [`lender`] saw, in order.
+pub type Asked = Arc<std::sync::Mutex<Vec<Ask>>>;
+
+/// An exchange with a lease alone, which it keeps by holder as the writer does: for 30 s of
+/// `clock` after each grant it gives another holder 409 `held`.
+pub async fn lender(pki: &Pki, clock: impl Clock + 'static) -> (Answerer, Asked) {
     let asked = Asked::default();
     let kept = Arc::clone(&asked);
     let lender = Answerer::answering(pki, move |request| {
         let request: serde_json::Value = serde_json::from_slice(request).expect("JSON");
         let holder = request["holder"].as_str().expect("a holder").to_owned();
-        let (mut asked, now) = (kept.lock().expect("the record"), now());
+        let (mut asked, now) = (kept.lock().expect("the record"), clock.now());
         let last = asked.iter().rev().find(|(_, _, given)| *given);
         let given = last.is_none_or(|(at, owner, _)| {
             *owner == holder || now >= at.saturating_add(Duration::from_secs(30))
         });
-        let token = asked
-            .iter()
-            .filter(|(_, of, given)| *given && *of != holder);
-        let token = token.count() + 1;
+        let others = |(_, of, given): &&Ask| *given && *of != holder;
+        let token = asked.iter().filter(others).count() + 1;
         asked.push((now, holder, given));
         if given {
             let lease = serde_json::json!({ "token": token, "lease_ms": 30_000 });
