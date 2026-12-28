@@ -2201,9 +2201,9 @@ async fn a_sick_instance_does_not_take_the_lease_back_from_a_standby() {
             monitor.passes(&pass_ended(now, End::NotHolding));
         }
         if second == 10 {
+            let reconciled = reconciliation_from(began, End::Clean);
             its.progress().passes(&pass_from(began, None));
-            its.progress()
-                .reconciled(&reconciliation_from(began, End::Clean));
+            its.progress().reconciled(&reconciled);
         }
         if (second % 10 == 0 && second <= 250) || second == 291 {
             wanted.push((now, one.clone(), second != 291));
@@ -2227,8 +2227,7 @@ async fn a_sick_instance_does_not_take_the_lease_back_from_a_standby() {
         }
         if second == 288 {
             let asked = asked.lock().expect("the record");
-            let after = |(at, _, given): &&Ask| *given && at.as_secs() > 250;
-            let first = asked.iter().find(after);
+            let first = asked.iter().find(|ask| ask.2 && ask.0.as_secs() > 250);
             assert_eq!(first, wanted.last(), "who got the lease after the sick run");
         }
     }
@@ -2293,7 +2292,7 @@ async fn a_standby_goes_back_to_the_first_pause() {
 
 /// A clock that also counts the time `asleep`. Its waits, like a timer's, count only the time
 /// `awake`, so a suspension wakes nobody. The supervisor's reading number `last` from now, if
-/// not 0, is its last before one. A wait is counted once it has found that it must wait.
+/// not 0, is its last before one. Waits that are due end together; one counts once it rests.
 #[derive(Debug, Clone, Default)]
 struct Suspends {
     awake: TestClock,
@@ -2316,13 +2315,15 @@ impl Clock for Suspends {
 
     fn until(&self, at: Duration) -> impl Future<Output = ()> + Send + use<> {
         let left = at.saturating_sub(self.now());
-        let mut wakes = Box::pin(self.awake.until(self.awake.now().saturating_add(left)));
-        let mut waits = Some(std::sync::Arc::clone(&self.waits));
+        let (clock, end) = (self.clone(), self.awake.now().saturating_add(left));
+        let (mut wakes, mut new) = (Box::pin(self.awake.until(end)), 1);
         std::future::poll_fn(move |cx| {
             let polled = wakes.as_mut().poll(cx);
-            if let Some(waits) = waits.take_if(|_waits| polled.is_pending()) {
-                waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if clock.awake.now() >= end {
+                return std::task::Poll::Ready(());
             }
+            let order = std::sync::atomic::Ordering::SeqCst;
+            clock.waits.fetch_add(std::mem::take(&mut new), order);
             polled
         })
     }
@@ -2341,18 +2342,17 @@ async fn a_suspension_ends_the_epoch_within_a_tick_of_the_return() {
         let lease = Lease::new(on.holder, clock.clone());
         let (_supervisor, mut reader) = supervised(&on.client, &lease);
         let (answer, back) = on.answer().await;
+        if case == "between two readings" {
+            clock.last.store(2, order);
+        }
+        back.send(answer).expect("the answer goes on");
         if case == "while it waits" {
-            back.send(answer).expect("the answer goes on");
             let waits = || clock.waits.load(order) == 2;
             soon("the renewals and the deadline wait", waits).await;
             clock.asleep.advance(START_BOUND);
             assert_eq!(reader.state(), State::Ending, "a reader knows at once");
             clock.awake.advance(TICK);
-        } else if case == "between two readings" {
-            clock.last.store(2, order);
-            back.send(answer).expect("the answer goes on");
-        } else {
-            back.send(answer).expect("the answer goes on");
+        } else if case == "as a renewal fails" {
             published(&lease, LEASE).await;
             clock.awake.advance(RENEW_EVERY);
             let (_, back) = on.answer().await;
