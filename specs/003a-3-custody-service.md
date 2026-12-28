@@ -359,13 +359,19 @@ stays as the journal has it.
   with nonces (3b) a `send` at a new nonce waits for a live `not_paid` resolution (1m's
   `attempt_resolved`), read from `watch`.
 - **Conflict.** Every attempt after a withdrawal's first conflicts with every live earlier
-  attempt. On Bitcoin its outpoints include at least one outpoint of each; on a rail with nonces
-  a bump or a cancel reuses a live attempt's nonce. `plan_bump` keeps the attempt's inputs and
+  attempt. On Bitcoin its outpoints include at least one outpoint of each; on a rail with nonces a
+  bump or a cancel reuses a live attempt's nonce. `plan_bump` keeps the attempt's inputs and
   `plan_cancel` spends every unspent input of every live attempt, so no two attempts can both
   confirm. On a test journal, where two live attempts share no coin (a `Dead` verdict undone by a
-  reorganisation), only a cancel over both is planned. If `plan_cancel` cannot build a transaction
-  that meets the chain and 1c's conflict rule (needs 10; a needed input already spent), it stops
-  that withdrawal and pages; it never builds a different transaction (owner: point 7).
+  reorganisation), only a cancel over both is planned ("One cancel for sends apart"). On Bitcoin a
+  pilot journal cannot get there: the exchange takes an authorization only if it shares an
+  outpoint with every earlier one of its withdrawal (`authorize` in `ledgers.rs`), and a
+  `prepared` only for its authorization's exact inputs (`bitcoin_terms`). On a rail with nonces
+  this does not hold: there a new `send` must take a nonce no earlier one has, so a reorganisation
+  can leave two sends live at two nonces, on a pilot journal too (3b owes that case). If
+  `plan_cancel` cannot build a transaction that meets the chain and 1c's conflict rule (needs 10;
+  a needed input already spent), it stops that withdrawal and pages; it never builds a different
+  transaction (owner: point 7).
 - **The house.** Change, and all a cancel pays, go to the rail's one journaled house address
   through Core's `changeAddress`, never to a fresh internal address (1c, "Preparation"). On a
   mainnet journal that address's `house_address` record is inside the verified run before any
@@ -495,6 +501,59 @@ after `refused`: never after none or `unknown`.
 - **Paid twice.** Each pass runs `attempts_final` over every attempt of every withdrawal in the
   window. The first final paying attempt is `completed`; a second is `POST paid_twice`, and pages;
   on a mainnet journal it also calls `rail_pause` with `uncertain_send` (owner: point 8).
+- **One cancel for sends apart** (custody issue 109). Where two live attempts share no coin,
+  giving up makes one cancel over both. While the newest attempt is a live cancel that shares a
+  coin with every other live attempt, each pass waits for it by the table above: its bytes go
+  again at each new block, and nothing replaces one the node has. A new cancel over every live
+  attempt is made only when that one is dead, when a reorganisation brings back an attempt it
+  shares no coin with, or when the node refused it for its fee. `give_up` pages once a tip. When
+  the chain has spent every coin of a live attempt, no cancel can conflict with it: the withdrawal
+  pages `cancel_blocked`, once a tip, and waits; the pass goes on.
+- **What a cancel to give up pays.** The replaced attempts' sum plus its own size. While two live
+  sends share no coin, it pays what the node needs to drop all its mempool holds over the coins,
+  descendants included (`cancel_needs`), if that is more: those two can both pay, so a child the
+  recipient adds must not hold the cancel off. A waiting cancel that the node refused, at this tip
+  too, is then replaced when that fee is above its own, by at most one at a tip (in memory only: a
+  restart may add one). An `unknown` result replaces nothing.
+- **Why a single send's cancel does not pay more.** One send, or sends that all share a coin, pay
+  once at most, so waiting is safe. A recipient can hang a large, slow child on the send, which
+  makes the node refuse the bump and then the cancel. Paying for that child would cost the house
+  up to the cap, and the recipient nothing: the child is dropped and the hold refunded, and they
+  can do it again. So the cancel stays at its own price and waits, with the node's `refused` page
+  once a tip.
+- **The cap on a cancel.** Above the cap nothing is signed: the withdrawal pages once a tip and
+  waits, and the pass goes on. The page is `cancel_stuck` for a cancel the node refused, with its
+  txid, its fee, the blocks at which it was refused, the fee needed and the cap; and
+  `cancel_blocked` when there is no cancel yet. The cap is per attempt; repeated withdrawals have
+  no total limit.
+- **Limits of that price.** The node refuses any cancel that would drop more than 100
+  transactions, and one below a mempool minimum above 3 sat/vB, which the price does not see when
+  nothing is over the coins. An active bidder can still win: they evict the cancel just after it
+  was signed and get the last word before each block, and a bid above the cap beats any version.
+  Accepted, because a pilot journal on Bitcoin cannot hold two sends apart.
+- **A send left alone.** When the newest attempt can no longer confirm and another send or bump is
+  live, the pass acts on that one as on any single one: it is sent again, bumped or given up,
+  under the next free attempt number. It gets no `sent`, which 1c takes for the newest only; its
+  completion needs none.
+- **What is left for sends apart.** (1) A send mined before the cancel is in cannot be cancelled.
+  If the other is on the network too, both can confirm; the second is recorded as `paid_twice`.
+  (2) After one completes the withdrawal, the other stays live and its coin reserved, without
+  limit. No pass looks at it, so custody never sends it again; Bitcoin Core may, until the node
+  runs with `walletbroadcast=0` (fbx-exchange issue 618). (3) A bump above the cap still ends the
+  pass.
+- **What the operator does on `cancel_stuck`, or on `cancel_blocked` with a fee above the cap:**
+  1. Look up the txid and the withdrawal's sends in the node's mempool, with their children.
+  2. If both sends are there, both may confirm, so act now. Set `FBX_BITCOIN_FEE_CAP` a little
+     above the fee the page names and start the service again: it reads the cap only at its start.
+     The next passes sign one cancel at that fee. The cap holds for every attempt, so set the old
+     one again once the cancel is in a block.
+  3. Waiting is safe only when the withdrawal's live sends share a coin, or all but one of them
+     are final or dead: then at most one can pay. Otherwise the other send may be in other
+     mempools or be published later, though this node does not show it. Look up the txid of each
+     send, and whether its coins are spent, on another node or an explorer. If both confirm, the
+     second is recorded as `paid_twice`.
+  4. If the page stays with the cap raised, the node's words are in its `refused` page: escalate
+     to the owner.
 - **Giving up.** `plan_cancel` over the live attempts, through the ten points with kind `cancel`.
   Only when the cancel is `Final` and every other attempt is `Dead`: `POST failed` (spec 3, "The
   custody service" step 3; 1c fixes `network_fee`). On a mainnet journal its proof has an entry

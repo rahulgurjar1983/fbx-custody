@@ -1011,13 +1011,14 @@ impl BitcoinNode {
 #[cfg(feature = "hot-wallet")]
 impl BitcoinNode {
     /// Signs a cancel's terms: every reserved coin, all paid to the house less the cancel's fee,
-    /// which is the replaced fees' sum plus its size at [`FEE_RATE`] + 1, as `cancel` pays. The
-    /// coins, the one output and the fee (at most `fee_cap`, above each replaced fee by the BIP 125
-    /// minimum) are checked on the unsigned transaction, before the wallet signs.
+    /// which is the replaced fees' sum plus its size at [`FEE_RATE`] + 1, as `cancel` pays, or `least`
+    /// when that is more. The coins, the one output and the fee (at most `fee_cap`, above each replaced
+    /// fee by the BIP 125 minimum) are checked on the unsigned transaction, before the wallet signs.
     async fn sign_cancel(
         &self,
         terms: &Terms,
         replaces: &[Signed],
+        least: u64,
         fee_cap: u64,
     ) -> Result<Signed, CustodyError> {
         let refused = |detail: String| CustodyError::Decode {
@@ -1041,6 +1042,7 @@ impl BitcoinNode {
                 .ok_or_else(|| overflow("the coins' total"))?;
         }
         let (size, fee) = replacing_cancel_fee(coins.len(), replaces)?;
+        let fee = fee.max(least);
         let paid = total.checked_sub(fee).ok_or_else(|| {
             refused(format!(
                 "the coins' {total} do not cover the cancel's fee {fee}"
@@ -1199,6 +1201,30 @@ impl BitcoinNode {
     }
 }
 
+/// What spends a coin in the mempool, if anything does.
+#[derive(Deserialize)]
+struct Spending {
+    spendingtxid: Option<String>,
+}
+
+/// A transaction in the mempool: its size and the fee the node counts for it.
+#[derive(Deserialize)]
+struct Pooled {
+    vsize: u64,
+    fees: PooledFees,
+}
+
+#[derive(Deserialize)]
+struct PooledFees {
+    modified: f64,
+}
+
+impl Pooled {
+    fn sats(&self) -> Result<u64, CustodyError> {
+        to_sats("getmempoolentry", self.fees.modified)
+    }
+}
+
 /// A cancel of `coins` coins replacing `replaces`: its size estimate in virtual bytes and its
 /// fee, the replaced fees' sum plus that size at [`FEE_RATE`] + 1.
 #[cfg(feature = "hot-wallet")]
@@ -1231,7 +1257,7 @@ fn absolute_fee(coins: usize, sum: u64) -> Result<(u64, u64), CustodyError> {
 /// (spec 3a-4 section 4, review round 2, H2): [`replacing_fee`] with each replaced transaction's
 /// fee and its own virtual size from its bytes. Gives the size estimate and the fee.
 fn replacing_cancel_fee(coins: usize, replaces: &[Signed]) -> Result<(u64, u64), CustodyError> {
-    replacing_fee(coins, &replaced_pairs(replaces)?)
+    replacing_fee(coins, &replaced_pairs(replaces)?, 0)
 }
 
 /// Each of `replaces` as its fee and its own virtual size, read from its bytes.
@@ -1250,12 +1276,17 @@ fn replaced_pairs(replaces: &[Signed]) -> Result<Vec<(u64, u64)>, CustodyError> 
     Ok(pairs)
 }
 
-/// The larger of the absolute part over the fees of `replaced` ([`absolute_fee`]) and, for each
-/// `(fee, vsize)` of `replaced`, that fee times the cancel's size estimate plus a byte for each coin, divided by the
-/// vsize, plus one satoshi, so the cancel's fee rate is above each one's. The estimate (68 vB a
-/// coin, 42 more) is an upper bound for P2WPKH coins and a P2WPKH house output only.
-fn replacing_fee(coins: usize, replaced: &[(u64, u64)]) -> Result<(u64, u64), CustodyError> {
-    let mut sum = 0u64;
+/// The larger of the absolute part over the fees of `replaced` and `under`, those of their
+/// descendants ([`absolute_fee`]), and, for each `(fee, vsize)` of `replaced`, that fee times the
+/// cancel's size estimate plus a byte for each coin, divided by the vsize, plus one satoshi, so
+/// the cancel's fee rate is above each one's. The estimate (68 vB a coin, 42 more) is an upper
+/// bound for P2WPKH coins and a P2WPKH house output only.
+fn replacing_fee(
+    coins: usize,
+    replaced: &[(u64, u64)],
+    under: u64,
+) -> Result<(u64, u64), CustodyError> {
+    let mut sum = under;
     for (theirs, _) in replaced {
         sum = sum
             .checked_add(*theirs)
@@ -1309,7 +1340,7 @@ impl BitcoinNode {
         let fee_cap = u64::try_from(fee_cap)?;
         let amount = u64::try_from(terms.amount)?;
         if terms.kind == AttemptKind::Cancel {
-            return self.sign_cancel(terms, replaces, fee_cap).await;
+            return self.sign_cancel(terms, replaces, 0, fee_cap).await;
         }
         if terms.kind == AttemptKind::Bump {
             return self
@@ -1393,7 +1424,7 @@ fn reserve_holds(
         .collect();
     let mut pairs = replaced_pairs(replaces)?;
     pairs.push((fee, lower));
-    let (_, needed) = replacing_fee(all.len(), &pairs)?;
+    let (_, needed) = replacing_fee(all.len(), &pairs, 0)?;
     if needed > cap {
         return Err(CustodyError::Decode {
             method: "cancel_reserve",
@@ -1615,6 +1646,17 @@ impl CustodySign for BitcoinNode {
         fee_cap: Amount,
     ) -> Result<Signed, CustodyError> {
         self.sign_inner(terms, replaces, fee_cap, false).await
+    }
+
+    async fn sign_paying(
+        &self,
+        terms: &Terms,
+        replaces: &[Signed],
+        least: Amount,
+        fee_cap: Amount,
+    ) -> Result<Signed, CustodyError> {
+        let (least, fee_cap) = (u64::try_from(least)?, u64::try_from(fee_cap)?);
+        self.sign_cancel(terms, replaces, least, fee_cap).await
     }
 
     async fn sign_reserving(
@@ -1884,6 +1926,38 @@ impl CustodyWrite for BitcoinNode {
 
     fn cancel_reserve(&self, coins: usize, replaces: &[Signed]) -> Result<Amount, CustodyError> {
         replacing_cancel_fee(coins, replaces).map(|(_, fee)| Amount::from(fee))
+    }
+
+    async fn cancel_needs(&self, coins: &[Outpoint]) -> Result<Option<Amount>, CustodyError> {
+        let spent: Vec<Spending> = self
+            .call("gettxspendingprevout", json!([outpoints(coins)]), false)
+            .await?;
+        let direct: BTreeSet<String> = spent.into_iter().filter_map(|s| s.spendingtxid).collect();
+        let (mut pairs, mut below) = (Vec::new(), BTreeMap::new());
+        for txid in &direct {
+            let read = async {
+                let own: Pooled = self.call("getmempoolentry", json!([txid]), false).await?;
+                let method = "getmempooldescendants";
+                let theirs: BTreeMap<String, Pooled> =
+                    self.call(method, json!([txid, true]), false).await?;
+                Ok::<_, CustodyError>((own, theirs))
+            };
+            let (own, theirs) = match read.await {
+                Ok(both) => both,
+                Err(CustodyError::Rpc { code, .. }) if code == NOT_IN_WALLET => continue,
+                Err(e) => return Err(e),
+            };
+            pairs.push((own.sats()?, own.vsize));
+            below.extend(theirs);
+        }
+        let mut under = 0u64;
+        for one in below.values() {
+            under = under
+                .checked_add(one.sats()?)
+                .ok_or_else(|| overflow("the descendants' fees"))?;
+        }
+        let (_, fee) = replacing_fee(coins.len(), &pairs, under)?;
+        Ok((!pairs.is_empty()).then(|| Amount::from(fee)))
     }
 
     async fn mempool_height(&self, txid: &str) -> Result<Option<u64>, CustodyError> {

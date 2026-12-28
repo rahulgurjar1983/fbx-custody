@@ -1853,6 +1853,528 @@ async fn two_live_attempts_apart_page_and_hold() {
     );
 }
 
+/// Two live sends of one withdrawal that share no coin.
+struct Apart {
+    holder: Holder,
+    service: Custodian,
+    id: u64,
+    to: String,
+    user: User,
+    first: Value,
+    second: Value,
+    /// The stranger's spend of attempt 1's coin.
+    theirs: String,
+}
+
+/// The one way a test journal comes to [`Apart`]: attempt 1 is dead by a stranger's final spend, a
+/// new send goes out over another coin, and a reorganisation takes the stranger's block out again.
+/// Attempt 2 is in the mempool, attempt 1 is not.
+async fn apart(world: &World, node: &NodeProxy) -> Apart {
+    let holder = Holder::random();
+    let (id, to, user, first) = prepared_and_stopped(world, holder, 2).await;
+    let (txid, block) = final_stranger(world, &first, None);
+    let theirs = raw_tx(world, &txid, &block);
+    let mut service = world.service_through(holder, node).await;
+    until_sent(world, &mut service, id, 1).await;
+    let second = world.attempts(id).await[1].clone();
+    let one = spent_by(world, &first["tx"]);
+    let two = spent_by(world, &second["tx"]);
+    assert!(one.iter().all(|c| !two.contains(c)), "{one:?} {two:?}");
+    world.chain.replace(&block);
+    world.chain.mine_empty(7);
+    Apart {
+        holder,
+        service,
+        id,
+        to,
+        user,
+        first,
+        second,
+        theirs,
+    }
+}
+
+/// The kinds of the attempts of withdrawal `id`, in order.
+async fn kinds(world: &World, id: u64) -> Vec<String> {
+    let kind = |a: &Value| a["kind"].as_str().expect("a kind").to_owned();
+    world.attempts(id).await.iter().map(kind).collect()
+}
+
+const ONE_CANCEL: [&str; 3] = ["send", "send", "cancel"];
+
+/// The give-up page of withdrawal `id`'s two sends apart and its cancel `n`.
+fn gives_up(id: u64, n: u32) -> String {
+    format!("withdrawal {id}: two live attempts share no coin; cancel attempt {n}")
+}
+
+/// Custody issue 109: each pass made another cancel, its fee the sum of all before it. The pass that
+/// cannot sign waits for the one cancel too, and asks for no signer.
+#[tokio::test]
+async fn two_sends_apart_get_one_cancel_and_later_passes_wait_for_it() {
+    let world = World::new().await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut a = apart(&world, &node).await;
+    let reports = ticks(&mut a.service, 4).await;
+    assert_eq!(kinds(&world, a.id).await, ONE_CANCEL, "at one tip");
+    none_failed(&reports);
+    let page = [gives_up(a.id, 3)];
+    assert_eq!(told(&reports, "give_up"), page, "when it is new");
+    let cancel = world.attempts(a.id).await[2].clone();
+    let coins = spent_by(&world, &cancel["tx"]);
+    for send in [&a.first, &a.second] {
+        let of_send = spent_by(&world, &send["tx"]);
+        assert!(of_send.iter().all(|c| coins.contains(c)), "{coins:?}");
+    }
+    let txid = |attempt: &Value| attempt["txid"].as_str().expect("a txid").to_owned();
+    assert!(world.chain.mempool().contains(&txid(&cancel)));
+    let signed = node.count("walletprocesspsbt", NodeStep::Arrived);
+    for _ in 0..3 {
+        world.chain.mine_empty(1);
+        let reports = ticks(&mut a.service, 2).await;
+        none_failed(&reports);
+        assert_eq!(told(&reports, "give_up"), page, "once at each new tip");
+    }
+    assert_eq!(kinds(&world, a.id).await, ONE_CANCEL, "over new tips");
+    assert_eq!(node.count("walletprocesspsbt", NodeStep::Arrived), signed);
+    let mempool = world.chain.mempool();
+    assert!(mempool.contains(&txid(&cancel)));
+    let sends = [txid(&a.first), txid(&a.second)];
+    assert!(!sends.iter().any(|send| mempool.contains(send)));
+    let reports = outcome_ticks(&mut a.service, 2).await;
+    assert!(signer_pages(&reports, a.id).is_empty(), "{reports:?}");
+}
+
+/// The cancel confirms, no pass failing meanwhile, and the withdrawal fails once. A reorganisation
+/// takes the cancel's block out: both sends are live again, and the same cancel ends them again.
+#[tokio::test]
+async fn a_cancel_of_two_sends_apart_ends_them_again_after_a_reorganisation() {
+    let world = World::new().await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut a = apart(&world, &node).await;
+    until_sent(&world, &mut a.service, a.id, 2).await;
+    let block = world.chain.mine(1).remove(0);
+    let mut reports = ticks(&mut a.service, 2).await;
+    world.chain.mine_empty(5);
+    reports.extend(ticks(&mut a.service, 3).await);
+    none_failed(&reports);
+    assert_eq!(world.state(a.id).await.as_deref(), Some("failed"));
+
+    world.chain.replace(&block);
+    world.chain.mine_empty(7);
+    none_failed(&ticks(&mut a.service, 4).await);
+    assert_eq!(world.state(a.id).await.as_deref(), Some("in_flight"));
+    world.chain.mine(6);
+    until_state(&world, &mut a.service, a.id, "failed").await;
+    assert_eq!(kinds(&world, a.id).await, ONE_CANCEL);
+    assert_eq!(world.paid_to(&a.to), Vec::<u64>::new(), "nothing is paid");
+    assert_eq!(a.user.btc().await, (2 * FUNDS).to_string());
+}
+
+/// Attempt 2 confirms though the cancel was out: the withdrawal completes, paid once, and attempt 1
+/// never goes out. A reorganisation takes that payment out, and the same cancel then ends both.
+#[tokio::test]
+async fn one_of_two_sends_apart_confirms_and_the_other_never_goes_out() {
+    let world = World::new().await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut a = apart(&world, &node).await;
+    let bytes = |attempt: &Value| attempt["tx"].as_str().expect("bytes").to_owned();
+    let handed = broadcasts_of(&node, &bytes(&a.first));
+    until_sent(&world, &mut a.service, a.id, 2).await;
+    let block = world.chain.mine_with(&[bytes(&a.second)]);
+    let mut reports = ticks(&mut a.service, 2).await;
+    world.chain.mine_empty(5);
+    reports.extend(ticks(&mut a.service, 3).await);
+    none_failed(&reports);
+    assert_eq!(world.state(a.id).await.as_deref(), Some("completed"));
+    assert_eq!(world.paid_to(&a.to), [AMOUNT], "paid once");
+
+    world.chain.replace(&block);
+    world.chain.mine_empty(7);
+    none_failed(&ticks(&mut a.service, 4).await);
+    world.chain.mine(6);
+    until_state(&world, &mut a.service, a.id, "failed").await;
+    assert_eq!(kinds(&world, a.id).await, ONE_CANCEL);
+    assert_eq!(world.paid_to(&a.to), Vec::<u64>::new(), "nothing is paid");
+    assert_eq!(broadcasts_of(&node, &bytes(&a.first)), handed);
+}
+
+/// Attempt 1 is in a block before a cancel is made, so none can conflict with it: each pass goes on,
+/// a page a tip says so, and the withdrawal completes.
+#[tokio::test]
+async fn a_send_in_a_block_beside_another_apart_blocks_the_cancel_not_the_pass() {
+    let world = World::new().await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut a = apart(&world, &node).await;
+    let bytes = a.first["tx"].as_str().expect("bytes").to_owned();
+    world.chain.mine_with(&[bytes]);
+    let reports = ticks(&mut a.service, 3).await;
+    none_failed(&reports);
+    let blocked = told(&reports, "cancel_blocked");
+    let why = "no cancel attempt 3 is planned: ";
+    let named = format!("withdrawal {}: {why}", a.id);
+    assert!(
+        blocked.len() == 1 && blocked[0].starts_with(&named),
+        "{blocked:?}"
+    );
+    world.chain.mine_empty(5);
+    none_failed(&ticks(&mut a.service, 2).await);
+    assert_eq!(world.state(a.id).await.as_deref(), Some("completed"));
+    assert_eq!(kinds(&world, a.id).await, ["send", "send"]);
+}
+
+/// The service that journaled the cancel ends before its broadcast: the next one sends it.
+#[tokio::test]
+async fn a_cancel_of_two_sends_apart_cut_before_its_broadcast_goes_out_once() {
+    let world = World::new().await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut a = apart(&world, &node).await;
+    a.service.stop_after(Point::Prepared);
+    tick_until_stopped(&mut a.service, Point::Prepared).await;
+    drop(a.service);
+    let mut next = world.service_through(a.holder, &node).await;
+    let reports = ticks(&mut next, 4).await;
+    none_failed(&reports);
+    assert_eq!(kinds(&world, a.id).await, ONE_CANCEL);
+    let cancel = world.attempts(a.id).await[2].clone();
+    let tx = cancel["tx"].as_str().expect("bytes");
+    assert_eq!(broadcasts_of(&node, tx), 1, "{reports:?}");
+    assert_eq!((results(&cancel).len(), &cancel["sent"]), (1, &json!(true)));
+}
+
+/// The cancel of attempt 2 alone is out when a reorganisation brings back attempt 1, whose coin it
+/// does not spend: one more cancel takes every coin, and later passes wait for that one.
+#[tokio::test]
+async fn a_send_the_live_cancel_does_not_take_gets_one_more_cancel() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let (id, _to, _user, first) = prepared_and_stopped(&world, holder, 2).await;
+    let (_, block) = final_stranger(&world, &first, None);
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut service = world.service_through(holder, &node).await;
+    service.stop_after(Point::Prepared);
+    until_attempts(&world, &mut service, id, 2).await;
+    drop(service);
+    let second = world.attempts(id).await[1].clone();
+    stranger(&world, &second, 200);
+    let mut service = world.service_through(holder, &node).await;
+    let mut mined = 6;
+    tick_until(&mut service, "the cancel of attempt 2", async || {
+        if world.attempts(id).await.len() >= 3 {
+            return true;
+        }
+        world.chain.mine_empty(1);
+        mined += 1;
+        false
+    })
+    .await;
+    until_sent(&world, &mut service, id, 2).await;
+    world.chain.replace(&block);
+    world.chain.mine_empty(mined + 1);
+    for _ in 0..2 {
+        none_failed(&ticks(&mut service, 3).await);
+        world.chain.mine_empty(1);
+    }
+    let made = ["send", "send", "cancel", "cancel"];
+    assert_eq!(kinds(&world, id).await, made);
+    let coins = spent_by(&world, &world.attempts(id).await[3]["tx"]);
+    for send in [&first, &second] {
+        let of_send = spent_by(&world, &send["tx"]);
+        assert!(of_send.iter().all(|c| coins.contains(c)), "{coins:?}");
+    }
+}
+
+/// Three live sends apart, and a stranger's spend of the first one's coin ends their cancel too: the
+/// two that are left get one more.
+#[tokio::test]
+async fn a_dead_cancel_of_sends_apart_gives_way_to_one_more() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let (id, _to, _user, first) = prepared_and_stopped(&world, holder, 3).await;
+    let (txid, block) = final_stranger(&world, &first, None);
+    let theirs = raw_tx(&world, &txid, &block);
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut service = world.service_through(holder, &node).await;
+    until_sent(&world, &mut service, id, 1).await;
+    let second = world.attempts(id).await[1].clone();
+    final_stranger(&world, &second, None);
+    until_sent(&world, &mut service, id, 2).await;
+    world.chain.replace(&block);
+    world.chain.mine_empty(13);
+    none_failed(&ticks(&mut service, 3).await);
+    let mut made = vec!["send", "send", "send", "cancel"];
+    assert_eq!(kinds(&world, id).await, made);
+    world.chain.mine_with(&[theirs]);
+    world.chain.mine_empty(5);
+    for _ in 0..2 {
+        none_failed(&ticks(&mut service, 3).await);
+        world.chain.mine_empty(1);
+    }
+    made.push("cancel");
+    assert_eq!(kinds(&world, id).await, made);
+    let attempts = world.attempts(id).await;
+    let mut coins = [1, 2]
+        .map(|n: usize| spent_by(&world, &attempts[n]["tx"]))
+        .concat();
+    coins.sort();
+    assert_eq!(spent_by(&world, &attempts[4]["tx"]), coins);
+}
+
+/// A withdrawal's first `n` sends, journaled under `service`'s lease, each refused: the first two over
+/// a coin each, a third over both coins. Gives its id, its destination and them.
+async fn refused_sends(
+    world: &World,
+    service: &mut Custodian,
+    n: u32,
+) -> (u64, String, Vec<Signed>) {
+    let (user, _) = world.funded_coins(service, 2).await;
+    let (id, to) = world.withdraw(&user).await;
+    service.renew().await;
+    let backend = world.chain.backend().await;
+    let (client, name, pays) = (world.client(), id.to_string(), Address::new(to.clone()));
+    let mut made: Vec<Signed> = Vec::new();
+    for n in 1..=n {
+        let coins: Vec<_> = made.iter().flat_map(|a| a.inputs.clone()).collect();
+        let taken = if n < 3 { coins.as_slice() } else { &[] };
+        let plan = backend.plan(&name, n, &pays, AMOUNT.into(), taken);
+        let mut terms = plan.await.expect("terms");
+        if n == 3 {
+            terms.reserved = fbx_custody_api::Reserved::outpoints(coins);
+        }
+        let signed = backend.sign(&terms, &[], FEE_CAP.into()).await;
+        let signed = signed.expect("a send");
+        let journaled = client.prepared_for_test(fenced(service), id, &signed, TICK);
+        journaled.await.expect("its prepared");
+        let refused = Broadcast::Refused {
+            code: -26,
+            reason: "a refusal the test starts from".to_owned(),
+        };
+        let recorded = client.broadcast(fenced(service), id, n, &refused, TICK);
+        recorded.await.expect("its refusal");
+        made.push(signed);
+    }
+    (id, to, made)
+}
+
+/// Two sends apart and a third, the newest, over the coins of both: it pays, so it is no cancel to
+/// wait for. It never goes out, and one cancel takes the place of all three.
+#[tokio::test]
+async fn a_send_over_both_coins_of_two_apart_is_no_cancel_to_wait_for() {
+    let world = World::new().await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut service = world.service_through(Holder::random(), &node).await;
+    let (id, _, made) = refused_sends(&world, &mut service, 3).await;
+    none_failed(&ticks(&mut service, 4).await);
+    assert_eq!(kinds(&world, id).await, ["send", "send", "send", "cancel"]);
+    assert_eq!(broadcasts_of(&node, &made[2].tx), 0, "it never goes out");
+}
+
+/// The fee of the child the recipient adds to two sends, in satoshis.
+const CHILD: u64 = 1_000;
+
+/// `sends` go to the mempool, and their recipient `to` spends them all at once at a fee of `fee`.
+fn child(world: &World, sends: &[Signed], to: &str, fee: u64) {
+    let paid = sends.iter().map(|_| AMOUNT).sum::<u64>();
+    let coin = |s: &Signed| json!({"txid": s.txid, "vout": u32::from(s.change == Some(0))});
+    let coins: Vec<Value> = sends.iter().map(coin).collect();
+    for send in sends {
+        world.chain.send_raw(&send.tx);
+    }
+    let miner = &world.chain.node.client;
+    let rest = bitcoin::Amount::from_sat(paid - fee).to_btc();
+    let raw: String = miner
+        .call("createrawtransaction", &[json!(coins), json!({to: rest})])
+        .expect("a child");
+    let signed: Value = miner
+        .call("signrawtransactionwithwallet", &[json!(raw)])
+        .expect("signed");
+    world.chain.send_raw(signed["hex"].as_str().expect("hex"));
+}
+
+/// Two sends apart have their cancel journaled when they reach the mempool, and their recipient spends
+/// both there: the cancel's fee is too low now. Gives a new service, the withdrawal and its destination.
+async fn outbid(world: &World, node: &NodeProxy) -> (Custodian, u64, String) {
+    let holder = Holder::random();
+    let mut service = world.service_through(holder, node).await;
+    let (id, to, sends) = refused_sends(world, &mut service, 2).await;
+    service.stop_after(Point::Prepared);
+    tick_until_stopped(&mut service, Point::Prepared).await;
+    child(world, &sends, &to, CHILD);
+    (world.service_through(holder, node).await, id, to)
+}
+
+fn fee_of(attempt: &Value) -> u64 {
+    let fee = attempt["network_fee"].as_str().expect("a fee");
+    fee.parse().expect("a whole number")
+}
+
+/// The refused cancel gives way to one that pays for all the node must drop, the child too, and no
+/// more. The node has that one, so nothing replaces it; it confirms, and neither send does.
+#[tokio::test]
+async fn a_cancel_of_two_sends_apart_the_node_refused_gives_way_to_a_dearer_one() {
+    let world = World::new().await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let (mut service, id, to) = outbid(&world, &node).await;
+    let made = ["send", "send", "cancel", "cancel"];
+    for _ in 0..3 {
+        none_failed(&ticks(&mut service, 4).await);
+        assert_eq!(kinds(&world, id).await, made);
+        world.chain.mine_empty(1);
+    }
+    let attempts = world.attempts(id).await;
+    assert_eq!(results(&attempts[2]), ["refused"]);
+    let sends = fee_of(&attempts[0]) + fee_of(&attempts[1]);
+    assert_eq!(fee_of(&attempts[3]), sends + CHILD + 178 * 3);
+    world.chain.mine(6);
+    until_state(&world, &mut service, id, "failed").await;
+    assert_eq!(world.paid_to(&to), Vec::<u64>::new(), "neither send");
+}
+
+/// The same with a cap below what the dearer cancel needs: none is made, and a page a tip says so.
+#[tokio::test]
+async fn a_cancel_of_two_sends_apart_the_node_refused_is_stuck_at_the_cap() {
+    let world = World::new().await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let (service, id, _) = outbid(&world, &node).await;
+    let mut service = service.fee_cap(2_000);
+    let attempts = world.attempts(id).await;
+    let (fee, txid) = (fee_of(&attempts[2]), attempts[2]["txid"].as_str());
+    let (txid, need) = (txid.expect("a txid"), fee + CHILD);
+    for blocks in 1..=2 {
+        let reports = ticks(&mut service, 4).await;
+        none_failed(&reports);
+        let page = format!(
+            "withdrawal {id}: cancel attempt 3 {txid} paying a fee of {fee} was refused at {blocks} blocks; the node takes one in its place at {need}, above the cap 2000, so none is signed (spec 3a-3, cancel_stuck)"
+        );
+        assert_eq!(told(&reports, "cancel_stuck"), [page]);
+        world.chain.mine_empty(1);
+    }
+    assert_eq!(kinds(&world, id).await, ONE_CANCEL);
+}
+
+/// The first cancel needs more than the cap, for a child is there already: the withdrawal pages, and
+/// the pass goes on.
+#[tokio::test]
+async fn a_first_cancel_of_two_sends_apart_above_the_cap_blocks_no_pass() {
+    let world = World::new().await;
+    let mut service = world.service().await.fee_cap(2_000);
+    let (id, to, sends) = refused_sends(&world, &mut service, 2).await;
+    child(&world, &sends, &to, CHILD);
+    let reports = ticks(&mut service, 3).await;
+    none_failed(&reports);
+    let fees: u128 = sends.iter().map(|s| s.fee.get()).sum();
+    let need = fees + u128::from(CHILD) + 178 * 3;
+    let page = format!(
+        "withdrawal {id}: no cancel attempt 3 is signed: it needs a fee of {need}, above the cap 2000"
+    );
+    assert_eq!(told(&reports, "cancel_blocked"), [page]);
+    assert_eq!(kinds(&world, id).await, ["send", "send"]);
+}
+
+/// Attempt 1 leaves the mempool between the node's answers about it: the pass goes on and signs.
+#[tokio::test]
+async fn a_send_that_leaves_the_mempool_while_two_apart_are_priced_ends_no_pass() {
+    let world = World::new().await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut service = world.service_through(Holder::random(), &node).await;
+    let (id, _, sends) = refused_sends(&world, &mut service, 2).await;
+    for send in &sends {
+        world.chain.send_raw(&send.tx);
+    }
+    let first = world.attempts(id).await.remove(0);
+    let entry = "getmempoolentry";
+    node.hold(entry);
+    let (reports, ()) = tokio::join!(service.tick(), async {
+        node.reached(entry, NodeStep::Arrived, 1).await;
+        stranger(&world, &first, 200);
+        node.release(entry);
+    });
+    none_failed(&reports);
+    assert_eq!(kinds(&world, id).await, ONE_CANCEL);
+}
+
+/// A single send pays once at most, so its cancel does not pay for a child: it costs what the send and
+/// its bump ask, the node refuses it for the child, and it waits, a page a tip.
+#[tokio::test]
+async fn a_single_send_under_a_dear_child_gets_no_dearer_cancel() {
+    let world = World::new().await;
+    let mut service = world.service().await;
+    let (user, _) = world.funded(&mut service).await;
+    let (id, to) = world.withdraw(&user).await;
+    until_sent(&world, &mut service, id, 0).await;
+    let backend = world.chain.backend().await;
+    let send = restored(&backend, id, &world.attempts(id).await[0]);
+    child(&world, &[send], &to, 10_000);
+    tick_until(&mut service, "the cancel", async || {
+        world.chain.mine_empty(1);
+        world.attempts(id).await.len() >= 3
+    })
+    .await;
+    let made = ["send", "bump", "cancel"];
+    for _ in 0..2 {
+        world.chain.mine_empty(1);
+        let reports = ticks(&mut service, 3).await;
+        none_failed(&reports);
+        assert_eq!(refused(&reports).len(), 1, "a page a tip: {reports:?}");
+        assert_eq!(kinds(&world, id).await, made);
+    }
+    let attempts = world.attempts(id).await;
+    let asked = fee_of(&attempts[0]) + fee_of(&attempts[1]);
+    assert_eq!(fee_of(&attempts[2]), asked + 110 * 3);
+    assert_eq!(results(&attempts[2]), ["refused"]);
+}
+
+/// A stranger's final spend ends attempt 1 and the cancel. Attempt 2, live alone, goes out again, is
+/// bumped after 6 blocks and pays once.
+#[tokio::test]
+async fn a_send_left_alone_by_its_dead_cancel_goes_out_and_is_bumped() {
+    let world = World::new().await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut a = apart(&world, &node).await;
+    until_sent(&world, &mut a.service, a.id, 2).await;
+    let tx = a.second["tx"].as_str().expect("bytes");
+    let handed = broadcasts_of(&node, tx);
+    world.chain.mine_with(&[a.theirs]);
+    world.chain.mine_empty(5);
+    none_failed(&ticks(&mut a.service, 2).await);
+    assert_eq!(broadcasts_of(&node, tx), handed + 1, "it goes out again");
+    for _ in 0..6 {
+        world.chain.mine_empty(1);
+        none_failed(&ticks(&mut a.service, 2).await);
+    }
+    let made = ["send", "send", "cancel", "bump"];
+    assert_eq!(kinds(&world, a.id).await, made);
+    world.chain.mine(6);
+    until_state(&world, &mut a.service, a.id, "completed").await;
+    assert_eq!(world.paid_to(&a.to), [AMOUNT], "paid once");
+}
+
+/// The same with a cancel that was never sent and an attempt 2 with no `sent`: it goes out, with no
+/// `sent` asked for it, and once the node refuses it at 6 blocks it is given up.
+#[tokio::test]
+async fn a_send_left_alone_by_its_dead_cancel_and_refused_is_given_up() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut service = world.service_through(holder, &node).await;
+    let (id, _, sends) = refused_sends(&world, &mut service, 2).await;
+    service.stop_after(Point::Prepared);
+    tick_until_stopped(&mut service, Point::Prepared).await;
+    let attempts = world.attempts(id).await;
+    final_stranger(&world, &attempts[0], None);
+    let mut next = world.service_through(holder, &node).await;
+    let reports = ticks(&mut next, 4).await;
+    none_failed(&reports);
+    assert!(world.chain.mempool().contains(&sends[1].txid), "it is out");
+    assert!(!refused(&reports).concat().contains(": sent: "));
+    stranger(&world, &attempts[1], 200);
+    for _ in 0..7 {
+        world.chain.mine_empty(1);
+        none_failed(&ticks(&mut next, 2).await);
+    }
+    let made = ["send", "send", "cancel", "cancel"];
+    assert_eq!(kinds(&world, id).await, made);
+}
+
 /// Ticks `service` until attempt `index` of withdrawal `id` is sent.
 async fn until_sent(world: &World, service: &mut Custodian, id: u64, index: usize) -> Vec<Report> {
     tick_until(

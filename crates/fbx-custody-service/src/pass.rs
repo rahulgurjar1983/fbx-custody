@@ -61,6 +61,9 @@ struct Leg {
     status: Status,
 }
 
+/// Why live sends of one withdrawal over different coins are given up: both could confirm.
+const APART: &str = "two live attempts share no coin";
+
 /// Blocks an attempt may stay unconfirmed before it is bumped (spec 3a-3 section 6d,
 /// "Patience").
 pub const PATIENCE_BLOCKS: u64 = 6;
@@ -260,6 +263,7 @@ pub struct Service<C, B> {
     refusals: HashMap<(String, Step), String>,
     writes: HashMap<String, BTreeMap<Write, Refusal>>,
     handed: HashMap<(u64, u32), Option<String>>,
+    cancelled: HashMap<u64, String>,
     stop: Option<Point>,
     reconciled_at: Option<Duration>,
     overran: HashSet<String>,
@@ -301,6 +305,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
             refusals: HashMap::new(),
             writes: HashMap::new(),
             handed: HashMap::new(),
+            cancelled: HashMap::new(),
             stop: None,
             reconciled_at: None,
             overran: HashSet::new(),
@@ -365,6 +370,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
                 refusals: &mut self.refusals,
                 writes: self.writes.entry(rail.id.clone()).or_default(),
                 handed: &mut self.handed,
+                cancelled: &mut self.cancelled,
                 left: BTreeSet::new(),
                 again: BTreeSet::new(),
                 tip: String::new(),
@@ -804,6 +810,8 @@ struct Run<'a, C, B, P> {
     /// The attempts whose bytes the node was handed, each with the tip then if the record of it was
     /// refused.
     handed: &'a mut HashMap<(u64, u32), Option<String>>,
+    /// The tip at which each withdrawal's last cancel was signed: no second one at that tip.
+    cancelled: &'a mut HashMap<u64, String>,
     /// The writes refused in this pass, whose withdrawals it leaves.
     left: BTreeSet<Write>,
     /// Those of them that stood refused before it.
@@ -2352,7 +2360,8 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
 
     /// One listed withdrawal with no final paying attempt: a first `send`, spenders first, after
     /// `Dead`, one cancel over live attempts that share no coin, or the after-prepared table for
-    /// its newest attempt.
+    /// its newest attempt. That cancel is the newest attempt until it is final or dead: while it shares
+    /// a coin with every live attempt it is sent and waited for as any other, and no second one is made.
     async fn withdrawal(
         &mut self,
         withdrawal: &Withdrawal,
@@ -2408,12 +2417,13 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
                 .await?;
             return Ok(());
         }
-        let apart = open.iter().enumerate().any(|(i, (_, _, a, _))| {
-            open[i + 1..]
-                .iter()
-                .any(|(_, _, b, _)| a.inputs.iter().all(|c| !b.inputs.contains(c)))
-        });
-        if apart && !withdrawal.may_prepare {
+        let split = any_apart(open.iter().map(|(_, _, s, _)| s));
+        let (_, attempt, signed, status) = newest;
+        let alive = !matches!(status, Status::Final { .. } | Status::Dead { .. });
+        let ends_all = attempt.kind == AttemptKind::Cancel
+            && alive
+            && !open.iter().any(|(_, _, other, _)| apart(signed, other));
+        if split && !ends_all && !withdrawal.may_prepare {
             self.page(
                 "conflict",
                 format!(
@@ -2423,23 +2433,52 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
             );
             return Ok(());
         }
-        if apart {
-            P::give_up(
-                self,
-                withdrawal,
-                mine,
-                live,
-                "two live attempts share no coin",
-            )
-            .await?;
+        if split && !ends_all {
+            P::give_up(self, withdrawal, mine, live, APART).await?;
             return Ok(());
         }
-        let (_, attempt, signed, status) = newest;
+        if split {
+            self.gives_up(withdrawal.id, APART, attempt.attempt);
+        }
+        self.act(withdrawal, mine, open.last().copied(), split, live)
+            .await
+    }
+
+    /// The after-prepared table for the withdrawal's newest attempt, then a dearer cancel, giving up or
+    /// patience. When the newest can confirm no more, for `left`, the newest that is live, as for any
+    /// single one, but with no `sent`: 1c takes that for the newest only.
+    async fn act(
+        &mut self,
+        withdrawal: &Withdrawal,
+        mine: &[&(u64, &JournaledAttempt, Signed, Status)],
+        left: Option<&(u64, &JournaledAttempt, Signed, Status)>,
+        split: bool,
+        live: &mut Vec<Outpoint>,
+    ) -> Result<(), End> {
+        let Some((_, newest, signed, status)) = mine.last().copied() else {
+            return Ok(());
+        };
+        let alive = left.is_some_and(|(_, a, _, _)| a.attempt == newest.attempt);
+        if !alive {
+            self.settle(withdrawal.id, newest, signed, status.clone(), false)
+                .await?;
+        }
+        let Some(acting) = left else {
+            return Ok(());
+        };
+        if !alive && !withdrawal.may_prepare && newest.newest() != Some(Recorded::Refused) {
+            self.broadcast(newest, false).await?;
+        }
+        let (_, attempt, signed, status) = acting;
         let sending = withdrawal.state == WithdrawalState::Sending;
-        self.settle(withdrawal.id, attempt, signed, status.clone(), sending)
+        let sent = alive && (attempt.kind != AttemptKind::Cancel || sending);
+        self.settle(withdrawal.id, attempt, signed, status.clone(), sent)
             .await?;
         if self.leaves(withdrawal.id) {
             return Ok(());
+        }
+        if split && self.outbid(withdrawal.id, attempt, signed).await? {
+            return P::give_up(self, withdrawal, mine, live, APART).await;
         }
         if attempt.kind != AttemptKind::Cancel
             && self
@@ -2457,10 +2496,31 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
             .await?;
             return Ok(());
         }
-        self.patience(withdrawal, mine, newest, live).await
+        self.patience(withdrawal, mine, acting, live).await
     }
 
-    /// Patience (6d): the newest send or bump unconfirmed for [`PATIENCE_BLOCKS`] blocks since a
+    /// Whether the waiting cancel `signed`, which the node refused at this tip and before, pays too
+    /// little for what the mempool holds over its coins. Not at the tip at which it was signed.
+    async fn outbid(&mut self, id: u64, attempt: &Attempt, signed: &Signed) -> Result<bool, End> {
+        let retry = self.retries.get(&(id, attempt.attempt));
+        if retry.is_none_or(|r| !r.last_refused)
+            || attempt.newest() != Some(Recorded::Refused)
+            || self.cancelled.get(&id) == Some(&self.tip)
+        {
+            return Ok(false);
+        }
+        match self.rail.backend.cancel_needs(&signed.inputs).await {
+            Ok(needs) => Ok(needs.is_some_and(|needs| needs > signed.fee)),
+            Err(e) => Err(self.node_failed(Step::Withdrawals, &e)),
+        }
+    }
+
+    /// The page that withdrawal `id` is given up for `why` by cancel `n`.
+    fn gives_up(&mut self, id: u64, why: &str, n: u32) {
+        self.page_at_tip(id, "give_up", format!("{why}; cancel attempt {n}"));
+    }
+
+    /// Patience (6d): the newest live send or bump unconfirmed for [`PATIENCE_BLOCKS`] blocks since a
     /// pass first found it so, a height kept in memory only, is bumped over the same coins once
     /// 1c takes a next attempt.
     async fn patience(
@@ -2492,7 +2552,8 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         if tip.saturating_sub(since) < PATIENCE_BLOCKS || !withdrawal.may_prepare {
             return Ok(());
         }
-        let Some(next) = attempt.attempt.checked_add(1) else {
+        let last = mine.iter().map(|(_, a, _, _)| a.attempt).max();
+        let Some(next) = last.and_then(|n| n.checked_add(1)) else {
             return Err(self.refuse(
                 "exchange",
                 format!("withdrawal {}: too many attempts", withdrawal.id),
@@ -2535,7 +2596,7 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
             .map(|(_, _, s, _)| s.clone())
             .collect();
         self.stuck.remove(&key);
-        self.signed_and_journaled(withdrawal.id, &planned, &replaces, live)
+        self.signed_and_journaled(withdrawal.id, &planned, &replaces, None, live)
             .await
     }
 }
@@ -3217,7 +3278,9 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
     }
 
     /// Giving up (6d): `plan_cancel` over the withdrawal's live attempts, then the points of 6d
-    /// with kind `cancel`, which 1c takes from `sending` after a refusal.
+    /// with kind `cancel`, which 1c takes from `sending` after a refusal. When no cancel conflicts with
+    /// every one of them, since the chain has spent all of one's coins, it pages `cancel_blocked` and
+    /// leaves the withdrawal.
     async fn give_up(
         &mut self,
         withdrawal: &Withdrawal,
@@ -3225,7 +3288,7 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
         live: &mut Vec<Outpoint>,
         why: &str,
     ) -> Result<(), End> {
-        if self.fee_cap.is_none() {
+        let Some(cap) = self.fee_cap else {
             return Err(self.refuse(
                 "fee_cap",
                 format!(
@@ -3233,7 +3296,7 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
                     withdrawal.id
                 ),
             ));
-        }
+        };
         let rail = self.rail;
         let backend = &rail.backend;
         let house = match backend.house().await {
@@ -3278,26 +3341,93 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
                 format!("withdrawal {}: no attempt to give up", withdrawal.id),
             ));
         };
-        self.page(
-            "give_up",
-            format!("withdrawal {}: {why}; cancel attempt {next}", withdrawal.id),
-        );
         self.room("plan_cancel", RPC_BOUND)?;
-        let planned = self
-            .bounded("plan_cancel", RPC_BOUND, backend.plan_cancel(&terms, next))
-            .await?;
-        let replaces: Vec<Signed> = open.iter().map(|(_, _, s, _)| s.clone()).collect();
-        self.signed_and_journaled(withdrawal.id, &planned, &replaces, live)
+        let plan = backend.plan_cancel(&terms, next);
+        let planned = match tokio::time::timeout(RPC_BOUND, plan).await {
+            Ok(Ok(planned)) => planned,
+            Ok(Err(
+                e @ CustodyError::Decode {
+                    method: "plan_cancel",
+                    ..
+                },
+            )) => {
+                let why = format!("no cancel attempt {next} is planned: {e}");
+                self.page_at_tip(withdrawal.id, "cancel_blocked", why);
+                return Ok(());
+            }
+            Ok(Err(e)) => return Err(self.node_failed(Step::Withdrawals, &e)),
+            Err(_elapsed) => return Err(self.abandoned("plan_cancel", RPC_BOUND)),
+        };
+        let price = self.cancel_price(withdrawal.id, &planned, &open, cap);
+        let Some((fee, replaces)) = price.await? else {
+            return Ok(());
+        };
+        self.gives_up(withdrawal.id, why, next);
+        self.cancelled.insert(withdrawal.id, self.tip.clone());
+        self.signed_and_journaled(withdrawal.id, &planned, &replaces, Some(fee), live)
             .await
     }
 
-    /// Points 1 (done: `planned`) to 5 of a bump or a cancel replacing `replaces`, then the
-    /// after-prepared table at once.
+    /// The fee of the planned cancel, and the attempts of `open` it replaces: all but a cancel the node
+    /// refused. It is what they ask, or what the node's mempool asks if that is more and two of them
+    /// share no coin: only those can both pay (6d). Above the cap `cap` there is none: a page says so, and the
+    /// withdrawal waits.
+    async fn cancel_price(
+        &mut self,
+        id: u64,
+        planned: &Terms,
+        open: &[&(u64, &JournaledAttempt, Signed, Status)],
+        cap: Amount,
+    ) -> Result<Option<(Amount, Vec<Signed>)>, End> {
+        let refused = |a: &JournaledAttempt, s: &Status| {
+            let cancel = a.kind == AttemptKind::Cancel && matches!(s, Status::NotSent);
+            cancel && a.newest() == Some(Recorded::Refused)
+        };
+        let held = open.iter().filter(|(_, a, _, s)| !refused(a, s));
+        let replaces: Vec<Signed> = held.map(|(_, _, s, _)| s.clone()).collect();
+        let both_pay = any_apart(open.iter().map(|(_, _, s, _)| s));
+        let backend = &self.rail.backend;
+        let priced = async {
+            let coins = planned.reserved.coins()?;
+            let asked = backend.cancel_reserve(coins.len(), &replaces)?;
+            if !both_pay {
+                return Ok(asked);
+            }
+            let needs = backend.cancel_needs(coins).await?;
+            Ok::<_, CustodyError>(needs.map_or(asked, |needs| needs.max(asked)))
+        };
+        let fee = self.bounded("cancel_needs", RPC_BOUND, priced).await?;
+        if fee <= cap {
+            return Ok(Some((fee, replaces)));
+        }
+        let stuck = open.last().filter(|(_, a, _, s)| refused(a, s));
+        let (cause, why) = if let Some((_, a, s, _)) = stuck {
+            let retry = self.retries.get(&(id, a.attempt));
+            let blocks = retry.map_or(0, |r| r.refused);
+            let why = format!(
+                "cancel attempt {} {} paying a fee of {} was refused at {blocks} blocks; the node takes one in its place at {fee}, above the cap {cap}, so none is signed (spec 3a-3, cancel_stuck)",
+                a.attempt, s.txid, s.fee
+            );
+            ("cancel_stuck", why)
+        } else {
+            let n = planned.attempt;
+            let why = format!(
+                "no cancel attempt {n} is signed: it needs a fee of {fee}, above the cap {cap}"
+            );
+            ("cancel_blocked", why)
+        };
+        self.page_at_tip(id, cause, why);
+        Ok(None)
+    }
+
+    /// Points 1 (done: `planned`) to 5 of a bump, or of a cancel paying at least `least`, replacing
+    /// `replaces`, then the after-prepared table at once.
     async fn signed_and_journaled(
         &mut self,
         id: u64,
         planned: &Terms,
         replaces: &[Signed],
+        least: Option<Amount>,
         live: &mut Vec<Outpoint>,
     ) -> Result<(), End> {
         let Some(cap) = self.fee_cap else {
@@ -3309,7 +3439,13 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
         self.stop(Point::Planned)?;
         self.one_view(id, planned).await?;
         self.room("sign", SIGN_LEFT)?;
-        let Some(signed) = self.signed_reserving(id, planned, replaces, cap).await? else {
+        let signed = if let Some(least) = least {
+            let backend = &self.rail.backend;
+            let sign = backend.sign_paying(planned, replaces, least, cap);
+            self.bounded("sign", SIGN_BOUND, sign).await?
+        } else if let Some(bump) = self.signed_reserving(id, planned, replaces, cap).await? {
+            bump
+        } else {
             return Ok(());
         };
         self.fenced()?;
@@ -3393,9 +3529,8 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         attempt: &JournaledAttempt,
         signed: &Signed,
         status: Status,
-        sending: bool,
+        sent: bool,
     ) -> Result<(), End> {
-        let sent = attempt.kind != AttemptKind::Cancel || sending;
         match status {
             Status::Final { .. } if attempt.kind == AttemptKind::Cancel => Ok(()),
             Status::Final { .. } => self.complete(id, attempt, signed, &status).await,
@@ -3669,6 +3804,19 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
             Err(e) => self.write_refused(Step::Withdrawals, id, "completed", &e),
         }
     }
+}
+
+/// Whether `a` and `b` share no coin.
+fn apart(a: &Signed, b: &Signed) -> bool {
+    a.inputs.iter().all(|c| !b.inputs.contains(c))
+}
+
+/// Whether any two of `attempts` share no coin.
+fn any_apart<'s>(attempts: impl Iterator<Item = &'s Signed>) -> bool {
+    let all: Vec<&Signed> = attempts.collect();
+    all.iter()
+        .enumerate()
+        .any(|(i, a)| all[i + 1..].iter().any(|b| apart(a, b)))
 }
 
 /// The terms of every coin a cancel of `withdrawal` takes (spec 3a-4 section 4): each of
