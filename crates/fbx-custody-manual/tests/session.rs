@@ -2362,9 +2362,8 @@ async fn does_not_ask_the_device_when_the_rail_is_paused_after_the_authorization
 const RAIL_STATE: &str = "/internal/v1/rail_state";
 const SEND: &str = "sendrawtransaction";
 const PAUSED: &str = "the rail is paused (operator), this command sends nothing for it now; after the resume run the same command again";
-const REMOVED: &str = "its destination was removed, this command sends nothing for it now; only a cancel closes this withdrawal unpaid, and nothing makes that cancel yet: until then all the coins its attempt spends stay locked, not only its amount; adding the wallet again makes it payable once the wallet is active";
-const DONE: &str =
-    "run nothing again: the custody service completes the withdrawal once this payment is final";
+const REMOVED: &str = "its destination was removed, this command sends nothing for it now; only a cancel closes this withdrawal unpaid, and nothing makes that cancel yet: until then all the coins its attempt spends stay locked, not only its amount; adding the wallet again makes it payable once the wallet is active; never add a lost or stolen wallet again";
+const DONE: &str = "run nothing again: once the custody service runs on this journal, it completes the withdrawal when this payment is final";
 
 /// One withdrawal of a pilot journal, for sessions that wait at the gate before the broadcast. From
 /// each `prepared` answered, the verified run reads as if the backup had stopped at record 1, until
@@ -2477,20 +2476,28 @@ impl Waiting {
         assert_eq!(*ended, Ended::Refused(text));
     }
 
-    /// The session recorded an attempt the node had: its `results` and its `sent`, with a text that
-    /// goes on with `why`; the node was handed nothing.
-    async fn noted(&self, ended: &Ended, results: &Value, why: &str) {
+    /// A run while the node does not say where the attempt stands: its bytes may be out.
+    async fn silent(&self) {
+        self.node.drop_unanswered("gettransaction");
+        let ended = self.run(async {}, async {}).await;
+        let (id, txid) = (self.send.id, &self.send.txid);
+        let text = format!(
+            "withdrawal {id}: attempt 1 may be on the network: look up {txid}; the node did not say, and this session handed it nothing; run the same command again once it answers"
+        );
+        assert_eq!(ended, Ended::Refused(text));
+        self.node.forward("gettransaction");
+    }
+
+    /// The session recorded an attempt the node had as sent and nothing else, with a text that goes
+    /// on with `why`; the node was handed nothing.
+    async fn noted(&self, ended: &Ended, why: &str) {
         let (attempt, handed) = self.handed().await;
         let (id, txid) = (self.send.id, &self.send.txid);
         let text = format!("withdrawal {id}: attempt 1 is on the network: look up {txid}; {why}");
         assert_eq!(handed, 0, "the node was handed the bytes: {ended:?}");
+        assert_eq!(attempt["broadcasts"], json!([]), "sent alone: {ended:?}");
         assert_eq!(ended.to_string(), text);
-        let broadcasts = attempt["broadcasts"].as_array().expect("results");
-        let got: Vec<&Value> = broadcasts.iter().map(|b| &b["result"]).collect();
-        assert_eq!(
-            (json!(got), &attempt["sent"]),
-            (results.clone(), &json!(true))
-        );
+        assert_eq!(attempt["sent"], true);
     }
 }
 
@@ -2559,59 +2566,96 @@ async fn a_removed_destination_in_resume() {
     waiting.kept(&again, false, REMOVED).await;
 }
 
+/// What the adapter's text says of a payment it recorded after the removal of its wallet.
+const GONE: &str = "it is recorded as sent, and this session handed the node nothing; its destination is no active owner wallet now, and nothing here takes the payment back";
+
 /// The bytes reached the node with no record of it, then the owner removed the wallet: the same
-/// command records them and hands over nothing. First the node does not say where they stand; then
-/// a pause that lands after the read makes the writer refuse the record.
+/// command records them as sent alone and hands over nothing. First the node does not say where
+/// they stand.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_payment_the_node_has_is_recorded_after_its_wallet_was_removed() {
     let waiting = Waiting::new(UnsentNamedElsewhere).await;
-    let (world, id, txid) = (&waiting.world, waiting.send.id, &waiting.send.txid);
+    let world = &waiting.world;
     world.chain.send_raw(&waiting.send.tx);
     world.remove(&waiting.send.to).await;
-    waiting.node.drop_unanswered("gettransaction");
-    let silent = waiting.run(async {}, async {}).await;
-    let text = format!(
-        "withdrawal {id}: attempt 1 may be on the network: look up {txid}; the node did not say, and this session handed it nothing; run the same command again once it answers"
-    );
-    assert_eq!(silent, Ended::Refused(text));
-    waiting.node.forward("gettransaction");
-
-    world.pause().await;
-    let unseen = Arc::new(AtomicBool::new(true));
-    let hidden = Arc::clone(&unseen);
-    waiting.rewriter.rewrite(RAIL_STATE, move |body| {
-        if hidden.load(Ordering::SeqCst) {
-            body["paused"] = json!([]);
-        }
-    });
-    let late = waiting.run(async {}, async {}).await;
-    let text = format!(
-        "withdrawal {id}: attempt 1's bytes are on the network, not recorded: look up {txid}; broadcast: the exchange answered 409 refused: a broadcast on a paused rail before one was broadcast"
-    );
-    assert_eq!(late, Ended::Refused(text));
-
-    unseen.store(false, Ordering::SeqCst);
-    world.resume().await;
+    waiting.silent().await;
     let ended = waiting.run(async {}, async {}).await;
-    let why = format!(
-        "it is recorded as broadcast and sent, and this session handed the node nothing; its destination is no active owner wallet now, and nothing here takes the payment back; {DONE}"
-    );
-    waiting.noted(&ended, &json!(["broadcast"]), &why).await;
+    waiting.noted(&ended, &format!("{GONE}; {DONE}")).await;
+}
+
+/// The node drops the payment, two weeks unconfirmed, after the adapter recorded it. A service pass
+/// asks for its destination, as for any first broadcast, and hands over nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_payment_the_node_lost_never_goes_to_the_removed_wallet() {
+    let waiting = Waiting::new(UnsentNamedElsewhere).await;
+    let (world, send) = (&waiting.world, &waiting.send);
+    world.chain.send_raw(&send.tx);
+    world.remove(&send.to).await;
+    let ended = waiting.run(async {}, async {}).await.to_string();
+    assert!(ended.contains("attempt 1 is on the network"), "{ended}");
+
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let later = now.expect("after 1970") + Duration::from_hours(24 * 15);
+    world.chain.set_time(later.as_secs());
+    let other = world.chain.miner_address().to_string();
+    world.chain.pay(&other, 50_000);
+    assert!(!world.chain.mempool().contains(&send.txid), "it expired");
+    let mut service = world.service_through(&waiting.node.url, FEE_CAP).await;
+    let mut pages = Vec::new();
+    for _ in 0..3 {
+        pages.extend(service.tick().await.into_iter().flat_map(|r| r.pages));
+    }
+    assert_eq!(waiting.handed().await.1, 0, "{pages:?}");
+    let kept = "the node does not have it now; its destination was removed, this service sends";
+    assert!(pages.iter().any(|p| p.detail.contains(kept)), "{pages:?}");
 }
 
 /// On a paused rail the writer takes no first `broadcast` record, and takes a `sent`.
 const SENT_ALONE: &str = "it is recorded as sent, and this session handed the node nothing; the rail is paused, so the exchange takes no broadcast record of it";
 
-/// The same on a rail paused before the command, once the payment is final.
+/// The same on a rail paused before the command, once the payment is final; the node's silence is
+/// told there too.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_payment_the_node_has_is_recorded_as_sent_on_a_paused_rail() {
     let waiting = Waiting::new(UnsentNamedElsewhere).await;
     waiting.world.chain.send_raw(&waiting.send.tx);
     waiting.world.chain.mine(6);
     waiting.world.pause().await;
+    waiting.silent().await;
     let ended = waiting.run(async {}, async {}).await;
-    let why = format!("{SENT_ALONE}; {DONE}");
-    waiting.noted(&ended, &json!([]), &why).await;
+    waiting
+        .noted(&ended, &format!("{SENT_ALONE}; {DONE}"))
+        .await;
+}
+
+/// The binary ends with a code of its own when it only recorded a payment that was out, here to a
+/// removed wallet, and with the refusal's when there is nothing left to record.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_payment_has_its_own_exit_code() {
+    let waiting = Waiting::new(UnsentNamedElsewhere).await;
+    let (world, send) = (&waiting.world, &waiting.send);
+    world.chain.send_raw(&send.tx);
+    world.remove(&send.to).await;
+    let dir = tempfile::tempdir().expect("a directory");
+    let port = world.server.custody_port;
+    let settings = settings_of(&world.pki, port, &waiting.journal, &world.chain, dir.path());
+    let ends = [
+        (4, "attempt 1 is on the network"),
+        (2, "takes a request or an unbroadcast preparation only"),
+    ];
+    for (code, says) in ends {
+        let mut adapter = tokio::process::Command::new(env!("CARGO_BIN_EXE_fbx-custody-manual"));
+        adapter.args(["withdraw", &send.id.to_string()]);
+        adapter
+            .env_clear()
+            .envs(settings.clone())
+            .kill_on_drop(true);
+        let out = tokio::time::timeout(RENEWAL_WAIT_REAL, adapter.output()).await;
+        let out = out.expect("within the last lease").expect("it runs");
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert!(text.contains(says), "{text}");
+        assert_eq!(out.status.code(), Some(code), "{text}");
+    }
 }
 
 /// The same when the removal or the pause lands while the session waits at its gate.
@@ -2629,13 +2673,8 @@ async fn a_payment_the_node_has_is_recorded_after_the_gate_wait() {
             }
         };
         let ended = Box::pin(waiting.run(change, async {})).await;
-        let (results, why) = if removed {
-            let gone = "it is recorded as broadcast and sent, and this session handed the node nothing; its destination is no active owner wallet now, and nothing here takes the payment back";
-            (json!(["broadcast"]), format!("{gone}; {DONE}"))
-        } else {
-            (json!([]), format!("{SENT_ALONE}; {DONE}"))
-        };
-        waiting.noted(&ended, &results, &why).await;
+        let why = if removed { GONE } else { SENT_ALONE };
+        waiting.noted(&ended, &format!("{why}; {DONE}")).await;
     }
 }
 
@@ -2825,36 +2864,44 @@ fn holds_no_signature(tx: &str, files: &[PathBuf], texts: &[(&str, &str)]) {
 }
 
 fn adapter_settings(world: &World, dir: &Path) -> Vec<(&'static str, String)> {
+    let port = world.server.custody_port;
+    settings_of(&world.pki, port, &world.journal, &world.chain, dir)
+}
+
+/// The binary's settings for the exchange at `port` serving `journal`, and for `chain`'s node.
+fn settings_of(
+    pki: &Pki,
+    port: u16,
+    journal: &str,
+    chain: &Chain,
+    dir: &Path,
+) -> Vec<(&'static str, String)> {
     let path = |p: PathBuf| p.display().to_string();
     vec![
-        ("FBX_CUSTODY_JOURNAL", world.journal.clone()),
+        ("FBX_CUSTODY_JOURNAL", journal.to_owned()),
         (
             "FBX_CUSTODY_INTERNAL_URL",
-            format!("https://localhost:{}", world.server.custody_port),
+            format!("https://localhost:{port}"),
         ),
         (
             "FBX_CUSTODY_CA",
-            path(owner_file(dir, "ca.pem", &world.pki.server_ca.pem)),
+            path(owner_file(dir, "ca.pem", &pki.server_ca.pem)),
         ),
         (
             "FBX_CUSTODY_CERT",
-            path(owner_file(dir, "custody.pem", &world.pki.client.pem)),
+            path(owner_file(dir, "custody.pem", &pki.client.pem)),
         ),
         (
             "FBX_CUSTODY_KEY",
-            path(owner_file(
-                dir,
-                "custody-key.pem",
-                &world.pki.client.key_pem,
-            )),
+            path(owner_file(dir, "custody-key.pem", &pki.client.key_pem)),
         ),
         ("FBX_CUSTODY_RAIL", RAIL.to_owned()),
-        ("FBX_BITCOIN_RPC_URL", world.chain.node.rpc_url()),
+        ("FBX_BITCOIN_RPC_URL", chain.node.rpc_url()),
         (
             "FBX_BITCOIN_RPC_COOKIE",
-            world.chain.node.params.cookie_file.display().to_string(),
+            chain.node.params.cookie_file.display().to_string(),
         ),
-        ("FBX_BITCOIN_WALLET", world.chain.wallet_name.clone()),
+        ("FBX_BITCOIN_WALLET", chain.wallet_name.clone()),
         ("FBX_BITCOIN_FEE_CAP", FEE_CAP.to_string()),
         ("FBX_MANUAL_DEVICE", "emulator".to_owned()),
         ("PATH", "/usr/bin:/bin".to_owned()),

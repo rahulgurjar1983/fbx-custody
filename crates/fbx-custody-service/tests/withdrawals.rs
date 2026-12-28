@@ -6021,7 +6021,7 @@ async fn a_cancel_goes_out(world: &pilot::PilotWorld) {
     assert_eq!(told(&reports, "destination"), Vec::<String>::new());
 }
 
-const REMOVED: &str = "its destination was removed, this service sends nothing for it now; only a cancel closes this withdrawal unpaid, and nothing makes that cancel yet: until then all the coins its attempt spends stay locked, not only its amount; adding the wallet again makes it payable once the wallet is active";
+const REMOVED: &str = "its destination was removed, this service sends nothing for it now; only a cancel closes this withdrawal unpaid, and nothing makes that cancel yet: until then all the coins its attempt spends stay locked, not only its amount; adding the wallet again makes it payable once the wallet is active; never add a lost or stolen wallet again";
 
 /// The owner removes the wallets of the first withdrawal and of the second, which a stranger's
 /// spend made dead, after both were prepared. The third goes out in the same pass. The first is
