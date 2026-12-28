@@ -2171,15 +2171,16 @@ async fn a_send_over_both_coins_of_two_apart_is_no_cancel_to_wait_for() {
 /// The fee of the child the recipient adds to two sends, in satoshis.
 const CHILD: u64 = 1_000;
 
-/// `sends` go to the mempool, and their recipient `to` spends both at once at a fee of [`CHILD`].
-fn child(world: &World, sends: &[Signed], to: &str) {
+/// `sends` go to the mempool, and their recipient `to` spends them all at once at a fee of `fee`.
+fn child(world: &World, sends: &[Signed], to: &str, fee: u64) {
+    let paid = sends.iter().map(|_| AMOUNT).sum::<u64>();
     let coin = |s: &Signed| json!({"txid": s.txid, "vout": u32::from(s.change == Some(0))});
     let coins: Vec<Value> = sends.iter().map(coin).collect();
     for send in sends {
         world.chain.send_raw(&send.tx);
     }
     let miner = &world.chain.node.client;
-    let rest = bitcoin::Amount::from_sat(2 * AMOUNT - CHILD).to_btc();
+    let rest = bitcoin::Amount::from_sat(paid - fee).to_btc();
     let raw: String = miner
         .call("createrawtransaction", &[json!(coins), json!({to: rest})])
         .expect("a child");
@@ -2197,7 +2198,7 @@ async fn outbid(world: &World, node: &NodeProxy) -> (Custodian, u64, String) {
     let (id, to, sends) = refused_sends(world, &mut service, 2).await;
     service.stop_after(Point::Prepared);
     tick_until_stopped(&mut service, Point::Prepared).await;
-    child(world, &sends, &to);
+    child(world, &sends, &to, CHILD);
     (world.service_through(holder, node).await, id, to)
 }
 
@@ -2257,7 +2258,7 @@ async fn a_first_cancel_of_two_sends_apart_above_the_cap_blocks_no_pass() {
     let world = World::new().await;
     let mut service = world.service().await.fee_cap(2_000);
     let (id, to, sends) = refused_sends(&world, &mut service, 2).await;
-    child(&world, &sends, &to);
+    child(&world, &sends, &to, CHILD);
     let reports = ticks(&mut service, 3).await;
     none_failed(&reports);
     let fees: u128 = sends.iter().map(|s| s.fee.get()).sum();
@@ -2267,6 +2268,59 @@ async fn a_first_cancel_of_two_sends_apart_above_the_cap_blocks_no_pass() {
     );
     assert_eq!(told(&reports, "cancel_blocked"), [page]);
     assert_eq!(kinds(&world, id).await, ["send", "send"]);
+}
+
+/// Attempt 1 leaves the mempool between the node's answers about it: the pass goes on and signs.
+#[tokio::test]
+async fn a_send_that_leaves_the_mempool_while_two_apart_are_priced_ends_no_pass() {
+    let world = World::new().await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut service = world.service_through(Holder::random(), &node).await;
+    let (id, _, sends) = refused_sends(&world, &mut service, 2).await;
+    for send in &sends {
+        world.chain.send_raw(&send.tx);
+    }
+    let first = world.attempts(id).await.remove(0);
+    let entry = "getmempoolentry";
+    node.hold(entry);
+    let (reports, ()) = tokio::join!(service.tick(), async {
+        node.reached(entry, NodeStep::Arrived, 1).await;
+        stranger(&world, &first, 200);
+        node.release(entry);
+    });
+    none_failed(&reports);
+    assert_eq!(kinds(&world, id).await, ONE_CANCEL);
+}
+
+/// A single send pays once at most, so its cancel does not pay for a child: it costs what the send and
+/// its bump ask, the node refuses it for the child, and it waits, a page a tip.
+#[tokio::test]
+async fn a_single_send_under_a_dear_child_gets_no_dearer_cancel() {
+    let world = World::new().await;
+    let mut service = world.service().await;
+    let (user, _) = world.funded(&mut service).await;
+    let (id, to) = world.withdraw(&user).await;
+    until_sent(&world, &mut service, id, 0).await;
+    let backend = world.chain.backend().await;
+    let send = restored(&backend, id, &world.attempts(id).await[0]);
+    child(&world, &[send], &to, 10_000);
+    tick_until(&mut service, "the cancel", async || {
+        world.chain.mine_empty(1);
+        world.attempts(id).await.len() >= 3
+    })
+    .await;
+    let made = ["send", "bump", "cancel"];
+    for _ in 0..2 {
+        world.chain.mine_empty(1);
+        let reports = ticks(&mut service, 3).await;
+        none_failed(&reports);
+        assert_eq!(refused(&reports).len(), 1, "a page a tip: {reports:?}");
+        assert_eq!(kinds(&world, id).await, made);
+    }
+    let attempts = world.attempts(id).await;
+    let asked = fee_of(&attempts[0]) + fee_of(&attempts[1]);
+    assert_eq!(fee_of(&attempts[2]), asked + 110 * 3);
+    assert_eq!(results(&attempts[2]), ["refused"]);
 }
 
 /// A stranger's final spend ends attempt 1 and the cancel. Attempt 2, live alone, goes out again, is
