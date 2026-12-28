@@ -378,6 +378,17 @@ test journal, which has no owner wallets, pays as before.
   fbx-custody-service --locked --test withdrawals -- a_removed a_rail_state a_cancel_still`: `PASS`;
   then `check/exchange.sh stop`.
 
+## No repeat broadcast to a removed destination (spec 6 slice S6a part 3b-5g)
+
+When the node dropped a payment, the service asks for its destination before it sends the bytes again.
+To a wallet that is not `active` it sends nothing and records nothing; one page a tip says what is
+known. A pause does not stop such a repeat (spec 3a-3, 6h): the page `paused_repeat` says so, with the
+payment's txid. A cancel goes out again in both cases.
+
+- Verify: `eval "$(check/bitcoind.sh)" && eval "$(check/exchange.sh)"`, then `cargo test -p
+  fbx-custody-service --locked --test withdrawals -- a_removed a_repeat a_cancel_still
+  a_paused_rail_still`: `PASS`; then `check/exchange.sh stop`.
+
 ## The manual adapter records a payment the node already has (spec 6 slice S6a part 3b-5f)
 
 When the node has the attempt's bytes and the wallet was removed or the rail paused since, the same

@@ -424,19 +424,24 @@ first act on each rail, before any plan or broadcast, is `status` of every prepa
 no live `completed` or `failed`, so a late broadcast is seen and journaled, never unknown.
 
 Spec 6 slice 3b-5b builds the pause half. The service reads `rail_state` last before the node call,
-for a first broadcast alone: no cancel, no `broadcast` among the attempt's results. A failed read
-ends the pass. A pause between that read and the node call makes the writer refuse the record. One
+for every broadcast but a cancel's; a pause stops only a first one, with no `broadcast` among the
+attempt's results. A failed read ends the pass. A pause between that read and the node call makes the writer refuse the record. One
 page then says that the bytes are on the network, not recorded. They go no more at that tip or while
 the rail is paused; at the next tip after the resume they go once more and are recorded. The tip is
 in memory only: a restart in that window costs at most one more send of the same bytes, and only if
 the rail is resumed at that same tip.
 
-The destination half is built for a first broadcast: in the manual adapter by spec 6 slice 3b-5d, in
-the service by slice 3b-5e. Slice 6 owes it for a repeat. A removed wallet stays in `wallets` as
+The destination half is built for a first broadcast in the manual adapter by spec 6 slice 3b-5d and in
+the service by slice 3b-5e, and for a repeat in the service by slice 3b-5g; the adapter makes no
+repeat. A removed wallet stays in `wallets` as
 `removed`, so being listed is not enough: the address the bytes pay must be there as `active`, letter
 for letter, since the writer keeps one spelling. The bytes stay, one page a tip names the withdrawal,
 and the pass goes on. Bytes that the node has by another way still get their `sent` and completion,
-and then the page names no cancel.
+and then the page names no cancel. For a payment the network once had, the page also says that nothing
+takes it back and that the network may still have it.
+
+A state the pass has read may keep bytes back; only a read right before the node call lets them go. So
+a pass reads `rail_state` once for all it keeps back, and once for each hand-over.
 
 A test journal has no owner wallets, so there an empty `wallets` stops nothing. The service takes a
 journal for a test one only when two answers of the pass agree: no withdrawal in `watch` has the field
@@ -514,7 +519,7 @@ after `refused`: never after none or `unknown`.
 
 ### e. The safety cancel
 
-Not built (slice 6). Where a removed destination stops a first broadcast, the hold stays, and so do
+Not built (slice 6). Where a removed destination stops a broadcast, first or repeated, the hold stays, and so do
 the attempt's whole coins (custody issue 117): nothing
 makes the cancel below yet.
 
@@ -628,6 +633,20 @@ spec 3's pause.
 | d. a cancel to give up | runs | runs | stops (section 10, decided 10) |
 | e. the safety cancel, all ten points | runs | runs | runs when the node and an explorer agree |
 | f. reconciliation; g. watches | runs | runs | runs |
+
+**Why a repeat runs on a paused rail** (decided 2026-12-29; 1m section 5, "Paused", keeps it). The
+payment was authorized, inside the verified run and published before the pause. Whoever saw it can
+publish it again, and it can confirm at any time. Holding our copy back would not stop it: it would
+only make its state less certain and keep its coins and the hold locked. A pause stops new payments.
+
+A removed destination is different. The owner says that this wallet must not be paid, so custody does
+nothing that helps the payment along: no first broadcast and no repeat, whatever the rail's flags,
+although it cannot take back what the network still holds.
+
+So a pause does not stop everything, and whoever paused must not think so. While a rail is paused, each
+send or bump with a `broadcast` result that is neither final nor dead gets a page, `paused_repeat`, when
+new and then once at each new tip: that it may be sent again and may confirm, and its txid. Where no
+state was read in the pass, this takes one `rail_state` read, on a pilot journal only.
 
 ## 7. Failure table
 

@@ -6303,7 +6303,7 @@ async fn a_cancel_still_goes_out_after_its_destination_was_removed() {
 }
 
 /// The service cancels the world's `ambiguous` withdrawal: the node gets the cancel, its record is
-/// taken, and no page says that anything was kept back.
+/// taken, it goes out again once the node dropped it, and no page says that anything was kept back.
 async fn a_cancel_goes_out(world: &pilot::PilotWorld) {
     world.verify_head().await;
     let mut service = world.service_capped(5_000).await;
@@ -6317,6 +6317,9 @@ async fn a_cancel_goes_out(world: &pilot::PilotWorld) {
     none_failed(&reports);
     let txid = cancel["txid"].as_str().expect("a txid").to_owned();
     assert!(world.chain.mempool().contains(&txid));
+    expire(&world.chain, &[&txid]);
+    reports.extend(ticks(&mut service, 1).await);
+    assert!(world.chain.mempool().contains(&txid), "it goes out again");
     assert_eq!(told(&reports, "paused"), Vec::<String>::new());
     assert_eq!(told(&reports, "destination"), Vec::<String>::new());
 }
@@ -6499,4 +6502,138 @@ async fn a_rail_state_without_wallets_sends_nothing() {
     set(json!("as it is"));
     ticks(&mut service, 2).await;
     assert_eq!(handed(), 1, "the exchange's own answer lets it go");
+}
+
+/// The node's mempool drops `txids`, two weeks unconfirmed. Its clock is then right again, so its
+/// wallet sends none of them again by itself.
+fn expire(chain: &Chain, txids: &[&str]) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let later = now.expect("after 1970") + Duration::from_hours(24 * 15);
+    chain.set_time(later.as_secs());
+    chain.pay(&chain.miner_address().to_string(), PAID);
+    chain.set_time(0);
+    let left = chain.mempool();
+    let gone = !left.iter().any(|t| txids.contains(&t.as_str()));
+    assert!(gone, "they expired: {left:?}");
+}
+
+/// A service of `world` through the RPC proxy `node`, and the count of its `rail_state` reads.
+async fn counted(world: &pilot::PilotWorld, node: &NodeProxy) -> (Custodian, Arc<AtomicUsize>) {
+    let rewriter = Rewriter::start(&world.pki, world.server.custody_port).await;
+    let asks = Arc::new(AtomicUsize::new(0));
+    let ask = Arc::clone(&asks);
+    rewriter.rewrite(RAIL_STATE, move |_| {
+        ask.fetch_add(1, Ordering::SeqCst);
+    });
+    let backend = BitcoinNode::connect(world.chain.rpc_at(&node.url, &world.chain.wallet_name));
+    let client = world.pki.client_of(rewriter.port);
+    let backend = backend.await.expect("a backend");
+    (World::custodian(client, world.holder, backend), asks)
+}
+
+/// The network had two payments, the newest result of the second `unknown`, whose wallets the owner
+/// removes, and a third whose wallet stands. Once the mempool dropped them only the third goes out
+/// again. The first, sent by another who has it, still completes. A pass reads `rail_state` once for
+/// all it keeps back, and once more right before the bytes that go.
+#[tokio::test]
+async fn a_removed_destination_gets_no_repeat_broadcast() {
+    let made: [(_, &[&str]); 3] = [
+        (UnsentNamedElsewhere, &[]),
+        (UnsentNamedElsewhere, &["broadcast", "unknown"]),
+        (UnsentNamedElsewhere, &[]),
+    ];
+    let (world, sends) = pilot::PilotWorld::of_sends(&made).await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let (mut service, asks) = counted(&world, &node).await;
+    world.remove(&sends[1].to).await;
+    world.chain.mine_empty(1);
+    assert_eq!(service.tick().await[0].end, End::NewGeneration);
+    let mut reports = ticks(&mut service, 2).await;
+    let recorded = (vec!["broadcast".to_owned()], true);
+    assert_eq!(first_attempt(&world, sends[0].id).await, recorded);
+    world.remove(&sends[0].to).await;
+    expire(&world.chain, &[&sends[0].txid, &sends[2].txid]);
+    let handed = || [0, 1, 2].map(|n: usize| broadcasts_of(&node, &sends[n].tx));
+    let gone = [0, 1].map(|n: usize| {
+        let (id, txid) = (sends[n].id, &sends[n].txid);
+        format!(
+            "withdrawal {id}: attempt 1 was broadcast and cannot be taken back, the network may still have it: look up {txid}; the node does not have it now; {REMOVED}"
+        )
+    });
+    for reads in [2, 1] {
+        world.chain.mine_empty(1);
+        asks.store(0, Ordering::SeqCst);
+        let first = service.tick().await;
+        assert_eq!(handed(), [1, 0, 2], "only to the destination that stands");
+        assert_eq!(asks.swap(0, Ordering::SeqCst), reads, "reads of rail_state");
+        assert_eq!(told(&first, "destination"), gone, "at a new tip");
+        let again = service.tick().await;
+        assert_eq!(asks.load(Ordering::SeqCst), 1, "one read for both");
+        assert_eq!(told(&again, "destination"), Vec::<String>::new());
+        reports.extend([first, again].concat());
+    }
+    let clean = |r: &Report| r.end == End::Clean && r.standing.is_empty();
+    assert!(reports.iter().all(clean), "{reports:?}");
+    assert_eq!(handed(), [1, 0, 2]);
+    assert_eq!(first_attempt(&world, sends[0].id).await, recorded);
+    let kept = ["broadcast", "unknown"].map(str::to_owned).to_vec();
+    assert_eq!(first_attempt(&world, sends[1].id).await, (kept, false));
+
+    world.chain.send_raw(&sends[0].tx);
+    world.chain.mine(6);
+    none_failed(&ticks(&mut service, 3).await);
+    assert_eq!(world.watched_as(sends[0].id).await["state"], "completed");
+    assert_eq!(handed(), [1, 0, 2], "never sent again by the service");
+}
+
+/// A pause stops new payments, not one the network once had (spec 3a-3, 6h): its page says so once a
+/// tip, and when the mempool dropped it the same bytes go out once more at the next block. The rail's
+/// state is read once a pass for that page, and not at all when no such payment is left.
+#[tokio::test]
+async fn a_repeat_on_a_paused_rail_goes_out_and_is_told() {
+    let made: [(_, &[&str]); 1] = [(UnsentNamedElsewhere, &[])];
+    let (world, sends) = pilot::PilotWorld::of_sends(&made).await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let (mut service, asks) = counted(&world, &node).await;
+    world.chain.mine_empty(1);
+    assert_eq!(service.tick().await[0].end, End::NewGeneration);
+    let mut reports = ticks(&mut service, 2).await;
+    let handed = || broadcasts_of(&node, &sends[0].tx);
+    assert_eq!(handed(), 1);
+    let cause = "paused_repeat";
+    assert_eq!(told(&reports, cause), Vec::<String>::new(), "no pause");
+
+    world.pause().await;
+    let (id, txid) = (sends[0].id, &sends[0].txid);
+    let page = [format!(
+        "withdrawal {id}: the rail is paused (operator), which does not stop attempt 1: it was broadcast before, so it may be sent again and may confirm: look up {txid}"
+    )];
+    asks.store(0, Ordering::SeqCst);
+    let paused = ticks(&mut service, 2).await;
+    assert_eq!(told(&paused, cause), page, "once at a tip");
+    assert_eq!(asks.load(Ordering::SeqCst), 2, "one read a pass");
+    expire(&world.chain, &[txid]);
+    world.chain.mine_empty(1);
+    let next = ticks(&mut service, 3).await;
+    assert_eq!(handed(), 2, "the same bytes once more");
+    assert!(world.chain.mempool().contains(txid));
+    assert_eq!(told(&next, cause), page, "once at the next");
+    assert_eq!(told(&next, "paused"), Vec::<String>::new(), "none kept");
+
+    world.resume().await;
+    world.chain.mine_empty(1);
+    let after = ticks(&mut service, 2).await;
+    assert_eq!(told(&after, cause), Vec::<String>::new());
+    assert_eq!(handed(), 2);
+    for more in [paused, next, after] {
+        reports.extend(more);
+    }
+    let clean = |r: &Report| r.end == End::Clean && r.standing.is_empty();
+    assert!(reports.iter().all(clean), "{reports:?}");
+    world.chain.mine(6);
+    none_failed(&ticks(&mut service, 2).await);
+    assert_eq!(world.watched_as(id).await["state"], "completed");
+    asks.store(0, Ordering::SeqCst);
+    none_failed(&ticks(&mut service, 1).await);
+    assert_eq!(asks.load(Ordering::SeqCst), 0, "no such payment is left");
 }
