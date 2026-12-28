@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use chain::Chain;
 use chain::proxy::{Proxy as NodeProxy, Step as NodeStep};
-use common::{Loser, Pki, REGTEST, Server, User};
+use common::{Loser, Pki, Proxy, REGTEST, Server, User};
 use fbx_custody_node::BitcoinNode;
 use fbx_custody_service::pass::{End, RECONCILE_BOUND, Rail, Reconciliation, Service, Step};
 use fbx_custody_service::{Clock, Exchange, Holder, Lease, Renewal, SystemClock, TICK, TestClock};
@@ -597,6 +597,37 @@ async fn a_credited_deposit_past_the_cursor_is_not_listed() {
     assert_eq!(
         (&record["final_unjournaled_in"], &record["owed"]),
         (&json!([]), &json!(PAID.to_string()))
+    );
+}
+
+/// What `call` gives, the clock having moved a tick on while its first answer waited.
+async fn stuck<T>(proxy: &Proxy, clock: &TestClock, call: impl Future<Output = T>) -> T {
+    let held = proxy.held_bytes();
+    proxy.hold();
+    let moved = async {
+        common::poll("the first answer", Duration::from_secs(30), || async {
+            (proxy.held_bytes() > held).then_some(())
+        })
+        .await;
+        clock.advance(TICK);
+        proxy.release();
+    };
+    tokio::join!(call, moved).0
+}
+
+#[tokio::test]
+async fn a_pass_and_a_reconciliation_say_when_their_first_read_began() {
+    let world = World::new().await;
+    let proxy = Proxy::start(world.server.custody_port).await;
+    let clock = TestClock::default();
+    let exchange = world.pki.client_of(proxy.port);
+    let mut service = World::custodian(exchange, clock.clone(), world.chain.backend().await);
+    take_over(&mut service).await;
+    let passed = stuck(&proxy, &clock, Box::pin(service.pass())).await;
+    let reconciled = stuck(&proxy, &clock, Box::pin(service.reconcile())).await;
+    assert_eq!(
+        (passed[0].started, reconciled[0].started),
+        (Duration::ZERO, TICK)
     );
 }
 
