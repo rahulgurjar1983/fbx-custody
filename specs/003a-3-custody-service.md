@@ -363,7 +363,10 @@ stays as the journal has it.
   a bump or a cancel reuses a live attempt's nonce. `plan_bump` keeps the attempt's inputs and
   `plan_cancel` spends every unspent input of every live attempt, so no two attempts can both
   confirm. On a test journal, where two live attempts share no coin (a `Dead` verdict undone by a
-  reorganisation), only a cancel over both is planned. If `plan_cancel` cannot build a transaction
+  reorganisation), only a cancel over both is planned ("One cancel for sends apart"). A pilot journal cannot get there on
+  Bitcoin: the exchange takes an authorization only if it shares an outpoint with every earlier one of
+  its withdrawal (`authorize` in `ledgers.rs`, `.all(|old| resources_overlap(..))`), and a `prepared`
+  only for its authorization's exact inputs (`bitcoin_terms`). If `plan_cancel` cannot build a transaction
   that meets the chain and 1c's conflict rule (needs 10; a needed input already spent), it stops
   that withdrawal and pages; it never builds a different transaction (owner: point 7).
 - **The house.** Change, and all a cancel pays, go to the rail's one journaled house address
@@ -490,6 +493,15 @@ after `refused`: never after none or `unknown`.
 - **Paid twice.** Each pass runs `attempts_final` over every attempt of every withdrawal in the
   window. The first final paying attempt is `completed`; a second is `POST paid_twice`, and pages;
   on a mainnet journal it also calls `rail_pause` with `uncertain_send` (owner: point 8).
+- **One cancel for sends apart** (custody issue 109). Where two live attempts share no coin,
+  giving up makes one cancel over both. While the newest attempt is a live cancel that shares a
+  coin with every other live attempt, each pass sends it and waits for it by the table above and
+  makes no second one: its bytes go again at each new block, and no fee is raised, as for any
+  cancel. A new cancel over every live attempt is made only when that one is dead, or when a
+  reorganisation brings back an attempt it shares no coin with. `give_up` pages when it is new and
+  then once at each new tip. When the chain has spent every coin of a live attempt, no cancel can
+  conflict with it: the withdrawal pages `cancel_blocked`, once a tip, and waits; the pass goes
+  on.
 - **Giving up.** `plan_cancel` over the live attempts, through the ten points with kind `cancel`.
   Only when the cancel is `Final` and every other attempt is `Dead`: `POST failed` (spec 3, "The
   custody service" step 3; 1c fixes `network_fee`). On a mainnet journal its proof has an entry

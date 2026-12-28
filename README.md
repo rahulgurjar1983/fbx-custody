@@ -338,6 +338,16 @@ the pass. The hot service behaves so too.
   fbx-custody-service --locked --test withdrawals -- a_shortage a_refused a_lost_lease`: `PASS`; then
   `check/exchange.sh stop`.
 
+## One cancel for two live sends that share no coin (spec 3a-3, 6d, custody issue 109)
+
+On a test journal a reorganisation can bring a dead send back beside the one that replaced it. One
+cancel then takes the coins of both. Later passes send it, wait for it and page `give_up` once a tip;
+none makes a second at a higher fee, before or after a restart, a payment or another reorganisation.
+
+- Verify: `eval "$(check/bitcoind.sh)" && eval "$(check/exchange.sh)"`, then `cargo test -p
+  fbx-custody-service --locked --test withdrawals -- apart a_send_the_live_cancel`: `PASS`; then
+  `check/exchange.sh stop`.
+
 ## No first broadcast on a paused rail (spec 6 slice S6a part 3b-5b)
 
 Right before a first broadcast the service reads `rail_state`. On a paused rail no bytes go out but a
