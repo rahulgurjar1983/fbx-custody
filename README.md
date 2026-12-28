@@ -229,7 +229,7 @@ none behaves differently.
 ## A keyless service build (spec 6 slice S6a part 2a)
 
 Only with its own feature `hot-wallet`, which turns the node's on, does `fbx-custody-service` have
-`Service::pass` and `tick`, the hot policy and its signing steps, `Gate::hot_prepared`, the fee
+`Service::pass`, `tick` and `renew`, the hot policy and its signing steps, `Gate::hot_prepared`, the fee
 cap, and the settings `FBX_BITCOIN_PILOT` and `FBX_BITCOIN_PASSPHRASE_FILE` with the passphrase
 reader. Without it `pass_outcomes`, `Gate::prepared` with `Sealed` bytes, `Posted::read_back` and
 `Gate::gated` stay; `Gate::prepared` and `hot_prepared` share one private post, with the same
@@ -239,8 +239,8 @@ not turn on: its device emulator needs both, and a `test-util` build without it 
 `Dockerfile` and every test build select the feature, so none behaves differently.
 
 - Verify: `python3 check/test_hooks.py`: `PASS the_keyless_service_has_no_hot_pass` (the service
-  built alone with `--no-default-features`, with no feature and with `test-util`: exactly five
-  errors, no `pass`, `tick` or passphrase and pilot settings; inside the crate exactly four, no
+  built alone with `--no-default-features`, with no feature and with `test-util`: exactly six
+  errors, no `pass`, `tick`, `renew` or passphrase and pilot settings; inside the crate exactly four, no
   `Hot`, `hot_prepared`, `pilot_wallet` or `passphrase`; the same programs build with
   `hot-wallet`; the keyless control builds; `cargo tree` shows the node without `hot-wallet` for
   the service and the manual crate, with no feature and with `test-util`).
@@ -273,11 +273,24 @@ service still takes a lost lease again, as before.
 `Lease::take` hands out a new epoch each time, never one a clone has: on a lease live already it
 refuses and sends nothing. An epoch is refused by every lease but its own. The lease reads its
 clock under its lock and writes its lines after releasing it, so a blocked output stops no drop and
-no check. The release graph check refuses a package that is neither ours nor from crates.io's index.
+no check. The hot service's one renewer says a line after each renewal, so there it still stops the
+renewals. The release graph check refuses a package that is neither ours nor from crates.io's index.
 
 - Verify: `python3 check/release_graph_selftest.py`: `PASS`. Then `eval "$(check/exchange.sh)"` and
   `cargo test -p fbx-custody-service --locked --test service epoch`: `PASS`, and the same with
   `a_blocked_output_does_not_stop_a_drop_or_a_check`: `PASS`; then `check/exchange.sh stop`.
+
+## The lease needs a working monitor (spec 6 slice S6a part 3b-2a)
+
+`Progress` expects one pass per configured rail and each asset's reconciliation. Only a round with
+all of them complete moves its deadline, to 150 s after the oldest; a new one has 120 s. A pass that
+failed, stopped early or found no verified run is not complete; a backup that is only behind is told
+apart. `Lease::renew_while` publishes nothing once that deadline has passed, and ends the epoch. A
+`Handle` reads the lease and ends only the epoch it was given. No binary uses these yet, and nothing
+ends an epoch by itself between renewals: that is part 3b-2b.
+
+- Verify: `eval "$(check/exchange.sh)"`, then `cargo test -p fbx-custody-service --locked --test
+  service -- progress round handle one_step`: `PASS`; then `check/exchange.sh stop`.
 
 ## The token's own decode (spec 6 slice S5c part 2e-2b)
 
