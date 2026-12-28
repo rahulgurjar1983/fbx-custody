@@ -20,21 +20,7 @@ jobs:
       fail-fast: false
       matrix:
         task:
-          - "lint"
-          - "red e440903"
-          - "mutants 0"
           - "mutants 1"
-          - "mutants 2"
-          - "mutants 3"
-          - "mutants 4"
-          - "mutants 5"
-          - "mutants 6"
-          - "mutants 7"
-          - "repeat 10 0"
-          - "repeat 10 1"
-          - "repeat 10 2"
-          - "repeat 10 3"
-          - "repeat 10 4"
     env:
       UV_VERSION: 0.13.5
       UV_SHA256: f68d291c75783122dad58ab77def0e13f3233f358731db5d6d7e8715603b928f

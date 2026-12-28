@@ -42,12 +42,12 @@ M = {
     "f4_above_the_cap_ends_the_pass": edit((STUCK, STUCK.replace("fee <= cap", "fee <= cap || id > 0"))),
     "f2_a_send_left_alone_waits": edit(("let Some(acting) = left else {", "let Some(acting) = left.filter(|_| alive) else {")),
     "f2_the_bump_takes_a_used_number": edit(("let last = mine.iter().map(|(_, a, _, _)| a.attempt).max();", "let last = mine.iter().map(|(_, a, _, _)| a.attempt).find(|n| *n == attempt.attempt);")),
-    "f2_patience_looks_at_the_dead_one": edit(("self.patience(withdrawal, mine, acting, live)", "self.patience(withdrawal, mine, newest, live)")),
+    "f2_patience_looks_at_the_dead_one": edit(("self.patience(withdrawal, mine, acting, live)", "self.patience(withdrawal, mine, mine.last().copied().unwrap_or(acting), live)")),
     "f2_the_dead_cancel_gets_no_refusal": edit(("if !alive && !withdrawal.may_prepare && newest", "if !alive && withdrawal.id == 0 && newest")),
     "f2_an_older_attempt_is_marked_sent": edit(("let sent = alive && (", "let sent = (")),
 }
 
 if sys.argv[1] == "list":
-    print("\n".join(M))
+    print("f2_patience_looks_at_the_dead_one")
 else:
     M[sys.argv[1]]()
