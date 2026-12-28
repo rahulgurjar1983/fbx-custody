@@ -31,6 +31,7 @@ use fbx_custody_api::{
 };
 use fbx_custody_manual::{Device, Ended, Node, RENEW_EVERY, Session};
 use fbx_custody_node::{BitcoinNode, CheckedSigned, Planned};
+use fbx_custody_service::pass::RPC_BOUND;
 use fbx_custody_service::{
     Attempt, Clock, Exchange, FIRST_CALL_BOUND, Gated, Holder, Lease, Renewal, TICK, TestClock,
 };
@@ -2362,7 +2363,9 @@ const RAIL_STATE: &str = "/internal/v1/rail_state";
 const SEND: &str = "sendrawtransaction";
 const PAUSED: &str =
     "the rail is paused (operator), nothing goes out; after the resume run the same command again";
-const REMOVED: &str = "its destination was removed, nothing goes out; only a cancel closes this withdrawal unpaid, and nothing makes that cancel yet";
+const REMOVED: &str = "its destination was removed, nothing goes out; only a cancel closes this withdrawal unpaid, and nothing makes that cancel yet: until then all the coins its attempt spends stay locked, not only its amount; adding the wallet again makes it payable once the wallet is active";
+const DONE: &str =
+    "run nothing again: the custody service completes the withdrawal once this payment is final";
 
 /// One withdrawal of a pilot journal, for sessions that wait at the gate before the broadcast. From
 /// each `prepared` answered, the verified run reads as if the backup had stopped at record 1, until
@@ -2474,6 +2477,22 @@ impl Waiting {
         assert_eq!(attempt["broadcasts"], json!([]));
         assert_eq!(*ended, Ended::Refused(text));
     }
+
+    /// The session recorded an attempt the node had: its `results` and its `sent`, with a text that
+    /// goes on with `why`; the node was handed nothing.
+    async fn noted(&self, ended: &Ended, results: &Value, why: &str) {
+        let (attempt, handed) = self.handed().await;
+        let (id, txid) = (self.send.id, &self.send.txid);
+        let text = format!("withdrawal {id}: attempt 1 is on the network: look up {txid}; {why}");
+        assert_eq!(handed, 0, "the node was handed the bytes: {ended:?}");
+        assert_eq!(ended.to_string(), text);
+        let broadcasts = attempt["broadcasts"].as_array().expect("results");
+        let got: Vec<&Value> = broadcasts.iter().map(|b| &b["result"]).collect();
+        assert_eq!(
+            (json!(got), &attempt["sent"]),
+            (results.clone(), &json!(true))
+        );
+    }
 }
 
 /// The rail is paused after the device signed and `prepared` is journaled, while its backup lags.
@@ -2539,6 +2558,146 @@ async fn a_removed_destination_in_resume() {
     waiting.kept(&ended, false, REMOVED).await;
     let again = waiting.run(async {}, async {}).await;
     waiting.kept(&again, false, REMOVED).await;
+}
+
+/// The bytes reached the node with no record of it, then the owner removed the wallet: the same
+/// command records them and hands over nothing. First the node does not say where they stand; then
+/// a pause that lands after the read makes the writer refuse the record.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_payment_the_node_has_is_recorded_after_its_wallet_was_removed() {
+    let waiting = Waiting::new(UnsentNamedElsewhere).await;
+    let (world, id, txid) = (&waiting.world, waiting.send.id, &waiting.send.txid);
+    world.chain.send_raw(&waiting.send.tx);
+    world.remove(&waiting.send.to).await;
+    waiting.node.drop_unanswered("gettransaction");
+    let silent = waiting.run(async {}, async {}).await;
+    let text = format!(
+        "withdrawal {id}: attempt 1 may be on the network: look up {txid}; the node did not say, and this session handed it nothing; run the same command again once it answers"
+    );
+    assert_eq!(silent, Ended::Refused(text));
+    waiting.node.forward("gettransaction");
+
+    world.pause().await;
+    let unseen = Arc::new(AtomicBool::new(true));
+    let hidden = Arc::clone(&unseen);
+    waiting.rewriter.rewrite(RAIL_STATE, move |body| {
+        if hidden.load(Ordering::SeqCst) {
+            body["paused"] = json!([]);
+        }
+    });
+    let late = waiting.run(async {}, async {}).await;
+    let text = format!(
+        "withdrawal {id}: attempt 1's bytes are on the network, not recorded: look up {txid}; broadcast: the exchange answered 409 refused: a broadcast on a paused rail before one was broadcast"
+    );
+    assert_eq!(late, Ended::Refused(text));
+
+    unseen.store(false, Ordering::SeqCst);
+    world.resume().await;
+    let ended = waiting.run(async {}, async {}).await;
+    let why = format!(
+        "it is recorded as broadcast and sent, and this session handed the node nothing; its destination is no active owner wallet now, and nothing here takes the payment back; {DONE}"
+    );
+    waiting.noted(&ended, &json!(["broadcast"]), &why).await;
+}
+
+/// On a paused rail the writer takes no first `broadcast` record, and takes a `sent`.
+const SENT_ALONE: &str = "it is recorded as sent, and this session handed the node nothing; the rail is paused, so the exchange takes no broadcast record of it";
+
+/// The same on a rail paused before the command, once the payment is final.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_payment_the_node_has_is_recorded_as_sent_on_a_paused_rail() {
+    let waiting = Waiting::new(UnsentNamedElsewhere).await;
+    waiting.world.chain.send_raw(&waiting.send.tx);
+    waiting.world.chain.mine(6);
+    waiting.world.pause().await;
+    let ended = waiting.run(async {}, async {}).await;
+    let why = format!("{SENT_ALONE}; {DONE}");
+    waiting.noted(&ended, &json!([]), &why).await;
+}
+
+/// The same when the removal or the pause lands while the session waits at its gate.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_payment_the_node_has_is_recorded_after_the_gate_wait() {
+    for removed in [true, false] {
+        let waiting = Waiting::new(UnsentNamedElsewhere).await;
+        let world = &waiting.world;
+        world.chain.send_raw(&waiting.send.tx);
+        let change = async {
+            if removed {
+                world.remove(&waiting.send.to).await;
+            } else {
+                world.pause().await;
+            }
+        };
+        let ended = waiting.run(change, async {}).await;
+        let (results, why) = if removed {
+            let gone = "it is recorded as broadcast and sent, and this session handed the node nothing; its destination is no active owner wallet now, and nothing here takes the payment back";
+            (json!(["broadcast"]), format!("{gone}; {DONE}"))
+        } else {
+            (json!([]), format!("{SENT_ALONE}; {DONE}"))
+        };
+        waiting.noted(&ended, &results, &why).await;
+    }
+}
+
+/// Both operators close the rail while it is paused: after the resume the same command pays, as
+/// the text of the pause says.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closing_rail_still_sends_a_prepared_payment() {
+    let waiting = Waiting::new(UnsentNamedElsewhere).await;
+    let stops = async {
+        waiting.world.pause().await;
+        waiting.world.close().await;
+    };
+    let ended = waiting.run(stops, async {}).await;
+    waiting.kept(&ended, false, PAUSED).await;
+    waiting.world.resume().await;
+    let done = waiting.run(async {}, async {}).await;
+    let (attempt, txid) = (1, waiting.send.txid.clone());
+    assert_eq!(done, Ended::Broadcast { attempt, txid });
+    let (journaled, handed) = waiting.handed().await;
+    assert_eq!(journaled["broadcasts"][0]["result"], "broadcast");
+    assert_eq!(handed, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closing_rail_starts_no_request() {
+    let waiting = Waiting::new(Requested).await;
+    waiting.world.close().await;
+    let ended = waiting.run(async {}, async {}).await;
+    let id = waiting.send.id;
+    let text = format!(
+        "{RAIL} is paused () or closing (true): this session authorized, signed and posted nothing; withdrawal {id} is as the journal has it"
+    );
+    assert_eq!(ended, Ended::Refused(text));
+}
+
+/// The exchange's lease answers name a length just under what the service wants left before a
+/// broadcast, then that length. The clock stands, so all of it is left.
+#[tokio::test(flavor = "multi_thread")]
+async fn too_little_lease_left_sends_nothing() {
+    let waiting = Waiting::new(UnsentNamedElsewhere).await;
+    let gate = Arc::clone(&waiting.gate);
+    let backed_up = move |_: &mut Value| gate.store(3, Ordering::SeqCst);
+    waiting.rewriter.rewrite(PREPARED_PATH, backed_up);
+    let need = usize::try_from(RPC_BOUND.as_millis()).expect("in range");
+    let length = Arc::new(AtomicUsize::new(need - 1));
+    let left = Arc::clone(&length);
+    waiting.rewriter.rewrite(LEASE_PATH, move |answer| {
+        answer["lease_ms"] = json!(left.load(Ordering::SeqCst));
+    });
+    let short = waiting.run(async {}, async {}).await;
+    assert_eq!(waiting.handed().await.1, 0, "{short:?}");
+    let id = waiting.send.id;
+    let text = format!(
+        "withdrawal {id}: attempt 1 is not handed to the node by this session: under 10 s of the lease are left; run the same command again"
+    );
+    assert_eq!(short, Ended::Refused(text));
+    length.store(need, Ordering::SeqCst);
+    let done = waiting.run(async {}, async {}).await;
+    let (attempt, txid) = (1, waiting.send.txid.clone());
+    assert_eq!(done, Ended::Broadcast { attempt, txid });
+    assert_eq!(waiting.handed().await.1, 1);
 }
 
 /// The exchange's answer about the owner's wallets is changed on its way, once the backup has caught
