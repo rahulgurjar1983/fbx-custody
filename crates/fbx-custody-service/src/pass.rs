@@ -342,6 +342,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
                 flying: Vec::new(),
                 pages: Vec::new(),
                 pending: Vec::new(),
+                backup: None,
                 policy: PhantomData::<P>,
             };
             let report = run.run().await;
@@ -765,6 +766,7 @@ struct Run<'a, C, B, P> {
     flying: Vec<(u64, u32, u64)>,
     pages: Vec<Page>,
     pending: Vec<Pending>,
+    backup: Option<Verdict>,
     policy: PhantomData<P>,
 }
 
@@ -940,7 +942,16 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
             end,
             pages: self.pages,
             pending: self.pending,
-            backup: None,
+            backup: self.backup,
+        }
+    }
+
+    /// Keeps the worst of what the gate answered in this pass.
+    fn asked(&mut self, verdict: Verdict) {
+        let better = verdict == Verdict::Inside
+            || self.backup == Some(Verdict::NoVerifiedRun) && verdict == Verdict::Outside;
+        if self.backup.is_none() || !better {
+            self.backup = Some(verdict);
         }
     }
 
@@ -1262,11 +1273,14 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         if cursor.as_ref() == Some(&next) {
             return Ok(());
         }
-        match self
+        let checked = self
             .gate
             .check_all(self.exchange, &learned, self.lease.bound())
-            .await
-        {
+            .await;
+        if let Ok(verdict) = &checked {
+            self.asked(verdict.clone());
+        }
+        match checked {
             Ok(Verdict::Inside) => {}
             Ok(Verdict::Outside | Verdict::NoVerifiedRun) => return Ok(()),
             Ok(Verdict::NewGeneration) => return Err(End::NewGeneration),
@@ -3230,11 +3244,14 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
                 ),
             ));
         };
-        let gated = match self
+        let gated = self
             .gate
             .gated(self.exchange, &prepared, self.lease.bound())
-            .await
-        {
+            .await;
+        if let Ok(gated) = &gated {
+            self.asked(gated.as_ref().err().cloned().unwrap_or(Verdict::Inside));
+        }
+        let gated = match gated {
             Ok(Ok(gated)) => gated,
             Ok(Err(Verdict::Inside | Verdict::Outside | Verdict::NoVerifiedRun)) => {
                 return Ok(None);

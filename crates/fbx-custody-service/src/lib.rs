@@ -2580,6 +2580,8 @@ struct LeaseState {
     epoch: u64,
     #[cfg(all(feature = "test-util", debug_assertions))]
     history: Vec<Option<Held>>,
+    #[cfg(all(feature = "test-util", debug_assertions))]
+    locks: u64,
 }
 
 impl LeaseState {
@@ -2634,6 +2636,7 @@ impl<C: Clock> Lease<C> {
         #[cfg(all(feature = "test-util", debug_assertions))]
         let state = {
             let mut state = state;
+            state.locks = state.locks.saturating_add(1);
             if state.history.last() != Some(&state.held) {
                 let held = state.held;
                 state.history.push(held);
@@ -2771,9 +2774,13 @@ impl<C: Clock> Lease<C> {
 
     /// Ends `epoch` if it is still this lease's, and says whether it did. A later epoch, or
     /// another lease's, stays as it is.
-    pub fn drop_epoch(&self, _epoch: &Epoch) -> bool {
-        self.state().drop_now();
-        true
+    pub fn drop_epoch(&self, epoch: &Epoch) -> bool {
+        let mut state = self.state();
+        let current = state.in_epoch(epoch).is_some();
+        if current {
+            state.drop_now();
+        }
+        current
     }
 
     /// Sends `POST lease {holder}` and keeps the answer only if it arrived before
@@ -2888,6 +2895,31 @@ impl<C: Clock> Lease<C> {
         exchange: &Exchange,
         epoch: &Epoch,
     ) -> Result<Held, NotHeld> {
+        self.renew_if(exchange, epoch, None).await
+    }
+
+    /// As [`Lease::renew_epoch`], only while the deadline of `progress` has not passed. It is
+    /// checked before a request is sent, and again under the one taking of the lock that
+    /// publishes, against the clock's time read there; once it has passed, the epoch ends.
+    ///
+    /// # Errors
+    /// Why the epoch has ended.
+    pub async fn renew_while(
+        &mut self,
+        exchange: &Exchange,
+        epoch: &Epoch,
+        progress: &Progress<C>,
+    ) -> Result<Held, NotHeld> {
+        self.renew_if(exchange, epoch, Some(progress)).await
+    }
+
+    async fn renew_if(
+        &mut self,
+        exchange: &Exchange,
+        epoch: &Epoch,
+        progress: Option<&Progress<C>>,
+    ) -> Result<Held, NotHeld> {
+        let stalled = |now| progress.is_some_and(|progress| progress.passed(now));
         let (t0, bound) = {
             let mut state = self.state();
             let now = self.clock.now();
@@ -2896,6 +2928,10 @@ impl<C: Clock> Lease<C> {
                 state.drop_now();
                 return Err(NotHeld::Over);
             }
+            if stalled(now) {
+                state.drop_now();
+                return Err(NotHeld::NoProgress);
+            }
             (now, held.deadline.saturating_sub(now))
         };
         let answer = exchange.lease(self.holder, bound).await;
@@ -2903,6 +2939,7 @@ impl<C: Clock> Lease<C> {
         let now = self.clock.now();
         let held = state.in_epoch(epoch).ok_or(NotHeld::Superseded)?;
         let renewed = match answer {
+            _ if stalled(now) => Err(NotHeld::NoProgress),
             Ok(answer) => {
                 let length = Duration::from_millis(answer.lease_ms);
                 let deadline = t0.saturating_add(length);
@@ -2925,21 +2962,6 @@ impl<C: Clock> Lease<C> {
             Err(_) => state.drop_now(),
         }
         renewed
-    }
-
-    /// As [`Lease::renew_epoch`], only while the deadline of `progress` has not passed. It is
-    /// checked before a request is sent, and again under the one taking of the lock that
-    /// publishes, against the clock's time read there; once it has passed, the epoch ends.
-    ///
-    /// # Errors
-    /// Why the epoch has ended.
-    pub async fn renew_while(
-        &mut self,
-        exchange: &Exchange,
-        epoch: &Epoch,
-        _progress: &Progress<C>,
-    ) -> Result<Held, NotHeld> {
-        self.renew_epoch(exchange, epoch).await
     }
 }
 
