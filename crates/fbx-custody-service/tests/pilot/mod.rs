@@ -1139,6 +1139,14 @@ impl PilotWorld {
         assert_eq!(status, 200, "the removal: {answer}");
     }
 
+    /// Both operators' closing of the rail, journaled: nothing lifts it.
+    pub async fn close(&self) {
+        let body = json!({"nonce": nonce(), "rail": RAIL});
+        let body = self.ambiguous.fixture.signed("rail_closing", None, body);
+        let (status, answer) = self.operate("rail_closing", &body).await;
+        assert_eq!(status, 200, "the closing: {answer}");
+    }
+
     /// Both operators' resume of the rail, journaled once the exchange has audited its archive.
     pub async fn resume(&self) {
         let body = json!({"nonce": nonce(), "rail": RAIL});
