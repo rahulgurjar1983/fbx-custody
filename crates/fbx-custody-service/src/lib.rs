@@ -2323,7 +2323,7 @@ const REMOVED: &str = "was removed, nothing goes out; only a cancel closes this 
 impl RailState {
     /// What stops a first broadcast that pays `to`: any pause, and a destination that is not an
     /// `active` owner wallet. The writer keeps one spelling of an address, so it is compared letter
-    /// for letter, as the writer does. With `None` for `to`, only a pause stops it.
+    /// for letter, as the writer does. `None` for `to` is a test journal, which has no wallets.
     #[must_use]
     pub fn stops(&self, to: Option<&Address>) -> Option<Stop> {
         let state = |to: &Address| self.wallets.iter().find(|(a, _)| a == to.as_str());
