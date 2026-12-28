@@ -2418,8 +2418,9 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
             .enumerate()
             .any(|(i, (_, _, a, _))| open[i + 1..].iter().any(|(_, _, b, _)| apart(a, b)));
         let (_, attempt, signed, status) = newest;
+        let alive = !matches!(status, Status::Final { .. } | Status::Dead { .. });
         let ends_all = attempt.kind == AttemptKind::Cancel
-            && !matches!(status, Status::Final { .. } | Status::Dead { .. })
+            && alive
             && !open.iter().any(|(_, _, other, _)| apart(signed, other));
         if split && !ends_all && !withdrawal.may_prepare {
             self.page(
@@ -2438,8 +2439,36 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         if split {
             self.gives_up(withdrawal.id, APART, attempt.attempt);
         }
+        self.act(withdrawal, mine, open.last().copied(), live).await
+    }
+
+    /// The after-prepared table for the withdrawal's newest attempt, then giving up or patience. When the newest can confirm no more, for `left`, the newest that is live, as for any
+    /// single one, but with no `sent`: 1c takes that for the newest only.
+    async fn act(
+        &mut self,
+        withdrawal: &Withdrawal,
+        mine: &[&(u64, &JournaledAttempt, Signed, Status)],
+        left: Option<&(u64, &JournaledAttempt, Signed, Status)>,
+        live: &mut Vec<Outpoint>,
+    ) -> Result<(), End> {
+        let Some((_, newest, signed, status)) = mine.last().copied() else {
+            return Ok(());
+        };
+        let alive = left.is_some_and(|(_, a, _, _)| a.attempt == newest.attempt);
+        if !alive {
+            self.settle(withdrawal.id, newest, signed, status.clone(), false)
+                .await?;
+        }
+        let Some(acting) = left else {
+            return Ok(());
+        };
+        if !alive && !withdrawal.may_prepare && newest.newest() != Some(Recorded::Refused) {
+            self.broadcast(newest, false).await?;
+        }
+        let (_, attempt, signed, status) = acting;
         let sending = withdrawal.state == WithdrawalState::Sending;
-        self.settle(withdrawal.id, attempt, signed, status.clone(), sending)
+        let sent = alive && (attempt.kind != AttemptKind::Cancel || sending);
+        self.settle(withdrawal.id, attempt, signed, status.clone(), sent)
             .await?;
         if self.leaves(withdrawal.id) {
             return Ok(());
@@ -2460,7 +2489,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
             .await?;
             return Ok(());
         }
-        self.patience(withdrawal, mine, newest, live).await
+        self.patience(withdrawal, mine, acting, live).await
     }
 
     /// The page that withdrawal `id` is given up for `why` by cancel `n`.
@@ -2468,7 +2497,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         self.page_at_tip(id, "give_up", format!("{why}; cancel attempt {n}"));
     }
 
-    /// Patience (6d): the newest send or bump unconfirmed for [`PATIENCE_BLOCKS`] blocks since a
+    /// Patience (6d): the newest live send or bump unconfirmed for [`PATIENCE_BLOCKS`] blocks since a
     /// pass first found it so, a height kept in memory only, is bumped over the same coins once
     /// 1c takes a next attempt.
     async fn patience(
@@ -2500,7 +2529,8 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         if tip.saturating_sub(since) < PATIENCE_BLOCKS || !withdrawal.may_prepare {
             return Ok(());
         }
-        let Some(next) = attempt.attempt.checked_add(1) else {
+        let last = mine.iter().map(|(_, a, _, _)| a.attempt).max();
+        let Some(next) = last.and_then(|n| n.checked_add(1)) else {
             return Err(self.refuse(
                 "exchange",
                 format!("withdrawal {}: too many attempts", withdrawal.id),
@@ -3413,9 +3443,8 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         attempt: &JournaledAttempt,
         signed: &Signed,
         status: Status,
-        sending: bool,
+        sent: bool,
     ) -> Result<(), End> {
-        let sent = attempt.kind != AttemptKind::Cancel || sending;
         match status {
             Status::Final { .. } if attempt.kind == AttemptKind::Cancel => Ok(()),
             Status::Final { .. } => self.complete(id, attempt, signed, &status).await,
