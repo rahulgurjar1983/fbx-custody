@@ -428,11 +428,19 @@ the rail is paused; at the next tip after the resume they go once more and are r
 in memory only: a restart in that window costs at most one more send of the same bytes, and only if
 the rail is resumed at that same tip.
 
-The destination half is not built in the service: a removed destination still gets its payment. Spec 6
-slice 3b-5e builds it for a first broadcast, slice 6 for a repeat. The manual adapter has it since
-slice 3b-5d. A removed wallet stays in `wallets` as `removed`, so being listed is not enough: the
-destination must be there as `active`, letter for letter, since the writer keeps one spelling. A test
-journal has no wallets and asks for none.
+The destination half is built for a first broadcast: in the manual adapter by spec 6 slice 3b-5d, in
+the service by slice 3b-5e. Slice 6 owes it for a repeat. A removed wallet stays in `wallets` as
+`removed`, so being listed is not enough: the address the bytes pay must be there as `active`, letter
+for letter, since the writer keeps one spelling. The bytes stay, one page a tip names the withdrawal,
+and the pass goes on. Bytes that the node has by another way still get their `sent` and completion.
+
+A test journal has no owner wallets, so there an empty `wallets` stops nothing. The service takes a
+journal for a test one only when two answers of the pass agree: no withdrawal in `watch` has the field
+`authorizations`, and `wallets` is empty. A pilot journal gives neither. The writer names
+`authorizations`, if only as `[]`, on every withdrawal of a pilot journal and of no other. And it takes
+a user's withdrawal request only to an `active` owner wallet, which no later record deletes. So if one
+of the two answers is wrong or cut short, the other still stops the payment. An answer with no `wallets`
+field, or with an unknown state, ends the pass on either journal.
 
 **After `withdrawal_prepared` is inside the verified run**, each pass runs `status` on the attempt
 and acts by the journal's newest result for it. Two uncertainties are kept apart. *Did the node take
@@ -492,7 +500,8 @@ after `refused`: never after none or `unknown`.
 
 ### e. The safety cancel
 
-Not built (slice 6). Where a removed destination stops a first broadcast, the hold stays: nothing
+Not built (slice 6). Where a removed destination stops a first broadcast, the hold stays, and so do
+the attempt's whole coins (custody issue 117): nothing
 makes the cancel below yet.
 
 On a mainnet journal, a withdrawal whose destination `rail_state` shows `removed` and which has a
