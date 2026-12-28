@@ -175,7 +175,7 @@ fn end(ended: &Ended) -> ExitCode {
     eprintln!("fbx-custody-manual: {ended}");
     match ended {
         Ended::Refused(_) => ExitCode::from(EXIT_REFUSED),
-        Ended::Broadcast { .. } => ExitCode::SUCCESS,
+        Ended::Broadcast { .. } | Ended::Recorded(_) => ExitCode::SUCCESS,
         Ended::LeaseLost(_) | Ended::NewGeneration => ExitCode::from(EXIT_ENDED),
     }
 }
