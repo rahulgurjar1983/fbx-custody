@@ -35,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [none, stand-in]
+        variant: [repeat, stand-in, stand-in-c, stand-in-e, stand-in-f, ends-at-next-renewal-c, ends-at-next-renewal-e, ends-at-next-renewal-f, never-renews, shared-runtime, shared-client, no-guard, guard-tells-only, ends-at-next-renewal, renewal-not-cut, begin-once, deaf-to-a-drop, stale-held, spins-when-over, says-a-line, partial-round-counts, any-progress, ends-anothers-epoch, standby-is-an-end, no-last-round]
     env:
       UV_VERSION: 0.13.5
       UV_SHA256: f68d291c75783122dad58ab77def0e13f3233f358731db5d6d7e8715603b928f
@@ -72,6 +72,7 @@ jobs:
         run: |
           case "${{ matrix.variant }}" in
             stand-in) git checkout ba6d753f3dc599f2594ba2965484dc4df5c8da9e -- crates/fbx-custody-service/src ;;
+            stand-in-*) git checkout ba6d753f3dc599f2594ba2965484dc4df5c8da9e -- crates/fbx-custody-service/src; python3 check/mutate.py "${{ matrix.variant }}" ;;
             repeat) ;;
             *) python3 check/mutate.py "${{ matrix.variant }}" ;;
           esac

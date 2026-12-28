@@ -52,6 +52,14 @@ MUTANTS = {
 }
 MUTANTS["any-progress"] = [(LIB, "|on| !on.is_on(self) || on.passed(now)", "|on| on.passed(now)")]
 
+MUTANTS["never-renews"] = [(SUP, "            why = renewals => Why::Lost(why),\n", "            why = async { if false { renewals.await } else { std::future::pending().await } } => Why::Lost(why),\n")]
+SERVICE = "../tests/service.rs"
+CASES = {"c": ["b: the monitor stops"], "e": ["b: the monitor stops", "c: and a renewal is on its way"], "f": ["b: the monitor stops", "c: and a renewal is on its way", "e: and its output is blocked"]}
+for case, before in CASES.items():
+    only = [(SERVICE, f'        "{name}",\n', "") for name in before]
+    MUTANTS[f"stand-in-{case}"] = only
+    MUTANTS[f"ends-at-next-renewal-{case}"] = MUTANTS["ends-at-next-renewal"] + only
+
 for name, old, new in MUTANTS[sys.argv[1]]:
     path = SRC / name
     text = path.read_text()

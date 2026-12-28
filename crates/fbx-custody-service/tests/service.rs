@@ -1730,6 +1730,12 @@ fn deadlines<C: Clock>(lease: &Lease<C>) -> Vec<u64> {
     lease.history().iter().map(deadline).collect()
 }
 
+/// The deadlines of one epoch taken at 0 s and renewed every 10 s up to `last`, then ended.
+fn renewed_to(last: u64) -> Vec<u64> {
+    let held = (30..=last).step_by(10);
+    [0].into_iter().chain(held).chain([0]).collect()
+}
+
 /// A supervisor of `lease` for a monitor over [`RAIL`], and its reader.
 fn supervised<C: Clock + Clone + 'static>(
     client: &Exchange,
@@ -1838,9 +1844,7 @@ async fn a_blocked_device_cannot_keep_a_dead_monitor_alive() {
         let (mut own, client) = (Lease::new(on.holder, on.clock.clone()), on.client.clone());
         let next = on.passed(own.take(&client)).await;
         next.expect("the next request the exchange saw is the test's own");
-        let last = if on_its_way { 490 } else { 500 };
-        let read: Vec<u64> = (30..=last).step_by(10).collect();
-        let read = [&[0], &read[..], &[0]].concat();
+        let read = renewed_to(if on_its_way { 490 } else { 500 });
         assert_eq!(deadlines(&on.lease), read, "{case}: every deadline");
         assert!(!reader.handle().holds(&epoch), "{case}: a handle's epoch");
         drop(unblock);
@@ -1889,8 +1893,7 @@ async fn a_blocked_runtime_cannot_keep_a_dead_monitor_alive() {
     assert_eq!(clock.now(), START_BOUND, "d: at the deadline");
     let ended = over(&mut reader).await;
     assert_eq!(ended.why, Why::Lost(NotHeld::NoProgress), "d");
-    let read: Vec<u64> = (30..=240).step_by(10).collect();
-    assert_eq!(deadlines(&lease), [&[0], &read[..], &[0]].concat(), "d");
+    assert_eq!(deadlines(&lease), renewed_to(240), "d: every deadline");
     drop(unblock);
     monitor.join().expect("the monitor");
 }
