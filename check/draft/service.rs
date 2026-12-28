@@ -2111,8 +2111,10 @@ async fn a_standby_keeps_its_whole_start_bound() {
         on.clock.advance(TICK.saturating_add(A_NANOSECOND));
         monitor.passes(&pass_from(on.clock.now(), None));
     }
+    let (answer, back) = on.answer().await;
     on.rewriter.answer_as_is();
-    on.taken(&mut reader).await;
+    back.send(answer).expect("the answer goes on");
+    held(&mut reader).await;
     let now = on.clock.now();
     assert!(now > START_BOUND, "control: it waited longer than that");
     assert_eq!(monitor.deadline(), now.saturating_add(START_BOUND));
