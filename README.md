@@ -305,14 +305,26 @@ older checks. A keyless service has no `Lease::renew`.
 
 ## The lease's supervisor has a thread of its own (spec 6 slice S6a part 3b-4)
 
-`Supervisor::start` takes and renews the lease for one run, on one thread with a runtime and exchange
+`Supervisor::start` takes and renews the lease, on one thread with a runtime and exchange
 connections nothing else uses. It renews only while the monitor completes rounds. It ends the epoch
 at their deadline, when its thread panics and when it is dropped, and tells a `Reader` why, never
-holding an ended epoch out as held. It prints nothing. Once over it does not start again by itself:
-that is part 3b-4b. No binary uses it yet.
+holding an ended epoch out as held. It prints nothing itself, but Rust's default panic hook does: if
+standard error is blocked then, the epoch ends only by lapsing (part 3b-4c). No binary uses it yet.
 
 - Verify: `eval "$(check/exchange.sh)"`, then `cargo test -p fbx-custody-service --locked --test
   service -- a_blocked a_dead_supervisor a_supervisor a_standby another_leases`: `PASS`; then
+  `check/exchange.sh stop`.
+
+## The supervisor starts again by itself (spec 6 slice S6a part 3b-4b)
+
+It asks for the lease, the first time too, only once the monitor has reported a pass: one that
+started after the last end and a pause. After an exchange failure the pause is short and grows from
+5 s to 60 s; after the monitor's own failure it is 40 s, so that a healthy standby gets the lease
+first. `Reader::runs` counts each start and end and keeps the last reason. A lease that another part
+of the process holds, a dropped supervisor or a dead thread stops it for good.
+
+- Verify: `eval "$(check/exchange.sh)"`, then `cargo test -p fbx-custody-service --locked --test
+  service -- an_exchange_restart a_dead_monitor a_pause a_sick_instance a_suspension`: `PASS`; then
   `check/exchange.sh stop`.
 
 ## The token's own decode (spec 6 slice S5c part 2e-2b)
