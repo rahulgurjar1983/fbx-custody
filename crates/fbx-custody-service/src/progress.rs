@@ -1,25 +1,46 @@
-//! What the monitor must keep doing for the lease to be renewed (spec 6 slice S6a part 3b-2a).
+//! What the monitor must keep doing for the lease to be renewed (spec 6 slice S6a part 3b).
 //!
 //! [`Lease::renew_while`] reads the deadline here as it publishes. Nothing here watches the clock
 //! by itself, and nothing can while the whole machine is suspended; the clock counts that time, so
 //! the first reading after it finds a deadline that passed meanwhile.
+//!
+//! Nothing here says that anything may be signed: each act still asks the gate for its own record.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use crate::pass::{End, Reconciliation, Report, Step};
-use crate::{Clock, FIRST_CALL_BOUND, Lease, NotHeld, Refused, Verdict};
+use crate::pass::{End, RECONCILE_BOUND, RECONCILE_EVERY, Reconciliation, Report, Step};
+use crate::{Clock, FIRST_CALL_BOUND, Lease, NotHeld, Refused, TICK, Verdict};
 
-/// The longest one call of the monitor's pass, over all of its rails, is assumed to take.
+/// The longest one call of the pass, over all its rails, is assumed to take: one custody lease, the
+/// most any single call in it may. Nothing holds a pass to it before spec 6 slice 3b-4.
 pub const PASS_BOUND: Duration = FIRST_CALL_BOUND;
 
-/// How long the first complete round may take, the wait for the lease included.
-pub const START_BOUND: Duration = Duration::from_mins(2);
+/// The longest between the starts of two reconciliations: one look at the clock comes just too
+/// early, then a tick and a pass go by before the next.
+const RECONCILE_GAP: Duration = RECONCILE_EVERY
+    .saturating_add(TICK)
+    .saturating_add(PASS_BOUND);
 
-/// How long after a complete round the next one is due: two reconciliations a minute apart and
-/// one 30 s lease, so one reconciliation that a moving tip skips does not end the epoch.
-pub const PROGRESS_BOUND: Duration = Duration::from_secs(150);
+/// From the start of a skipped reconciliation to the next one's end, and a tick to spare.
+const AFTER_A_SKIP: Duration = RECONCILE_GAP
+    .saturating_add(RECONCILE_BOUND)
+    .saturating_add(TICK);
+
+/// How long the first complete round may take, one skipped reconciliation included: another
+/// holder's lease, a tick to the next try, an answer as late as a lease, then a tick and a pass.
+pub const START_BOUND: Duration = FIRST_CALL_BOUND
+    .saturating_mul(2)
+    .saturating_add(TICK.saturating_mul(2))
+    .saturating_add(PASS_BOUND)
+    .saturating_add(AFTER_A_SKIP);
+
+/// How long after the oldest start in a complete round the next is due, one skipped reconciliation
+/// included: that round's pass, and the gap to the reconciliation that is skipped.
+pub const PROGRESS_BOUND: Duration = PASS_BOUND
+    .saturating_add(RECONCILE_GAP)
+    .saturating_add(AFTER_A_SKIP);
 
 /// One check a round expects.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -30,14 +51,16 @@ pub enum Check {
     Reconciliation(String),
 }
 
-/// What the monitor's passes found of the backup.
+/// What each rail's last pass found of the backup, the worst of them: the worse, the greater.
+///
+/// Every one but [`Backup::Inside`] closes signing, and that one does not open it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Backup {
-    /// Every record asked about was inside the verified run.
+    /// Every record the passes asked about was inside the verified run then.
     Inside,
     /// A record was not inside it yet.
     Behind,
-    /// No pass asked.
+    /// A rail's last pass did not ask, was cut short or is still to come, or the run is over.
     Unknown,
     /// The verified run is of a new generation.
     NewGeneration,
@@ -45,38 +68,46 @@ pub enum Backup {
     Missing,
 }
 
-/// Where a monitor's rounds stand, all of it read under one lock.
+/// Where a monitor's run stands, all of it read under one lock.
+///
+/// One that names nothing wrong is not permission to sign: it is as old as the last reports, and
+/// takes no more of them once the deadline has passed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     /// When the next complete round is due, on the lease's clock.
     pub deadline: Duration,
     /// Each check the round in hand still misses, with how it last ended if that was incomplete.
     pub missing: BTreeMap<Check, Option<End>>,
-    /// The reason of each standing refusal, by rail and step.
+    /// The reason of each standing refusal, until a complete pass of the rail is without it.
     pub refused: BTreeMap<(String, Step), String>,
     /// What the passes found of the backup.
     pub backup: Backup,
-    /// Each asset's last difference that is not zero.
+    /// Each asset's difference that is not zero, until a reconciliation answers another.
     pub differences: BTreeMap<String, i128>,
 }
 
-/// The round in hand, and what the ones before it gave.
+/// The round in hand, and what the run's reports so far say.
 #[derive(Debug, Default)]
 struct Round {
+    /// When the run began; `None` for the first, which has none before it.
+    began: Option<Duration>,
     deadline: Duration,
-    done: BTreeMap<Check, (Duration, Option<Verdict>)>,
-    backup: Option<Verdict>,
+    done: BTreeMap<Check, Duration>,
+    ended: BTreeMap<Check, End>,
+    refused: BTreeMap<(String, Step), String>,
+    backup: BTreeMap<Check, Backup>,
+    differences: BTreeMap<String, i128>,
 }
 
 /// The rounds of one monitor, and the deadline they move. A clone shares them.
 ///
 /// The checks are fixed when it is made: one pass per configured rail, and the reconciliation of
 /// each of their assets. A round is complete once every check is, in any order; a check that then
-/// fails leaves it. Only a complete round moves the deadline, to [`PROGRESS_BOUND`] after its
-/// oldest check was reported, and once the deadline has passed nothing does.
+/// fails leaves it. Only a complete round moves the deadline, to [`PROGRESS_BOUND`] after the
+/// oldest start of its checks, and once the deadline has passed only [`Progress::begin`] does.
 #[derive(Debug, Clone)]
 pub struct Progress<C> {
-    clock: C,
+    lease: Lease<C>,
     expected: Arc<BTreeSet<Check>>,
     /// Taken after the lease's lock, never before it, and held for no call but the clock's.
     round: Arc<Mutex<Round>>,
@@ -96,7 +127,7 @@ impl<C: Clock + Clone> Progress<C> {
         let passes = rails.iter().cloned().map(Check::Rail);
         let reconciliations = rails.iter().map(asset).map(Check::Reconciliation);
         Ok(Self {
-            clock: lease.clock.clone(),
+            lease: lease.clone(),
             expected: Arc::new(passes.chain(reconciliations).collect()),
             round: Arc::new(Mutex::new(Round {
                 deadline: lease.now().saturating_add(START_BOUND),
@@ -107,41 +138,51 @@ impl<C: Clock + Clone> Progress<C> {
 }
 
 impl<C: Clock> Progress<C> {
-    /// Begins a new run: an empty round, due within [`START_BOUND`] from now.
+    /// Begins a new run for an epoch still to be taken: an empty round, due within
+    /// [`START_BOUND`] from now.
+    ///
+    /// No epoch is held then, read under the lease's lock, so no renewal of an old one is ever
+    /// published under the new deadline. A check that started at this reading or before is
+    /// ignored: at an equal one it may be the old run's, and to leave it out costs one check.
     ///
     /// # Errors
-    /// The lease is held.
+    /// [`NotHeld::AlreadyHeld`]: the lease is still held. The run before stays as it is.
     pub fn begin(&self) -> Result<(), NotHeld> {
-        *self.round() = Round {
-            deadline: self.clock.now().saturating_add(START_BOUND),
-            ..Round::default()
-        };
-        Ok(())
-    }
-
-    /// Where the rounds stand.
-    pub fn snapshot(&self) -> Snapshot {
-        let round = self.round();
-        Snapshot {
-            deadline: round.deadline,
-            missing: BTreeMap::new(),
-            refused: BTreeMap::new(),
-            backup: match round.backup {
-                None => Backup::Unknown,
-                Some(Verdict::Inside) => Backup::Inside,
-                Some(Verdict::Outside) => Backup::Behind,
-                Some(Verdict::NewGeneration) => Backup::NewGeneration,
-                Some(Verdict::NoVerifiedRun) => Backup::Missing,
-            },
-            differences: BTreeMap::new(),
-        }
+        self.lease.read(|state, now| {
+            if state.live(now).is_some() {
+                return Err(NotHeld::AlreadyHeld);
+            }
+            *self.round() = Round {
+                began: Some(now),
+                deadline: now.saturating_add(START_BOUND),
+                ..Round::default()
+            };
+            Ok(())
+        })
     }
 
     /// Reports what a pass over the rails did.
     pub fn passes(&self, reports: &[Report]) {
         for report in reports {
-            let check = Check::Rail(report.rail.clone());
-            self.note(check, &report.end, report.backup.as_ref());
+            let rail = &report.rail;
+            let check = Check::Rail(rail.clone());
+            let complete = complete(&report.end, report.backup.as_ref());
+            let backup = match report.backup {
+                Some(Verdict::NoVerifiedRun) => Backup::Missing,
+                Some(Verdict::NewGeneration) => Backup::NewGeneration,
+                Some(Verdict::Outside) => Backup::Behind,
+                Some(Verdict::Inside) if complete => Backup::Inside,
+                Some(Verdict::Inside) | None => Backup::Unknown,
+            };
+            self.note(&check, report.started, &report.end, complete, |round| {
+                if complete {
+                    round.refused.retain(|(refused, _), _| refused != rail);
+                }
+                for (step, why) in &report.standing {
+                    round.refused.insert((rail.clone(), *step), why.clone());
+                }
+                round.backup.insert(check.clone(), backup);
+            });
         }
     }
 
@@ -149,7 +190,13 @@ impl<C: Clock> Progress<C> {
     pub fn reconciled(&self, reconciliations: &[Reconciliation]) {
         for done in reconciliations {
             let check = Check::Reconciliation(done.asset.clone());
-            self.note(check, &done.end, None);
+            let complete = complete(&done.end, None);
+            self.note(&check, done.started, &done.end, complete, |round| {
+                if let Some(difference) = done.difference {
+                    round.differences.insert(done.asset.clone(), difference);
+                    round.differences.retain(|_, difference| *difference != 0);
+                }
+            });
         }
     }
 
@@ -158,16 +205,26 @@ impl<C: Clock> Progress<C> {
         self.round().deadline
     }
 
-    /// What the last complete round found of the backup, which is not progress.
-    ///
-    /// `Outside`: the monitor works and the verified run is behind it. `None`: no pass of the
-    /// round asked, or no round is complete. No value is permission to sign: each act asks the
-    /// gate for its own record.
-    pub fn backup(&self) -> Option<Verdict> {
-        self.round().backup.clone()
+    /// Where the run stands.
+    pub fn snapshot(&self) -> Snapshot {
+        let round = self.round();
+        let missing = |check: &&Check| !round.done.contains_key(*check);
+        let ended = |check: &Check| (check.clone(), round.ended.get(check).cloned());
+        let is_rail = |check: &&Check| matches!(check, Check::Rail(_));
+        let found = |rail: &Check| round.backup.get(rail).copied().unwrap_or(Backup::Unknown);
+        let worst = self.expected.iter().filter(is_rail).map(found).max();
+        let told = worst.filter(|_| self.lease.now() < round.deadline);
+        Snapshot {
+            deadline: round.deadline,
+            missing: self.expected.iter().filter(missing).map(ended).collect(),
+            refused: round.refused.clone(),
+            backup: told.unwrap_or(Backup::Unknown),
+            differences: round.differences.clone(),
+        }
     }
 
-    /// Whether the deadline has passed at `now`. The clock never goes back, so it then stands.
+    /// Whether the deadline has passed at `now`. The clock never goes back, so it then stands
+    /// until a new run begins, which it cannot while an epoch is held.
     pub(crate) fn passed(&self, now: Duration) -> bool {
         now >= self.round().deadline
     }
@@ -176,39 +233,49 @@ impl<C: Clock> Progress<C> {
         self.round.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn note(&self, check: Check, end: &End, backup: Option<&Verdict>) {
+    /// Takes one report of `check`, which started at `started`, unless the deadline has passed or
+    /// the check is not this run's; `keep` then notes what it found, under the same lock.
+    fn note(
+        &self,
+        check: &Check,
+        started: Duration,
+        end: &End,
+        complete: bool,
+        keep: impl FnOnce(&mut Round),
+    ) {
         let mut round = self.round();
-        let now = self.clock.now();
-        if now >= round.deadline || !self.expected.contains(&check) {
+        let now = self.lease.now();
+        let old = round.began.is_some_and(|began| started <= began);
+        if now >= round.deadline || old || !self.expected.contains(check) {
             return;
         }
-        if !complete(end, backup) {
-            round.done.remove(&check);
+        keep(&mut round);
+        if !complete {
+            round.done.remove(check);
+            round.ended.insert(check.clone(), end.clone());
             return;
         }
-        round.done.insert(check, (now, backup.cloned()));
-        if round.done.len() < self.expected.len() {
-            return;
+        round.ended.remove(check);
+        round.done.insert(check.clone(), started.min(now));
+        if round.done.len() == self.expected.len() {
+            let done = std::mem::take(&mut round.done);
+            let oldest = done.into_values().min().unwrap_or(now);
+            round.deadline = oldest.saturating_add(PROGRESS_BOUND);
         }
-        let done = std::mem::take(&mut round.done);
-        let oldest = done.values().map(|(at, _)| *at).min().unwrap_or(now);
-        round.deadline = oldest.saturating_add(PROGRESS_BOUND);
-        let found = |verdict: &Verdict| {
-            done.values()
-                .any(|(_, asked)| asked.as_ref() == Some(verdict))
-        };
-        round.backup = [Verdict::Outside, Verdict::Inside].into_iter().find(found);
     }
 }
 
 /// Whether a check that ended with `end` is complete, the gate having answered `backup` at worst.
 ///
-/// Every step of a clean one ran on its own reads, and what it found wrong it paged. It is still
-/// not complete when there was no verified run at all, so its cursor could not move; one that
-/// found the run only behind did all it may.
+/// No step of a clean one ended it early, though one that was refused, or that waits for the
+/// backup, may have left work undone: the [`Snapshot`] tells it. That is so without a verified run
+/// too: a stopped monitor would record no reorg either, which needs no backup.
 const fn complete(end: &End, backup: Option<&Verdict>) -> bool {
     match end {
-        End::Clean => matches!(backup, None | Some(Verdict::Inside | Verdict::Outside)),
+        End::Clean => matches!(
+            backup,
+            None | Some(Verdict::Inside | Verdict::Outside | Verdict::NoVerifiedRun)
+        ),
         End::NotHolding
         | End::LeaseLost
         | End::NewGeneration

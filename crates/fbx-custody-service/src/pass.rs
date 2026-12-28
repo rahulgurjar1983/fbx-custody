@@ -155,7 +155,7 @@ pub enum Point {
 /// How a rail's pass ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum End {
-    /// Every step ran.
+    /// No step ended it early. A step refused twice the same way paged ([`Report::standing`]).
     Clean,
     /// No lease was held, or the token changed: no fenced call was made from then on.
     NotHolding,
@@ -331,6 +331,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
     async fn passes<P: NewAttempt<C, B>>(&mut self) -> Vec<Report> {
         let mut reports = Vec::with_capacity(self.rails.len());
         for rail in &self.rails {
+            let started = self.lease.now();
             let run = Run {
                 exchange: &self.exchange,
                 lease: &mut self.lease,
@@ -344,6 +345,8 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
                 stuck: &mut self.stuck,
                 refusals: &mut self.refusals,
                 refused: HashSet::new(),
+                standing: BTreeMap::new(),
+                started,
                 stop: self.stop,
                 token: 0,
                 own: HashSet::new(),
@@ -384,7 +387,8 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
     /// [`RECONCILE_BOUND`]: past it the one in hand is dropped and the rest are not started, each
     /// ending [`End::OverBound`]; an asset dropped so twice in a row pages.
     pub async fn reconcile(&mut self) -> Vec<Reconciliation> {
-        let deadline = self.lease.now().saturating_add(RECONCILE_BOUND);
+        let started = self.lease.now();
+        let deadline = started.saturating_add(RECONCILE_BOUND);
         let mut bound = std::pin::pin!(self.lease.until(deadline));
         let mut passed = false;
         let mut assets: BTreeMap<String, Vec<&Rail<B>>> = BTreeMap::new();
@@ -440,8 +444,8 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
                 self.overran.remove(&one.asset);
             }
             out.push(Reconciliation {
-                started: one.lease.now(),
                 asset: one.asset,
+                started,
                 end,
                 reading: one.reading,
                 difference: one.difference,
@@ -769,6 +773,8 @@ struct Run<'a, C, B, P> {
     stuck: &'a mut HashMap<(u64, u32), u64>,
     refusals: &'a mut HashMap<(String, Step), String>,
     refused: HashSet<Step>,
+    standing: BTreeMap<Step, String>,
+    started: Duration,
     stop: Option<Point>,
     token: i64,
     own: HashSet<String>,
@@ -949,11 +955,11 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         };
         Report {
             rail: self.rail.id.clone(),
-            started: self.lease.now(),
+            started: self.started,
             end,
             pages: self.pages,
             pending: self.pending,
-            standing: BTreeMap::new(),
+            standing: self.standing,
             backup: self.backup,
         }
     }
@@ -1324,6 +1330,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
                 "refused",
                 format!("{step:?}: {error}; refused the same way as the pass before"),
             );
+            self.standing.insert(step, reason.clone());
         }
         self.refusals.insert(key, reason);
         self.refused.insert(step);
