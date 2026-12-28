@@ -6099,6 +6099,33 @@ async fn a_removal_page_for_bytes_the_node_has_names_no_cancel() {
     assert_eq!(broadcasts_of(&node, &sends[0].tx), 1, "never sent again");
 }
 
+/// The page of a stopped broadcast is written from what the pass has read: the pass asks the node
+/// where the attempt stands once, whether a page is due or not.
+#[tokio::test]
+async fn a_stopped_broadcast_asks_the_node_nothing_more() {
+    let made: [(_, &[&str]); 1] = [(UnsentNamedElsewhere, &[])];
+    let (world, sends) = pilot::PilotWorld::of_sends(&made).await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut service = world.service_through(&node.url, FEE_CAP).await;
+    world.pause().await;
+    world.chain.mine_empty(1);
+    assert_eq!(service.tick().await[0].end, End::NewGeneration);
+    let asked = || {
+        let of_it = |e: &chain::proxy::Event| {
+            e.method == "gettransaction"
+                && e.step == NodeStep::Arrived
+                && e.params[0] == sends[0].txid.as_str()
+        };
+        node.events().iter().filter(|e| of_it(e)).count()
+    };
+    for due in [1, 0] {
+        let before = asked();
+        let page = told(&service.tick().await, "paused");
+        assert_eq!(page.len(), due, "{page:?}");
+        assert_eq!(asked() - before, 1, "with {due} pages due");
+    }
+}
+
 /// The exchange's answer about the owner's wallets is changed on its way. One that cannot be read
 /// ends the pass; one that does not name the destination, letter for letter, as `active` keeps the
 /// bytes, and so does a removal when `watch` names no authorization, as on a test journal.
