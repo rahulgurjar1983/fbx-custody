@@ -21,7 +21,8 @@ use crate::Renewal;
 use crate::{
     Attempt, CallError, Clock, Dispatch, Disposition, Evidence, Exchange, Fenced, Gate,
     JournaledAttempt, Landing, Lease, Posted, Proven, Reading, Recorded, Restored, Reversal,
-    Sealed, Standing, Verdict, Watch, Watched, Withdrawal, WithdrawalState, dispatch,
+    Sealed, Standing, Verdict, Watch, Watched, Withdrawal, WithdrawalState, dispatch, known,
+    not_recorded,
 };
 
 /// Confirmations that make a block final (spec 3, "Finality").
@@ -1112,31 +1113,30 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
 
     /// Whether the rail is paused as `rail_state` says now, which pages on the cadence of a refused
     /// write. A pause refuses neither `sent` nor a completion. A failed read ends the pass. The page
-    /// says what is known of `signed`: that it is not broadcast only when this service wrote its
-    /// `prepared`, never handed its bytes over, and the node does not have them.
+    /// says what is known of `signed`. The destination is not asked for here: spec 6 slice 3b-5e.
     async fn paused(&mut self, id: u64, signed: &Signed) -> Result<bool, End> {
         let read = self.exchange.rail_state(&self.rail.id, self.lease.bound());
-        let causes = match read.await {
-            Ok(state) if state.paused.is_empty() => return Ok(false),
-            Ok(state) => state.paused.join(", "),
+        let state = match read.await {
+            Ok(state) => state,
             Err(e) => return Err(self.exchange_failed(Step::Withdrawals, &e)),
+        };
+        let Some(stop) = state.stops(None) else {
+            return Ok(false);
         };
         let (n, txid) = (signed.attempt, &signed.txid);
         let known = if self.handed.contains_key(&(id, n)) {
-            format!("was handed to the node and no broadcast is recorded: look up {txid}")
+            format!(
+                "attempt {n} was handed to the node and no broadcast is recorded: look up {txid}"
+            )
         } else {
-            let there = match self.rail.backend.status(signed).await {
-                Ok(status) => matches!(status, Status::InFlight { .. } | Status::Final { .. }),
+            let status = match self.rail.backend.status(signed).await {
+                Ok(status) => status,
                 Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
             };
-            let has = if there { "has" } else { "does not have" };
-            if !there && self.prepared.get(&(id, n)).is_some_and(Posted::first) {
-                "is not broadcast".to_owned()
-            } else {
-                format!("may be on the network: look up {txid}; the node {has} it now")
-            }
+            let first = self.prepared.get(&(id, n)).is_some_and(Posted::first);
+            known(signed, first, &status)
         };
-        let why = format!("attempt {n} {known}; the rail is paused ({causes}), nothing goes out");
+        let why = format!("{known}; {}", stop.why);
         let write = (Step::Withdrawals, id, "paused", why.clone());
         let kept = self.writes.entry(write).or_default();
         if kept.paged.replace(self.tip.clone()).as_ref() != Some(&self.tip) {
@@ -3416,11 +3416,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         error: &CallError,
         tip: String,
     ) -> Result<(), End> {
-        let so = match answer {
-            Broadcast::Broadcast => "are on the network, not recorded".to_owned(),
-            other => format!("went to the node, its answer not recorded: {other:?}"),
-        };
-        let so = format!("attempt {attempt}'s bytes {so}");
+        let so = not_recorded(attempt, answer);
         self.refused_so(Step::Withdrawals, id, "broadcast", error, &so)?;
         self.handed.insert((id, attempt), Some(tip));
         Ok(())
