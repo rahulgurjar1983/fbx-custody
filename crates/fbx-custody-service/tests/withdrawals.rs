@@ -2115,6 +2115,44 @@ async fn a_dead_cancel_of_sends_apart_gives_way_to_one_more() {
     assert_eq!(spent_by(&world, &attempts[4]["tx"]), coins);
 }
 
+/// Two sends apart and a third, the newest, over the coins of both: it pays, so it is no cancel to
+/// wait for. It never goes out, and one cancel takes the place of all three.
+#[tokio::test]
+async fn a_send_over_both_coins_of_two_apart_is_no_cancel_to_wait_for() {
+    let world = World::new().await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut service = world.service_through(Holder::random(), &node).await;
+    let (user, _) = world.funded_coins(&mut service, 2).await;
+    let (id, to) = world.withdraw(&user).await;
+    service.renew().await;
+    let backend = world.chain.backend().await;
+    let (client, name, pays) = (world.client(), id.to_string(), Address::new(to));
+    let mut made: Vec<Signed> = Vec::new();
+    for n in 1..=3 {
+        let coins: Vec<_> = made.iter().flat_map(|a| a.inputs.clone()).collect();
+        let taken = if n < 3 { coins.as_slice() } else { &[] };
+        let plan = backend.plan(&name, n, &pays, AMOUNT.into(), taken);
+        let mut terms = plan.await.expect("terms");
+        if n == 3 {
+            terms.reserved = fbx_custody_api::Reserved::outpoints(coins);
+        }
+        let signed = backend.sign(&terms, &[], FEE_CAP.into()).await;
+        let signed = signed.expect("a send");
+        let journaled = client.prepared_for_test(fenced(&service), id, &signed, TICK);
+        journaled.await.expect("its prepared");
+        let refused = Broadcast::Refused {
+            code: -26,
+            reason: "a refusal the test starts from".to_owned(),
+        };
+        let recorded = client.broadcast(fenced(&service), id, n, &refused, TICK);
+        recorded.await.expect("its refusal");
+        made.push(signed);
+    }
+    none_failed(&ticks(&mut service, 4).await);
+    assert_eq!(kinds(&world, id).await, ["send", "send", "send", "cancel"]);
+    assert_eq!(broadcasts_of(&node, &made[2].tx), 0, "it never goes out");
+}
+
 /// Ticks `service` until attempt `index` of withdrawal `id` is sent.
 async fn until_sent(world: &World, service: &mut Custodian, id: u64, index: usize) -> Vec<Report> {
     tick_until(
