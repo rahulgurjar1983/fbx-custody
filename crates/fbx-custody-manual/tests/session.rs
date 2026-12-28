@@ -23,6 +23,7 @@ use std::time::Duration;
 
 use bitcoin::{Amount, Network as BtcNetwork};
 use chain::Chain;
+use chain::proxy::{Proxy as NodeProxy, Step as NodeStep};
 use common::{Authority, Leaf, Loser, Pki, Rewriter, Server, env, owner_file};
 use fbx_custody_api::{
     AccountId, Address, Broadcast, Custody, CustodyError, CustodyWrite, Outpoint, Signed, Status,
@@ -33,6 +34,7 @@ use fbx_custody_node::{BitcoinNode, CheckedSigned, Planned};
 use fbx_custody_service::{
     Attempt, Clock, Exchange, FIRST_CALL_BOUND, Gated, Holder, Lease, Renewal, TICK, TestClock,
 };
+use pilot::Contradiction::{self, Requested, UnsentNamedElsewhere};
 use pilot::{ACCOUNT, AMOUNT, DEPOSIT, Fixture, HOUSE, Operators, RAIL, nonce, time_ago};
 use rcgen::ExtendedKeyUsagePurpose;
 use serde_json::{Value, json};
@@ -2354,6 +2356,238 @@ async fn does_not_ask_the_device_when_the_rail_is_paused_after_the_authorization
         "a rail paused between the authorization and the device is read again, and the refusal says the authorization stands: {ended:?}"
     );
     assert!(world.record("withdrawal_prepared").await.is_none());
+}
+
+const RAIL_STATE: &str = "/internal/v1/rail_state";
+const SEND: &str = "sendrawtransaction";
+const PAUSED: &str =
+    "the rail is paused (operator), nothing goes out; after the resume run the same command again";
+const REMOVED: &str = "its destination was removed, nothing goes out; only a cancel closes this withdrawal unpaid, and nothing makes that cancel yet";
+
+/// One withdrawal of a pilot journal, for sessions that wait at the gate before the broadcast. From
+/// each `prepared` answered, the verified run reads as if the backup had stopped at record 1, until
+/// the test lets it catch up.
+struct Waiting {
+    world: pilot::PilotWorld,
+    send: pilot::Prepared,
+    node: NodeProxy,
+    rewriter: Rewriter,
+    journal: String,
+    /// 0 before `prepared` is answered, 1 after it, 2 once a session was told that it waits, 3 once
+    /// the backup has caught up.
+    gate: Arc<AtomicUsize>,
+    _turn: SemaphorePermit<'static>,
+}
+
+impl Waiting {
+    async fn new(how: Contradiction) -> Self {
+        let turn = WORLDS.acquire().await.expect("the worlds' turns");
+        let made: [(_, &[&str]); 1] = [(how, &[])];
+        let (world, mut sends) = pilot::PilotWorld::of_sends(&made).await;
+        let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+        let rewriter = Rewriter::start(&world.pki, world.server.custody_port).await;
+        let gate = Arc::new(AtomicUsize::new(0));
+        let (posted, read) = (Arc::clone(&gate), Arc::clone(&gate));
+        rewriter.rewrite(PREPARED_PATH, move |_| posted.store(1, Ordering::SeqCst));
+        rewriter.rewrite("/internal/v1/verified_run", move |answer| {
+            if matches!(read.load(Ordering::SeqCst), 1 | 2) {
+                answer["seq"] = json!(1);
+                let _ = read.compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst);
+            }
+        });
+        let journal = world.client().journal(TICK).await.expect("the journal");
+        Self {
+            send: sends.remove(0),
+            journal: journal.launch,
+            world,
+            node,
+            rewriter,
+            gate,
+            _turn: turn,
+        }
+    }
+
+    /// One run of `withdraw`: `before` is done while the session waits at its gate, `after` once
+    /// the backup has caught up.
+    async fn run(
+        &self,
+        before: impl Future<Output = ()>,
+        after: impl Future<Output = ()>,
+    ) -> Ended {
+        self.gate.store(0, Ordering::SeqCst);
+        let fresh = self.world.watched_as(self.send.id).await["attempts"] == json!([]);
+        let how = if fresh { How::Signs } else { How::Forbidden };
+        let chain = &self.world.chain;
+        let clock = TestClock::default();
+        let lease = Lease::new(self.world.holder, clock.clone());
+        let driver = Driver::paced(&clock, &lease, STEP_REAL_NEAR_A_BOUND);
+        let owner = Owner::new(chain, &clock, Release::After(Duration::ZERO), how).await;
+        let backend = BitcoinNode::connect(chain.rpc_at(&self.node.url, &chain.wallet_name));
+        let backend = backend.await.expect("a backend");
+        let client = self.world.pki.client_of(self.rewriter.port);
+        let session = Session::new(client, lease, RAIL, &self.journal, backend, owner, FEE_CAP);
+        let steps = async {
+            if fresh {
+                let authorized = || async {
+                    let written = self.world.written().await;
+                    let found = written.iter().any(|r| r["kind"] == "attempt_authorized");
+                    (driver.has_ended() || found).then_some(())
+                };
+                driver.wait_for("attempt_authorized", authorized).await;
+                self.world.verify_head().await;
+            }
+            let waits = || async {
+                (driver.has_ended() || self.gate.load(Ordering::SeqCst) == 2).then_some(())
+            };
+            driver.wait_for("the wait at the gate", waits).await;
+            if driver.has_ended() {
+                return;
+            }
+            before.await;
+            if fresh {
+                self.world.verify_head().await;
+            }
+            self.gate.store(3, Ordering::SeqCst);
+            after.await;
+        };
+        driver.both(session.withdraw(self.send.id), steps).await.0
+    }
+
+    /// The journal's attempt, with what the node was handed: its count.
+    async fn handed(&self) -> (Value, usize) {
+        let attempt = self.world.watched_as(self.send.id).await["attempts"][0].clone();
+        (attempt, self.node.count(SEND, NodeStep::Arrived))
+    }
+
+    /// The session refused, with `why`, an attempt whose `prepared` it wrote (`first`) or took over;
+    /// the node was handed nothing and nothing is recorded.
+    async fn kept(&self, ended: &Ended, first: bool, why: &str) {
+        let (attempt, handed) = self.handed().await;
+        let txid = attempt["txid"].as_str().expect("a txid");
+        let known = if first {
+            "is not broadcast".to_owned()
+        } else {
+            format!("may be on the network: look up {txid}; the node does not have it now")
+        };
+        let text = format!("withdrawal {}: attempt 1 {known}; {why}", self.send.id);
+        assert_eq!(handed, 0, "the node was handed the bytes: {ended:?}");
+        assert_eq!(attempt["broadcasts"], json!([]));
+        assert_eq!(*ended, Ended::Refused(text));
+    }
+}
+
+/// The rail is paused after the device signed and `prepared` is journaled, while its backup lags.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pause_during_the_gate_wait_sends_no_payment() {
+    let waiting = Waiting::new(Requested).await;
+    let ended = waiting.run(waiting.world.pause(), async {}).await;
+    waiting.kept(&ended, true, PAUSED).await;
+}
+
+/// The same for an attempt an earlier holder prepared, then the same command again: on the paused
+/// rail; after the resume, with a pause that lands while the node has the bytes; and at last.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pause_during_the_gate_wait_in_resume_sends_no_payment() {
+    let waiting = Waiting::new(UnsentNamedElsewhere).await;
+    let (world, node, id) = (&waiting.world, &waiting.node, waiting.send.id);
+    let txid = &waiting.send.txid;
+    let ended = waiting.run(world.pause(), async {}).await;
+    waiting.kept(&ended, false, PAUSED).await;
+    let still = waiting.run(async {}, async {}).await;
+    let text = format!(
+        "{RAIL} is paused (operator) or closing (false): this session authorized, signed and posted nothing; withdrawal {id} is as the journal has it"
+    );
+    assert_eq!(still, Ended::Refused(text));
+
+    world.resume().await;
+    node.hold(SEND);
+    let late = async {
+        node.reached(SEND, NodeStep::Arrived, 1).await;
+        world.pause().await;
+        node.release(SEND);
+    };
+    let out = waiting.run(async {}, late).await;
+    let text = format!(
+        "withdrawal {id}: attempt 1's bytes are on the network, not recorded: look up {txid}; broadcast: the exchange answered 409 refused: a broadcast on a paused rail before one was broadcast"
+    );
+    assert_eq!(out, Ended::Refused(text));
+
+    world.resume().await;
+    let done = waiting.run(async {}, async {}).await;
+    let (attempt, txid) = (1, txid.clone());
+    assert_eq!(done, Ended::Broadcast { attempt, txid });
+    let (journaled, handed) = waiting.handed().await;
+    assert_eq!(journaled["broadcasts"][0]["result"], "broadcast");
+    assert_eq!(handed, 2, "the same bytes once more, to be recorded");
+}
+
+/// The owner removes the wallet after the device signed and `prepared` is journaled.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_destination_gets_no_first_broadcast() {
+    let waiting = Waiting::new(Requested).await;
+    let removal = waiting.world.remove(&waiting.send.to);
+    let ended = waiting.run(removal, async {}).await;
+    waiting.kept(&ended, true, REMOVED).await;
+}
+
+/// The same for an attempt an earlier holder prepared; the same command again ends the same way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_destination_in_resume() {
+    let waiting = Waiting::new(UnsentNamedElsewhere).await;
+    let removal = waiting.world.remove(&waiting.send.to);
+    let ended = waiting.run(removal, async {}).await;
+    waiting.kept(&ended, false, REMOVED).await;
+    let again = waiting.run(async {}, async {}).await;
+    waiting.kept(&again, false, REMOVED).await;
+}
+
+/// The exchange's answer about the owner's wallets is changed on its way, once the backup has caught
+/// up. The session ends with the node handed nothing when the answer cannot be read, and when it does
+/// not name the destination, letter for letter, as `active`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rail_state_without_wallets_sends_nothing() {
+    let waiting = Waiting::new(UnsentNamedElsewhere).await;
+    let wallets = Arc::new(Mutex::new(None));
+    let (gate, answer) = (Arc::clone(&waiting.gate), Arc::clone(&wallets));
+    waiting.rewriter.rewrite(RAIL_STATE, move |body| {
+        if gate.load(Ordering::SeqCst) == 3 {
+            let body = body.as_object_mut().expect("a body");
+            body.remove("wallets");
+            let answer: Option<Value> = answer.lock().expect("the answer").clone();
+            body.extend(answer.map(|wallets| ("wallets".to_owned(), wallets)));
+        }
+    });
+    let to = &waiting.send.to;
+    let is = |state: &str| json!([{"address": to, "state": state}]);
+    for (unread, why) in [
+        (None, "missing field `wallets`"),
+        (Some(Value::Null), "invalid type: null"),
+        (Some(is("frozen")), "unknown variant `frozen`"),
+    ] {
+        *wallets.lock().expect("the answer") = unread;
+        let ended = waiting.run(async {}, async {}).await.to_string();
+        let kept = "attempt 1 is not handed to the node by this session: rail_state: ";
+        assert!(ended.contains(kept) && ended.contains(why), "{ended}");
+        assert_eq!(waiting.handed().await.1, 0, "{why}");
+    }
+    let shouted = json!([{"address": to.to_uppercase(), "state": "active"}]);
+    let absent = "its destination is not a wallet of the owner's, nothing goes out";
+    for (read, why) in [
+        (json!([]), absent),
+        (shouted, absent),
+        (
+            is("pending"),
+            "its destination is pending, nothing goes out until it is active",
+        ),
+        (
+            is("suspended"),
+            "its destination is suspended, nothing goes out until it is active",
+        ),
+    ] {
+        *wallets.lock().expect("the answer") = Some(read);
+        let ended = waiting.run(async {}, async {}).await;
+        waiting.kept(&ended, false, why).await;
+    }
 }
 
 #[test]
