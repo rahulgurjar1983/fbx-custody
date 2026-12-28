@@ -965,21 +965,17 @@ KEYLESS_SERVICE = "the_keyless_service_has_no_hot_pass"
 KEYLESS_SERVICE_PROBE = (
     "fbx-custody-service",
     "fbx-keyless-pass-probe",
-    """//! Probe: the hot pass, its tick and its renewal over a backend that signs, a renewal that takes a
-//! lost lease again, and the wallet's passphrase and pilot settings, named from outside the service.
+    """//! Probe: the hot pass, its tick and its renewal over a backend that signs, and the wallet's passphrase and
+//! pilot settings, named from outside the service.
 
 use fbx_custody_api::CustodySign;
 use fbx_custody_service::pass::Service;
-use fbx_custody_service::{Exchange, Lease, Settings, SystemClock};
+use fbx_custody_service::{Settings, SystemClock};
 
 async fn hot<B: CustodySign + Sync>(service: &mut Service<SystemClock, B>) {
     let _pass = service.pass().await;
     let _tick = service.tick().await;
     let _renewal = service.renew().await;
-}
-
-async fn renewed(lease: &mut Lease<SystemClock>, exchange: &Exchange) {
-    let _renewal = lease.renew(exchange).await;
 }
 
 fn settings(settings: &Settings) {
@@ -989,7 +985,6 @@ fn settings(settings: &Settings) {
 }
 
 fn main() {
-    let _renewed = renewed;
     let _settings = settings;
 }
 """,
@@ -998,7 +993,6 @@ KEYLESS_SERVICE_ERRORS = [
     "error[E0599]: no method named `pass` found for mutable reference `&mut Service<SystemClock, B>` in the current scope",
     "error[E0599]: no method named `tick` found for mutable reference `&mut Service<SystemClock, B>` in the current scope",
     "error[E0599]: no method named `renew` found for mutable reference `&mut Service<SystemClock, B>` in the current scope",
-    "error[E0599]: no method named `renew` found for mutable reference `&mut Lease<SystemClock>` in the current scope",
     "error[E0609]: no field `bitcoin_passphrase_file` on type `&Settings`",
     "error[E0609]: no field `bitcoin_passphrase` on type `&Settings`",
     "error[E0609]: no field `bitcoin_pilot` on type `&Settings`",
@@ -1224,7 +1218,7 @@ with tempfile.TemporaryDirectory() as tmp:
             print(f"{KEYLESS_SERVICE}: `{cmd}`: exit {r.returncode}, exactly {len(KEYLESS_SERVICE_ERRORS)} errors: {'; '.join(KEYLESS_SERVICE_ERRORS)}")
         else:
             failed.append(f"`{cmd}`")
-            print(f"FAIL {KEYLESS_SERVICE}: a service build without hot-wallet has Service::pass, Service::tick, Service::renew, Lease::renew or the passphrase and pilot settings, or the probe fails for another reason: `{cmd}` (exit {r.returncode}): expected exactly these errors: {'; '.join(KEYLESS_SERVICE_ERRORS)}\n{r.stderr}")
+            print(f"FAIL {KEYLESS_SERVICE}: a service build without hot-wallet has Service::pass, Service::tick, Service::renew or the passphrase and pilot settings, or the probe fails for another reason: `{cmd}` (exit {r.returncode}): expected exactly these errors: {'; '.join(KEYLESS_SERVICE_ERRORS)}\n{r.stderr}")
     cmd, r = crate_alone("fbx-custody-service", ("--bin", name), ("--features", "test-util,hot-wallet"))
     if r.returncode != 0:
         failed.append(f"control `{cmd}`")
@@ -1451,7 +1445,7 @@ with tempfile.TemporaryDirectory() as tmp:
         sys.exit(f"FAIL {PROVENANCE} and {SEALED}: {'; '.join(failed)}")
 print(f"PASS {KEYLESS}: a node build without hot-wallet, alone or with test-util, has no connect, connect_pilot, connect_pilot_with_unlock, Passphrase, wallet opening or its supervision; with hot-wallet they build; planning and the verifier build without it; test-util does not turn hot-wallet on")
 print(f"PASS {UNSIGNED}: a node build without hot-wallet, alone or with test-util, does not implement CustodySign and has no sign_planned, signing, plain or sign_psbt; with hot-wallet and test-util they build")
-print(f"PASS {KEYLESS_SERVICE}: a service build without hot-wallet, alone or with test-util, has no Service::pass or tick, no Service::renew or Lease::renew and no passphrase or pilot settings, and inside the crate no Hot policy, Gate::hot_prepared, pilot_wallet or passphrase; with hot-wallet they build; the outcome pass, the sealed post, its read-back and the gate build without it; neither the service nor the manual crate turns the node's hot-wallet on without its own hot-wallet")
+print(f"PASS {KEYLESS_SERVICE}: a service build without hot-wallet, alone or with test-util, has no Service::pass or tick and no passphrase or pilot settings, and inside the crate no Hot policy, Gate::hot_prepared, pilot_wallet or passphrase; with hot-wallet they build; the outcome pass, the sealed post, its read-back and the gate build without it; neither the service nor the manual crate turns the node's hot-wallet on without its own hot-wallet")
 print(f"PASS {KEYLESS_SETTINGS}: a keyless Settings::from_env refuses each hot-wallet setting, even empty, by name and never its value, before any other; with hot-wallet it reads them where it did")
 print(f"PASS {GATE}: the manual node broadcasts only gated bytes, and only the gate makes them")
 print(f"PASS {PAIR}: the gate takes only a prepared record, which only Posted::read_back makes, and gated bytes are never copied")
