@@ -445,7 +445,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
             }
             out.push(Reconciliation {
                 asset: one.asset,
-                started: one.lease.now(),
+                started,
                 end,
                 reading: one.reading,
                 difference: one.difference,
