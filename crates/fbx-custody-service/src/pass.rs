@@ -108,7 +108,7 @@ impl fmt::Display for Page {
 }
 
 /// A step of the pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Step {
     /// The reads of `watch` and `cursors`.
     Reads,
@@ -189,12 +189,16 @@ pub enum End {
 pub struct Report {
     /// The rail.
     pub rail: String,
+    /// When it started, on the service's clock: before its first read.
+    pub started: Duration,
     /// How it ended.
     pub end: End,
     /// The pages it raised.
     pub pages: Vec<Page>,
     /// The deposits it sent as `pending`, own change left out.
     pub pending: Vec<Pending>,
+    /// The steps refused for the same reason as in their run before, which each paged, with it.
+    pub standing: BTreeMap<Step, String>,
     /// The worst the verified-run gate answered in the pass: `None` when it was not asked.
     pub backup: Option<Verdict>,
 }
@@ -204,6 +208,8 @@ pub struct Report {
 pub struct Reconciliation {
     /// The asset, as the rail ids name it before `/`.
     pub asset: String,
+    /// When the call that ran it started, on the service's clock: before its first read.
+    pub started: Duration,
     /// How it ended: `Clean` once the exchange answered.
     pub end: End,
     /// What it sent to `reconcile`, if it got that far.
@@ -434,6 +440,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
                 self.overran.remove(&one.asset);
             }
             out.push(Reconciliation {
+                started: one.lease.now(),
                 asset: one.asset,
                 end,
                 reading: one.reading,
@@ -942,9 +949,11 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         };
         Report {
             rail: self.rail.id.clone(),
+            started: self.lease.now(),
             end,
             pages: self.pages,
             pending: self.pending,
+            standing: BTreeMap::new(),
             backup: self.backup,
         }
     }

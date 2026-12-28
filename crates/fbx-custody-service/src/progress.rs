@@ -8,8 +8,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use crate::pass::{End, Reconciliation, Report};
-use crate::{Clock, Lease, Refused, Verdict};
+use crate::pass::{End, Reconciliation, Report, Step};
+use crate::{Clock, FIRST_CALL_BOUND, Lease, NotHeld, Refused, Verdict};
+
+/// The longest one call of the monitor's pass, over all of its rails, is assumed to take.
+pub const PASS_BOUND: Duration = FIRST_CALL_BOUND;
 
 /// How long the first complete round may take, the wait for the lease included.
 pub const START_BOUND: Duration = Duration::from_mins(2);
@@ -20,11 +23,41 @@ pub const PROGRESS_BOUND: Duration = Duration::from_secs(150);
 
 /// One check a round expects.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum Check {
+pub enum Check {
     /// The pass over this rail.
     Rail(String),
     /// The reconciliation of this asset.
     Reconciliation(String),
+}
+
+/// What the monitor's passes found of the backup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Backup {
+    /// Every record asked about was inside the verified run.
+    Inside,
+    /// A record was not inside it yet.
+    Behind,
+    /// No pass asked.
+    Unknown,
+    /// The verified run is of a new generation.
+    NewGeneration,
+    /// There is no verified run.
+    Missing,
+}
+
+/// Where a monitor's rounds stand, all of it read under one lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    /// When the next complete round is due, on the lease's clock.
+    pub deadline: Duration,
+    /// Each check the round in hand still misses, with how it last ended if that was incomplete.
+    pub missing: BTreeMap<Check, Option<End>>,
+    /// The reason of each standing refusal, by rail and step.
+    pub refused: BTreeMap<(String, Step), String>,
+    /// What the passes found of the backup.
+    pub backup: Backup,
+    /// Each asset's last difference that is not zero.
+    pub differences: BTreeMap<String, i128>,
 }
 
 /// The round in hand, and what the ones before it gave.
@@ -74,6 +107,36 @@ impl<C: Clock + Clone> Progress<C> {
 }
 
 impl<C: Clock> Progress<C> {
+    /// Begins a new run: an empty round, due within [`START_BOUND`] from now.
+    ///
+    /// # Errors
+    /// The lease is held.
+    pub fn begin(&self) -> Result<(), NotHeld> {
+        *self.round() = Round {
+            deadline: self.clock.now().saturating_add(START_BOUND),
+            ..Round::default()
+        };
+        Ok(())
+    }
+
+    /// Where the rounds stand.
+    pub fn snapshot(&self) -> Snapshot {
+        let round = self.round();
+        Snapshot {
+            deadline: round.deadline,
+            missing: BTreeMap::new(),
+            refused: BTreeMap::new(),
+            backup: match round.backup {
+                None => Backup::Unknown,
+                Some(Verdict::Inside) => Backup::Inside,
+                Some(Verdict::Outside) => Backup::Behind,
+                Some(Verdict::NewGeneration) => Backup::NewGeneration,
+                Some(Verdict::NoVerifiedRun) => Backup::Missing,
+            },
+            differences: BTreeMap::new(),
+        }
+    }
+
     /// Reports what a pass over the rails did.
     pub fn passes(&self, reports: &[Report]) {
         for report in reports {
