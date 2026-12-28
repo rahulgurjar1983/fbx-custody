@@ -377,8 +377,10 @@ removal the text says that all the attempt's coins stay locked, that nothing clo
 adding the wallet again makes it payable.
 
 - Verify: `eval "$(check/bitcoind.sh)" && eval "$(check/exchange.sh)"`, then `cargo test -p
-  fbx-custody-manual --locked --test session -- a_payment_the_node a_closing_rail too_little a_removed`:
-  `PASS`; then `check/exchange.sh stop`.
+  fbx-custody-manual --locked --test session -- a_payment_the_node a_closing_rail too_little a_removed`
+  and `cargo test -p fbx-custody-service --locked --test withdrawals -- a_removal_page
+  a_stopped`: `PASS`; then
+  `check/exchange.sh stop`.
 
 ## The token's own decode (spec 6 slice S5c part 2e-2b)
 

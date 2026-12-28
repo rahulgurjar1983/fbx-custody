@@ -5731,7 +5731,11 @@ fn told(reports: &[Report], cause: &str) -> Vec<String> {
 /// The page of `send` on a paused rail: handed over by this service, or else the node `has` it or
 /// not.
 fn waits(send: &pilot::Prepared, has: Option<&str>) -> String {
-    stays(send, has, "the rail is paused (operator), nothing goes out")
+    stays(
+        send,
+        has,
+        "the rail is paused (operator), this service sends nothing for it now",
+    )
 }
 
 /// The page of `send`, kept from its first broadcast by `why`; `has` as in [`waits`].
@@ -5974,7 +5978,8 @@ async fn a_pause_read_that_fails_or_is_late_starts_no_broadcast() {
         !page.is_empty()
     })
     .await;
-    let known = "is not broadcast; the rail is paused (operator), nothing goes out";
+    let known =
+        "is not broadcast; the rail is paused (operator), this service sends nothing for it now";
     assert_eq!(page, [format!("withdrawal {two}: attempt 1 {known}")]);
     let bytes = world.attempts(two).await[0]["tx"].clone();
     world.chain.send_raw(bytes.as_str().expect("bytes"));
@@ -6016,7 +6021,7 @@ async fn a_cancel_goes_out(world: &pilot::PilotWorld) {
     assert_eq!(told(&reports, "destination"), Vec::<String>::new());
 }
 
-const REMOVED: &str = "its destination was removed, nothing goes out; only a cancel closes this withdrawal unpaid, and nothing makes that cancel yet: until then all the coins its attempt spends stay locked, not only its amount; adding the wallet again makes it payable once the wallet is active";
+const REMOVED: &str = "its destination was removed, this service sends nothing for it now; only a cancel closes this withdrawal unpaid, and nothing makes that cancel yet: until then all the coins its attempt spends stay locked, not only its amount; adding the wallet again makes it payable once the wallet is active";
 
 /// The owner removes the wallets of the first withdrawal and of the second, which a stranger's
 /// spend made dead, after both were prepared. The third goes out in the same pass. The first is
@@ -6059,6 +6064,66 @@ async fn a_removed_destination_gets_no_first_broadcast() {
     none_failed(&ticks(&mut service, 3).await);
     assert_eq!(world.watched_as(sends[0].id).await["state"], "completed");
     assert_eq!(handed(), [0, 0, 1], "and never sent by the service");
+}
+
+/// The node took the bytes and their record was lost, then the owner removes the wallet. The page of
+/// the service that handed them over, and that of a new one, name no cancel: the payment is out.
+#[tokio::test]
+async fn a_removal_page_for_bytes_the_node_has_names_no_cancel() {
+    let made: [(_, &[&str]); 1] = [(UnsentNamedElsewhere, &[])];
+    let (world, sends) = pilot::PilotWorld::of_sends(&made).await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let send = "sendrawtransaction";
+    let rewriter = Rewriter::start(&world.pki, world.server.custody_port).await;
+    rewriter.answer_status("/internal/v1/broadcast", 503);
+    let backend = BitcoinNode::connect(world.chain.rpc_at(&node.url, &world.chain.wallet_name));
+    let client = world.pki.client_of(rewriter.port);
+    let mut service = World::custodian(client, world.holder, backend.await.expect("a backend"));
+    world.chain.mine_empty(1);
+    assert_eq!(service.tick().await[0].end, End::NewGeneration);
+    node.hold(send);
+    let (lost, ()) = tokio::join!(service.tick(), async {
+        node.reached(send, NodeStep::Arrived, 1).await;
+        world.pause().await;
+        node.release(send);
+    });
+    assert!(matches!(lost[0].end, End::Failed { .. }), "{lost:?}");
+    world.resume().await;
+    world.remove(&sends[0].to).await;
+    let gone = "its destination was removed, this service sends nothing for it now";
+    let page = told(&service.tick().await, "destination");
+    assert_eq!(page, [stays(&sends[0], None, gone)]);
+    let mut again = world.service_through(&node.url, FEE_CAP).await;
+    let page = told(&ticks(&mut again, 3).await, "destination");
+    assert_eq!(page, [stays(&sends[0], Some("has"), gone)]);
+    assert_eq!(broadcasts_of(&node, &sends[0].tx), 1, "never sent again");
+}
+
+/// The page of a stopped broadcast is written from what the pass has read: the pass asks the node
+/// where the attempt stands once, whether a page is due or not.
+#[tokio::test]
+async fn a_stopped_broadcast_asks_the_node_nothing_more() {
+    let made: [(_, &[&str]); 1] = [(UnsentNamedElsewhere, &[])];
+    let (world, sends) = pilot::PilotWorld::of_sends(&made).await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut service = world.service_through(&node.url, FEE_CAP).await;
+    world.pause().await;
+    world.chain.mine_empty(1);
+    assert_eq!(service.tick().await[0].end, End::NewGeneration);
+    let asked = || {
+        let of_it = |e: &chain::proxy::Event| {
+            e.method == "gettransaction"
+                && e.step == NodeStep::Arrived
+                && e.params[0] == sends[0].txid.as_str()
+        };
+        node.events().iter().filter(|e| of_it(e)).count()
+    };
+    for due in [1, 0] {
+        let before = asked();
+        let page = told(&service.tick().await, "paused");
+        assert_eq!(page.len(), due, "{page:?}");
+        assert_eq!(asked() - before, 1, "with {due} pages due");
+    }
 }
 
 /// The exchange's answer about the owner's wallets is changed on its way. One that cannot be read
@@ -6104,9 +6169,14 @@ async fn a_rail_state_without_wallets_sends_nothing() {
         assert!(ended && handed() == 0, "{unread}: {reports:?}");
     }
     let shouted = json!({"address": to.to_uppercase(), "state": "active"});
-    let until =
-        |state: &str| format!("its destination is {state}, nothing goes out until it is active");
-    let absent = "its destination is not a wallet of the owner's, nothing goes out".to_owned();
+    let until = |state: &str| {
+        format!(
+            "its destination is {state}, this service sends nothing for it now; it can go out once that wallet is active"
+        )
+    };
+    let absent =
+        "its destination is not a wallet of the owner's, this service sends nothing for it now"
+            .to_owned();
     for (read, why) in [
         (json!([]), absent.clone()),
         (as_state("pending"), until("pending")),

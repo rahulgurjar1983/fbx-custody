@@ -1117,8 +1117,9 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
     /// pages on the cadence of a refused write. That refuses neither `sent` nor a completion. A
     /// failed read ends the pass. The destination is the address the bytes pay. Only a test journal has
     /// none to ask for: `watch` shows no withdrawal's authorizations, and `rail_state` no owner wallet
-    /// (spec 3a-3, 6d). The page says what is known of `signed`.
-    async fn stopped(&mut self, id: u64, signed: &Signed) -> Result<bool, End> {
+    /// (spec 3a-3, 6d). The page says what is known of `signed`, from what this pass has read (`has`):
+    /// it asks the node nothing.
+    async fn stopped(&mut self, id: u64, signed: &Signed, has: bool) -> Result<bool, End> {
         let read = self.exchange.rail_state(&self.rail.id, self.lease.bound());
         let state = match read.await {
             Ok(state) => state,
@@ -1141,14 +1142,10 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
                 "attempt {n} was handed to the node and no broadcast is recorded: look up {txid}"
             )
         } else {
-            let status = match self.rail.backend.status(signed).await {
-                Ok(status) => status,
-                Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
-            };
             let first = self.prepared.get(&(id, n)).is_some_and(Posted::first);
-            known(signed, first, &status)
+            known(signed, first, has)
         };
-        let why = format!("{known}; {}", stop.why);
+        let why = format!("{known}; {}", stop.says("this service", has));
         let write = (Step::Withdrawals, id, stop.cause, why.clone());
         let kept = self.writes.entry(write).or_default();
         if kept.paged.replace(self.tip.clone()).as_ref() != Some(&self.tip) {
@@ -1712,7 +1709,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
             let unrecorded = matches!(status, Status::InFlight { .. })
                 && attempt.newest() != Some(Recorded::Broadcast);
             if matches!(status, Status::NotSent) || unrecorded {
-                self.broadcast(attempt).await?;
+                self.broadcast(attempt, unrecorded).await?;
             }
             self.stuck_cancel(id, attempt, signed, status).await?;
             return Ok(());
@@ -1817,7 +1814,7 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
                 signed.attempt, signed.txid, signed.fee
             ),
         );
-        self.broadcast(&attempt).await?;
+        self.broadcast(&attempt, false).await?;
         Ok(())
     }
 
@@ -2949,7 +2946,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
             return P::send(self, withdrawal, next, live, "every attempt is dead").await;
         }
         if attempt.newest() != Some(Recorded::Refused) {
-            self.broadcast(attempt).await?;
+            self.broadcast(attempt, false).await?;
         }
         Ok(())
     }
@@ -3343,7 +3340,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
             Status::InFlight { .. } => {
                 self.retries.remove(&(id, attempt.attempt));
                 if attempt.newest() != Some(Recorded::Broadcast) {
-                    self.broadcast(attempt).await?;
+                    self.broadcast(attempt, true).await?;
                 }
                 if sent && !self.leaves(id) {
                     self.sent(id, attempt, signed).await?;
@@ -3383,7 +3380,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         if per_block && self.retries.get(&key).and_then(|r| r.at.as_ref()) == Some(&tip) {
             return Ok(None);
         }
-        let Some(answer) = self.broadcast(attempt).await? else {
+        let Some(answer) = self.broadcast(attempt, false).await? else {
             return Ok(None);
         };
         let retry = self.retries.entry(key).or_default();
@@ -3406,6 +3403,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         id: u64,
         attempt: &Attempt,
         signed: &Signed,
+        has: bool,
     ) -> Result<Option<String>, End> {
         let tip = match self.rail.backend.tip().await {
             Ok(tip) => tip.block.hash,
@@ -3415,7 +3413,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
             return Ok(None);
         }
         let first = !attempt.broadcasts.contains(&Recorded::Broadcast);
-        if first && attempt.kind != AttemptKind::Cancel && self.stopped(id, signed).await? {
+        if first && attempt.kind != AttemptKind::Cancel && self.stopped(id, signed, has).await? {
             return Ok(None);
         }
         Ok(Some(tip))
@@ -3438,8 +3436,13 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
 
     /// Points 6 to 8: the journal's bytes, restored from `attempt`'s row, once their `prepared`
     /// record is inside the verified run; then `watch`, and a `broadcast` record only when the
-    /// result differs from the newest. A refused repeat of `prepared` broadcasts nothing.
-    async fn broadcast(&mut self, attempt: &JournaledAttempt) -> Result<Option<Broadcast>, End> {
+    /// result differs from the newest. A refused repeat of `prepared` broadcasts nothing. `has` is
+    /// whether the node had the bytes at this pass's read.
+    async fn broadcast(
+        &mut self,
+        attempt: &JournaledAttempt,
+        has: bool,
+    ) -> Result<Option<Broadcast>, End> {
         let id = attempt.withdrawal();
         let restored = self.restored(attempt)?;
         let read_back = if let Some(posted) = self.prepared.get(&(id, attempt.attempt)) {
@@ -3495,7 +3498,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         self.stop(Point::Verified)?;
         self.fenced()?;
         self.stop(Point::BeforeBroadcast)?;
-        let Some(tip) = self.goes_at(id, attempt, gated.signed()).await? else {
+        let Some(tip) = self.goes_at(id, attempt, gated.signed(), has).await? else {
             return Ok(None);
         };
         self.room("broadcast", RPC_BOUND)?;

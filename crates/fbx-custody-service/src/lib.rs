@@ -2314,11 +2314,23 @@ pub enum WalletState {
 pub struct Stop {
     /// `destination`, or `paused` when the pause alone stops it.
     pub cause: &'static str,
-    /// The reasons, for a person.
-    pub why: String,
+    why: String,
+    next: &'static str,
 }
 
-const REMOVED: &str = "was removed, nothing goes out; only a cancel closes this withdrawal unpaid, and nothing makes that cancel yet: until then all the coins its attempt spends stay locked, not only its amount; adding the wallet again makes it payable once the wallet is active";
+impl Stop {
+    /// The reasons for a person, and that `by` (`this service`, `this command`) sends nothing for the
+    /// withdrawal now. While the node does not have the bytes (`has`), also what can become of it: a
+    /// payment that is out is recorded and completes.
+    #[must_use]
+    pub fn says(&self, by: &str, has: bool) -> String {
+        let next = if has { "" } else { self.next };
+        format!("{}, {by} sends nothing for it now{next}", self.why)
+    }
+}
+
+const ONCE_ACTIVE: &str = "; it can go out once that wallet is active";
+const REMOVED: &str = "; only a cancel closes this withdrawal unpaid, and nothing makes that cancel yet: until then all the coins its attempt spends stay locked, not only its amount; adding the wallet again makes it payable once the wallet is active";
 
 impl RailState {
     /// What stops a first broadcast that pays `to`: any pause, and a destination that is not an
@@ -2327,21 +2339,15 @@ impl RailState {
     #[must_use]
     pub fn stops(&self, to: Option<&Address>) -> Option<Stop> {
         let state = |to: &Address| self.wallets.iter().find(|(a, _)| a == to.as_str());
-        let destination = match to.map(|to| state(to).map(|(_, state)| *state)) {
-            None | Some(Some(WalletState::Active)) => None,
-            Some(None) => Some("is not a wallet of the owner's, nothing goes out"),
-            Some(Some(WalletState::Pending)) => {
-                Some("is pending, nothing goes out until it is active")
-            }
-            Some(Some(WalletState::Suspended)) => {
-                Some("is suspended, nothing goes out until it is active")
-            }
-            Some(Some(WalletState::Removed)) => Some(REMOVED),
+        let (destination, next) = match to.map(|to| state(to).map(|(_, state)| *state)) {
+            None | Some(Some(WalletState::Active)) => (None, ""),
+            Some(None) => (Some("is not a wallet of the owner's"), ""),
+            Some(Some(WalletState::Pending)) => (Some("is pending"), ONCE_ACTIVE),
+            Some(Some(WalletState::Suspended)) => (Some("is suspended"), ONCE_ACTIVE),
+            Some(Some(WalletState::Removed)) => (Some("was removed"), REMOVED),
         };
-        let paused = (!self.paused.is_empty()).then(|| {
-            let causes = self.paused.join(", ");
-            format!("the rail is paused ({causes}), nothing goes out")
-        });
+        let paused = (!self.paused.is_empty())
+            .then(|| format!("the rail is paused ({})", self.paused.join(", ")));
         let cause = if destination.is_some() {
             "destination"
         } else {
@@ -2352,20 +2358,27 @@ impl RailState {
         (!why.is_empty()).then(|| Stop {
             cause,
             why: why.join("; "),
+            next,
         })
     }
 }
 
-/// What is known of the bytes of `signed`, which this process never handed to the node: that they
-/// are not broadcast only when it wrote their `prepared` (`first`) and the node does not have them.
+/// Whether the node has the attempt: in its mempool or in a block.
 #[must_use]
-pub fn known(signed: &Signed, first: bool, status: &Status) -> String {
+pub const fn node_has(status: &Status) -> bool {
+    matches!(status, Status::InFlight { .. } | Status::Final { .. })
+}
+
+/// What is known of the bytes of `signed`, which this process never handed to the node: that they
+/// are not broadcast only when it wrote their `prepared` (`first`) and the node does not have them
+/// (`has`).
+#[must_use]
+pub fn known(signed: &Signed, first: bool, has: bool) -> String {
     let (n, txid) = (signed.attempt, &signed.txid);
-    let there = matches!(status, Status::InFlight { .. } | Status::Final { .. });
-    if first && !there {
+    if first && !has {
         return format!("attempt {n} is not broadcast");
     }
-    let has = if there { "has" } else { "does not have" };
+    let has = if has { "has" } else { "does not have" };
     format!("attempt {n} may be on the network: look up {txid}; the node {has} it now")
 }
 

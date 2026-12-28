@@ -2361,9 +2361,8 @@ async fn does_not_ask_the_device_when_the_rail_is_paused_after_the_authorization
 
 const RAIL_STATE: &str = "/internal/v1/rail_state";
 const SEND: &str = "sendrawtransaction";
-const PAUSED: &str =
-    "the rail is paused (operator), nothing goes out; after the resume run the same command again";
-const REMOVED: &str = "its destination was removed, nothing goes out; only a cancel closes this withdrawal unpaid, and nothing makes that cancel yet: until then all the coins its attempt spends stay locked, not only its amount; adding the wallet again makes it payable once the wallet is active";
+const PAUSED: &str = "the rail is paused (operator), this command sends nothing for it now; after the resume run the same command again";
+const REMOVED: &str = "its destination was removed, this command sends nothing for it now; only a cancel closes this withdrawal unpaid, and nothing makes that cancel yet: until then all the coins its attempt spends stay locked, not only its amount; adding the wallet again makes it payable once the wallet is active";
 const DONE: &str =
     "run nothing again: the custody service completes the withdrawal once this payment is final";
 
@@ -2629,7 +2628,7 @@ async fn a_payment_the_node_has_is_recorded_after_the_gate_wait() {
                 world.pause().await;
             }
         };
-        let ended = waiting.run(change, async {}).await;
+        let ended = Box::pin(waiting.run(change, async {})).await;
         let (results, why) = if removed {
             let gone = "it is recorded as broadcast and sent, and this session handed the node nothing; its destination is no active owner wallet now, and nothing here takes the payment back";
             (json!(["broadcast"]), format!("{gone}; {DONE}"))
@@ -2730,17 +2729,18 @@ async fn a_rail_state_without_wallets_sends_nothing() {
         assert_eq!(waiting.handed().await.1, 0, "{why}");
     }
     let shouted = json!([{"address": to.to_uppercase(), "state": "active"}]);
-    let absent = "its destination is not a wallet of the owner's, nothing goes out";
+    let absent =
+        "its destination is not a wallet of the owner's, this command sends nothing for it now";
     for (read, why) in [
         (json!([]), absent),
         (shouted, absent),
         (
             is("pending"),
-            "its destination is pending, nothing goes out until it is active",
+            "its destination is pending, this command sends nothing for it now; it can go out once that wallet is active",
         ),
         (
             is("suspended"),
-            "its destination is suspended, nothing goes out until it is active",
+            "its destination is suspended, this command sends nothing for it now; it can go out once that wallet is active",
         ),
     ] {
         *wallets.lock().expect("the answer") = Some(read);
