@@ -2465,17 +2465,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
 
     /// The page that withdrawal `id` is given up for `why` by cancel `n`.
     fn gives_up(&mut self, id: u64, why: &str, n: u32) {
-        self.once_a_tip(id, "give_up", format!("{why}; cancel attempt {n}"));
-    }
-
-    /// Pages `why` of withdrawal `id` as `cause`, when it is new and then once at each new tip.
-    fn once_a_tip(&mut self, id: u64, cause: &'static str, why: String) {
-        let page = format!("withdrawal {id}: {why}");
-        let kept = self.writes.entry((Step::Withdrawals, id, cause, why));
-        let paged = kept.or_default().paged.replace(self.tip.clone());
-        if paged.as_ref() != Some(&self.tip) {
-            self.page(cause, page);
-        }
+        self.page_at_tip(id, "give_up", format!("{why}; cancel attempt {n}"));
     }
 
     /// Patience (6d): the newest send or bump unconfirmed for [`PATIENCE_BLOCKS`] blocks since a
@@ -3310,7 +3300,7 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
                 },
             )) => {
                 let why = format!("no cancel attempt {next} is planned: {e}");
-                self.once_a_tip(withdrawal.id, "cancel_blocked", why);
+                self.page_at_tip(withdrawal.id, "cancel_blocked", why);
                 return Ok(());
             }
             Ok(Err(e)) => return Err(self.node_failed(Step::Withdrawals, &e)),
