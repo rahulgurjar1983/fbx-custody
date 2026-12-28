@@ -19,10 +19,12 @@ use fbx_custody_api::{
     Terms,
 };
 use fbx_custody_node::{BitcoinNode, CheckedSigned, Planned};
+use fbx_custody_service::pass::RPC_BOUND;
 use fbx_custody_service::{
     Attempt, CallError, Clock, Epoch, Exchange, FIRST_CALL_BOUND, Fenced, Gate, Gated,
     JournaledAttempt, Learned, Lease, NotHeld, Posted, Prepared, RailState, Restore, Restored,
-    Sealed, Verdict, VerifiedRun, Watch, Withdrawal, WithdrawalState, known, not_recorded,
+    Sealed, Stop, Verdict, VerifiedRun, Watch, Withdrawal, WithdrawalState, known, node_has,
+    not_recorded,
 };
 use tokio::sync::watch;
 
@@ -170,6 +172,9 @@ pub enum Ended {
         /// Its transaction id.
         txid: String,
     },
+    /// The node had the attempt's bytes though no first broadcast of it may start now: what the
+    /// exchange takes of it is journaled and this session handed the node nothing, as the text says.
+    Recorded(String),
     /// A renewal was refused, failed, came late or answered another token: every signature not
     /// yet journaled was dropped, and nothing more is posted or broadcast.
     LeaseLost(String),
@@ -183,6 +188,7 @@ impl fmt::Display for Ended {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Broadcast { attempt, txid } => write!(f, "attempt {attempt} broadcast: {txid}"),
+            Self::Recorded(what) => write!(f, "{what}"),
             Self::LeaseLost(why) => write!(f, "lease lost: {why}"),
             Self::Refused(why) => write!(f, "refused: {why}"),
             Self::NewGeneration => write!(f, "the verified run is of a new generation"),
@@ -428,6 +434,15 @@ impl<N: Node> Restore for Decoder<'_, N> {
     }
 }
 
+/// The refusal of a rail that is paused or closing, with what stands (`standing`).
+fn stopped(rail: &str, state: &RailState, standing: &str) -> Ended {
+    Ended::Refused(format!(
+        "{rail} is paused ({}) or closing ({}): {standing}",
+        state.paused.join(", "),
+        state.closing
+    ))
+}
+
 fn detail(error: &CustodyError) -> String {
     match error {
         CustodyError::Decode { detail, .. } => detail.clone(),
@@ -482,35 +497,22 @@ where
             })
     }
 
-    /// The rail's state, read now while the lease holds: a paused or closing rail is refused,
-    /// saying what stands at this stage (`standing`).
-    async fn rail_open(&mut self, standing: &str) -> Result<(), Ended> {
+    /// The rail's state, read now while the lease holds.
+    async fn rail_state(&mut self) -> Result<RailState, Ended> {
         let session = self.session;
-        let state = unless_lost(
+        unless_lost(
             &mut self.seen,
             session
                 .exchange
                 .rail_state(&session.rail, session.lease.bound()),
         )
         .await?
-        .map_err(|e| Ended::Refused(format!("rail_state: {e}")))?;
-        if !state.paused.is_empty() || state.closing {
-            return Err(Ended::Refused(format!(
-                "{} is paused ({}) or closing ({}): {standing}",
-                session.rail,
-                state.paused.join(", "),
-                state.closing
-            )));
-        }
-        Ok(())
+        .map_err(|e| Ended::Refused(format!("rail_state: {e}")))
     }
 
     /// Gate 1's reads under the lease, each raced against its loss, then the withdrawal.
     async fn start_then(&mut self, id: u64) -> Result<Ended, Ended> {
-        self.rail_open(&format!(
-            "this session authorized, signed and posted nothing; withdrawal {id} is as the journal has it"
-        ))
-        .await?;
+        let state = self.rail_state().await?;
         let session = self.session;
         let noted = unless_lost(
             &mut self.seen,
@@ -532,10 +534,12 @@ where
             }
             Err(e) => return Err(Ended::Refused(format!("verified_run: {e}"))),
         }
-        self.withdrawal(id).await
+        self.withdrawal(id, &state).await
     }
 
-    async fn withdrawal(&mut self, id: u64) -> Result<Ended, Ended> {
+    /// The withdrawal by its state in the journal, on a rail in `state`: only an unbroadcast
+    /// preparation goes on when the rail is paused or closing ([`Self::resume`]).
+    async fn withdrawal(&mut self, id: u64, state: &RailState) -> Result<Ended, Ended> {
         let session = self.session;
         let (exchange, rail) = (&session.exchange, &session.rail);
         let listed = exchange
@@ -561,16 +565,20 @@ where
             .withdrawals
             .iter()
             .any(|w| w.id == id && w.pays.is_some());
+        let standing = format!(
+            "this session authorized, signed and posted nothing; withdrawal {id} is as the journal has it"
+        );
         match (&withdrawal.state, withdrawal.attempts.last()) {
+            (WithdrawalState::Sending, Some(attempt)) if attempt.broadcasts.is_empty() => {
+                self.resume(withdrawal, attempt, state, &standing).await
+            }
+            _ if !state.paused.is_empty() || state.closing => Err(stopped(rail, state, &standing)),
             (WithdrawalState::Requested, None) if authorized_before => {
                 Err(Ended::Refused(format!(
                     "withdrawal {id}: an earlier holder authorized it, and the listener answers no time this process could age it by"
                 )))
             }
             (WithdrawalState::Requested, None) => self.fresh(withdrawal, &listed, &watch).await,
-            (WithdrawalState::Sending, Some(attempt)) if attempt.broadcasts.is_empty() => {
-                self.resume(withdrawal, attempt).await
-            }
             (state, _) => Err(Ended::Refused(format!(
                 "withdrawal {id} is {state:?}: the adapter takes a request or an unbroadcast preparation only"
             ))),
@@ -662,10 +670,12 @@ where
         deadline: Duration,
     ) -> Result<Posted, Ended> {
         let session = self.session;
-        self.rail_open(&format!(
-            "withdrawal {id} is authorized and nothing is signed or prepared"
-        ))
-        .await?;
+        let state = self.rail_state().await?;
+        if !state.paused.is_empty() || state.closing {
+            let standing =
+                format!("withdrawal {id} is authorized and nothing is signed or prepared");
+            return Err(stopped(&session.rail, &state, &standing));
+        }
         if session.lease.now() > ask_by {
             return Err(too_old(id));
         }
@@ -722,19 +732,37 @@ where
 
     /// Gates 8 and 9 for an attempt an earlier holder prepared: its position is learned by
     /// posting the journal's bytes again, which the writer answers with the existing record.
+    ///
+    /// When `state` stops a first broadcast and the node has the bytes, they are recorded at once
+    /// ([`Self::record`]). Else a paused rail is refused with `standing`; a closing one lets a
+    /// prepared withdrawal go out (spec 3a-3, 6h).
     async fn resume(
         &mut self,
         withdrawal: &Withdrawal,
         attempt: &JournaledAttempt,
+        state: &RailState,
+        standing: &str,
     ) -> Result<Ended, Ended> {
         let id = withdrawal.id;
+        let restored = self.restored(attempt)?;
+        if attempt.kind == AttemptKind::Send
+            && let Some(stop) = state.stops(Some(&withdrawal.to))
+        {
+            let signed = restored.signed();
+            let status = unless_lost(&mut self.seen, self.session.node.status(signed)).await?;
+            if status.is_ok_and(|status| node_has(&status)) {
+                return self.record(id, signed, state, &stop).await;
+            }
+        }
+        if !state.paused.is_empty() {
+            return Err(stopped(&self.session.rail, state, standing));
+        }
         if attempt.kind != AttemptKind::Send || attempt.network_fee > self.session.fee_cap {
             return Err(Ended::Refused(format!(
                 "withdrawal {id}: the journaled attempt {} is not a send within the fee cap",
                 attempt.attempt
             )));
         }
-        let restored = self.restored(attempt)?;
         let fenced = self.fenced()?;
         let posted = self
             .gate
@@ -803,8 +831,9 @@ where
 
     /// `rail_state` once more, after the gate's wait: the first broadcast of `signed`, which pays
     /// `to`, does not start on a paused rail nor to a destination that is not an `active` owner
-    /// wallet (`RailState::stops`). The refusal says what is known of the bytes, whose `prepared` this
-    /// session wrote when `first`, and what the operator does next.
+    /// wallet (`RailState::stops`). Bytes the node has are recorded instead ([`Self::record`]). The
+    /// refusal says what is known of the bytes, whose `prepared` this session wrote when `first`, and
+    /// what the operator does next.
     async fn may_go(
         &mut self,
         id: u64,
@@ -825,26 +854,72 @@ where
         let Some(stop) = state.stops(Some(to)) else {
             return Ok(());
         };
-        let known = unless_lost(&mut self.seen, session.node.status(signed))
-            .await?
-            .map_or_else(
-                |_e| {
-                    let txid = &signed.txid;
-                    format!(
-                        "attempt {n} may be on the network: look up {txid}; the node did not say"
-                    )
-                },
-                |status| known(signed, first, &status),
-            );
+        let status = unless_lost(&mut self.seen, session.node.status(signed)).await?;
+        let status = status.map_err(|_e| {
+            let txid = &signed.txid;
+            Ended::Refused(format!(
+                "withdrawal {id}: attempt {n} may be on the network: look up {txid}; the node did not say, and this session handed it nothing; run the same command again once it answers"
+            ))
+        })?;
+        if node_has(&status) {
+            return Err(self.record(id, signed, &state, &stop).await?);
+        }
+        let known = known(signed, first, &status);
         let next = if stop.cause == "paused" {
             "; after the resume run the same command again"
         } else {
             ""
         };
-        let why = stop.why;
+        let why = stop.says("this command", false);
         Err(Ended::Refused(format!(
             "withdrawal {id}: {known}; {why}{next}"
         )))
+    }
+
+    /// Records the attempt `signed`, which the node has though `stop` in `state` starts no first
+    /// broadcast of it: `broadcast`, which the writer refuses on a paused rail and takes after a
+    /// removal, and `sent`, which it takes in both. The node is handed nothing.
+    async fn record(
+        &self,
+        id: u64,
+        signed: &Signed,
+        state: &RailState,
+        stop: &Stop,
+    ) -> Result<Ended, Ended> {
+        let exchange = &self.session.exchange;
+        let (n, txid, paused) = (signed.attempt, &signed.txid, !state.paused.is_empty());
+        let on = Broadcast::Broadcast;
+        if !paused {
+            exchange
+                .broadcast(self.fenced()?, id, n, &on, self.bound())
+                .await
+                .map_err(|e| {
+                    let out = not_recorded(n, &on);
+                    let what = format!("withdrawal {id}: {out}: look up {txid}; broadcast");
+                    refused(&what, &e)
+                })?;
+        }
+        exchange
+            .sent(self.fenced()?, id, n, txid, self.bound())
+            .await
+            .map_err(|e| {
+                let what = format!(
+                    "withdrawal {id}: attempt {n} is on the network, its sent not recorded: look up {txid}; sent"
+                );
+                refused(&what, &e)
+            })?;
+        let taken = if paused { "sent" } else { "broadcast and sent" };
+        let mut text = format!(
+            "withdrawal {id}: attempt {n} is on the network: look up {txid}; it is recorded as {taken}, and this session handed the node nothing"
+        );
+        if paused {
+            text.push_str("; the rail is paused, so the exchange takes no broadcast record of it");
+        }
+        if stop.cause != "paused" {
+            text.push_str("; its destination is no active owner wallet now, and nothing here takes the payment back");
+        }
+        text.push_str("; run nothing again: the custody service completes the withdrawal once this payment is final");
+        Ok(Ended::Recorded(text))
     }
 
     /// The journal's bytes read back and checked, then the backed-up-preparation gate, then the
@@ -853,7 +928,8 @@ where
     ///
     /// The bytes must be of the transaction `posted` names, and take the posted bytes' place in
     /// its record only through [`Posted::read_back`]. The node call goes under a fence checked
-    /// just before it and is raced against the lease's loss.
+    /// just before it, with the lease left that the custody service asks ([`RPC_BOUND`], the call's
+    /// own bound), and is raced against the lease's loss.
     async fn broadcast(
         &mut self,
         withdrawal: &Withdrawal,
@@ -891,6 +967,12 @@ where
         self.may_go(id, &withdrawal.to, gated.signed(), first)
             .await?;
         let fenced = self.fenced()?;
+        if session.lease.left().is_none_or(|left| left < RPC_BOUND) {
+            return Err(Ended::Refused(format!(
+                "withdrawal {id}: attempt {number} is not handed to the node by this session: under {} s of the lease are left; run the same command again",
+                RPC_BOUND.as_secs()
+            )));
+        }
         let answer = unless_lost(&mut self.seen, session.node.broadcast(&gated))
             .await?
             .map_err(|_e| {

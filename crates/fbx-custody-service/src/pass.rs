@@ -22,7 +22,7 @@ use crate::{
     Attempt, CallError, Clock, Dispatch, Disposition, Evidence, Exchange, Fenced, Gate,
     JournaledAttempt, Landing, Lease, Posted, Proven, Reading, Recorded, Restored, Reversal,
     Sealed, Standing, Verdict, Watch, Watched, Withdrawal, WithdrawalState, dispatch, known,
-    not_recorded,
+    node_has, not_recorded,
 };
 
 /// Confirmations that make a block final (spec 3, "Finality").
@@ -1136,19 +1136,19 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
             return Ok(false);
         };
         let (n, txid) = (signed.attempt, &signed.txid);
+        let status = match self.rail.backend.status(signed).await {
+            Ok(status) => status,
+            Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
+        };
         let known = if self.handed.contains_key(&(id, n)) {
             format!(
                 "attempt {n} was handed to the node and no broadcast is recorded: look up {txid}"
             )
         } else {
-            let status = match self.rail.backend.status(signed).await {
-                Ok(status) => status,
-                Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
-            };
             let first = self.prepared.get(&(id, n)).is_some_and(Posted::first);
             known(signed, first, &status)
         };
-        let why = format!("{known}; {}", stop.why);
+        let why = format!("{known}; {}", stop.says("this service", node_has(&status)));
         let write = (Step::Withdrawals, id, stop.cause, why.clone());
         let kept = self.writes.entry(write).or_default();
         if kept.paged.replace(self.tip.clone()).as_ref() != Some(&self.tip) {
