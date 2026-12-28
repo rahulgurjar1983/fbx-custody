@@ -331,11 +331,21 @@ keeps the last reason. Another part's lease, a drop or a dead thread stops it fo
 
 The exchange's 409 `refused` on `prepared`, `sent`, `completed`, `failed`, `paid_twice` or a reversal
 no longer ends the pass. It pages when new, then once at each new tip; refused twice the same way, it
-stands in the pass's report. A refused `broadcast` record, a lost lease and any other error still end
+stands in the pass's report. A lost lease and any other error still end
 the pass. The hot service behaves so too.
 
 - Verify: `eval "$(check/bitcoind.sh)" && eval "$(check/exchange.sh)"`, then `cargo test -p
   fbx-custody-service --locked --test withdrawals -- a_shortage a_refused a_lost_lease`: `PASS`; then
+  `check/exchange.sh stop`.
+
+## No first broadcast on a paused rail (spec 6 slice S6a part 3b-5b)
+
+Right before a first broadcast the service reads `rail_state`. On a paused rail no bytes go out but a
+cancel's, or an attempt's the network once had: one page a tip says so, and the pass goes on. After a
+pause in the last gap the page says the bytes are out. The hot service behaves so too.
+
+- Verify: `eval "$(check/bitcoind.sh)" && eval "$(check/exchange.sh)"`, then `cargo test -p
+  fbx-custody-service --locked --test withdrawals -- a_pause a_refused_broadcast`: `PASS`; then
   `check/exchange.sh stop`.
 
 ## The token's own decode (spec 6 slice S5c part 2e-2b)

@@ -450,6 +450,7 @@ pub enum Sealed<'a> {
 #[derive(Debug)]
 pub struct Posted {
     learned: Learned,
+    first: bool,
     withdrawal: String,
     attempt: u32,
     txid: String,
@@ -457,6 +458,12 @@ pub struct Posted {
 }
 
 impl Posted {
+    /// Whether this call wrote the record: no process can have broadcast the attempt before it.
+    #[must_use]
+    pub const fn first(&self) -> bool {
+        self.first
+    }
+
     /// The posted attempt's txid.
     #[must_use]
     pub fn txid(&self) -> &str {
@@ -600,6 +607,7 @@ impl Gate {
         let written = exchange.prepared(fenced, id, signed, bound).await?;
         Ok(Posted {
             learned: Self::learned(written.position, tag),
+            first: written.first,
             withdrawal: signed.withdrawal.clone(),
             attempt: signed.attempt,
             txid: signed.txid.clone(),
@@ -720,6 +728,7 @@ mod tests {
         };
         let posted = Posted {
             learned: Gate::learned(at, Some(Generation(7))),
+            first: true,
             withdrawal: "12".to_owned(),
             attempt: 1,
             txid: "posted id".to_owned(),
@@ -845,6 +854,7 @@ mod tests {
         let other = exchange();
         let exchange = exchange();
         let posted = Posted {
+            first: true,
             learned: Gate::learned(
                 Position {
                     generation: Generation(7),

@@ -320,6 +320,13 @@ pub struct Ambiguous {
     pub spender: (String, String, u64),
 }
 
+/// A send [`prepared_sends`] journaled as attempt 1 of its withdrawal.
+pub struct Prepared {
+    pub id: u64,
+    pub tx: String,
+    pub txid: String,
+}
+
 fn account_id() -> AccountId {
     let mut bytes = [0u8; 16];
     for (i, b) in bytes.iter_mut().enumerate() {
@@ -524,13 +531,14 @@ async fn chained(chain: &Chain, backend: &BitcoinNode, how: Contradiction) -> Ch
     }
 }
 
-/// The journal up to the account's credited deposit: launched 24 hours and 56 minutes ago, the
-/// account enrolled and an owner wallet added then (active 24 hours and a minute later, the
+/// The journal up to the account's credited deposits: launched 24 hours and 56 minutes ago, the
+/// account enrolled and the owner wallets added then (active 24 hours and a minute later, the
 /// writer's inventory delay with a minute's margin, before the authorization 40 minutes ago),
 /// the BTC house address and
-/// the account's seat address signed by both operators, the deposit credited and the deposit
-/// cursor after it.
-fn funded(c: &Chained) -> Fixture {
+/// the account's seat address signed by both operators, each of `made`'s deposits credited and
+/// the deposit cursor after them.
+fn funded(made: &[Chained]) -> Fixture {
+    let c = made.last().expect("a deposit");
     let launched = time_ago(Duration::from_mins(24 * 60 + 56));
     let active = time_ago(Duration::from_mins(55));
     let asked = time_ago(Duration::from_mins(50));
@@ -550,13 +558,10 @@ fn funded(c: &Chained) -> Fixture {
         None,
         &launched,
     );
-    fixture.push_signed(
-        None,
-        "owner_wallet_added",
-        json!({"active_at": active, "address": c.owner, "evidence": EVIDENCE, "nonce": nonce(), "rail": RAIL}),
-        None,
-        &launched,
-    );
+    for c in made {
+        let body = json!({"active_at": active, "address": c.owner, "evidence": EVIDENCE, "nonce": nonce(), "rail": RAIL});
+        fixture.push_signed(None, "owner_wallet_added", body, None, &launched);
+    }
     fixture.push_signed(
         Some(ACCOUNT),
         "deposit_address",
@@ -564,6 +569,18 @@ fn funded(c: &Chained) -> Fixture {
         Some(ACCOUNT),
         &asked,
     );
+    for (n, c) in (1..).zip(made) {
+        credited(&mut fixture, c, n);
+    }
+    let position = json!({"hash": c.cursor.0, "height": c.cursor.1});
+    let body = json!({"feed": "deposits", "position": position, "rail": RAIL});
+    fixture.push(None, "custody_cursor", &body, &asked);
+    fixture
+}
+
+/// `c`'s deposit credited, the account's `n`th.
+fn credited(fixture: &mut Fixture, c: &Chained, n: u64) {
+    let asked = time_ago(Duration::from_mins(50));
     fixture.push(
         Some(ACCOUNT),
         "deposit_credited",
@@ -579,44 +596,40 @@ fn funded(c: &Chained) -> Fixture {
         }),
         &asked,
     );
-    fixture.push(
-        Some(ACCOUNT),
-        "balance",
-        &json!({"asset": "BTC", "available": DEPOSIT.to_string(), "book": null, "held": "0", "reserved": "0"}),
-        &asked,
-    );
-    fixture.push(
-        None,
-        "custody_cursor",
-        &json!({"feed": "deposits", "position": {"hash": c.cursor.0, "height": c.cursor.1}, "rail": RAIL}),
-        &asked,
-    );
-    fixture
+    balance(fixture, n, 0, &asked);
 }
 
-/// The withdrawal of [`AMOUNT`] to the owner wallet asked, authorized and prepared under
-/// [`FENCE`], sent when `how` sent it, then failed by a report whose spender no attempt of ours
-/// relates to. Gives its id.
-fn withdrawal(fixture: &mut Fixture, c: &Chained, how: Contradiction) -> u64 {
-    let asked = time_ago(Duration::from_mins(50));
-    let authorized = time_ago(Duration::from_mins(40));
-    let sent = time_ago(Duration::from_mins(39));
-    let failed = time_ago(Duration::from_mins(30));
-    let id = fixture.push(
-        Some(ACCOUNT),
-        "withdrawal_requested",
-        &json!({"amount": AMOUNT.to_string(), "client_id": 1, "fee": "0", "rail": RAIL, "to": c.owner}),
-        &asked,
-    );
+/// The account's balance at `time` after `deposits` credits, `held` withdrawals of it open.
+fn balance(fixture: &mut Fixture, deposits: u64, held: u64, time: &str) {
+    let available = deposits * DEPOSIT - held * AMOUNT;
     fixture.push(
         Some(ACCOUNT),
         "balance",
         &json!({
-            "asset": "BTC", "available": (DEPOSIT - AMOUNT).to_string(), "book": null,
-            "held": AMOUNT.to_string(), "reserved": "0",
+            "asset": "BTC", "available": available.to_string(), "book": null,
+            "held": (held * AMOUNT).to_string(), "reserved": "0",
         }),
+        time,
+    );
+}
+
+/// The account's withdrawal `n` of [`AMOUNT`] to `c`'s owner wallet asked, `deposits` credited
+/// before it. Gives its id.
+fn asked(fixture: &mut Fixture, c: &Chained, n: u64, deposits: u64) -> u64 {
+    let asked = time_ago(Duration::from_mins(50));
+    let id = fixture.push(
+        Some(ACCOUNT),
+        "withdrawal_requested",
+        &json!({"amount": AMOUNT.to_string(), "client_id": n, "fee": "0", "rail": RAIL, "to": c.owner}),
         &asked,
     );
+    balance(fixture, deposits, n, &asked);
+    id
+}
+
+/// `c`'s send authorized as attempt 1 of withdrawal `id` under [`FENCE`].
+fn authorized(fixture: &mut Fixture, c: &Chained, id: u64) {
+    let authorized = time_ago(Duration::from_mins(40));
     fixture.push(
         Some(ACCOUNT),
         "attempt_authorized",
@@ -626,16 +639,35 @@ fn withdrawal(fixture: &mut Fixture, c: &Chained, how: Contradiction) -> u64 {
         }),
         &authorized,
     );
+}
+
+/// `c`'s send prepared as attempt 1 of withdrawal `id` under [`FENCE`].
+fn prepared(fixture: &mut Fixture, c: &Chained, id: u64) {
+    let body = json!({
+        "attempt": 1, "change": 1, "expiry": null, "fence": FENCE, "id": id, "kind": "send",
+        "network_fee": FEE.to_string(), "tx": c.send_hex, "txid": c.send_txid,
+    });
+    let at = time_ago(Duration::from_mins(40));
+    fixture.push(Some(ACCOUNT), "withdrawal_prepared", &body, &at);
+}
+
+/// The network's answer `result` to attempt 1 of withdrawal `id`.
+fn answered(fixture: &mut Fixture, id: u64, result: &str) {
+    let body = json!({"attempt": 1, "id": id, "reason": null, "result": result});
+    let at = time_ago(Duration::from_mins(39));
+    fixture.push(Some(ACCOUNT), "withdrawal_broadcast", &body, &at);
+}
+
+/// The withdrawal of [`AMOUNT`] to the owner wallet asked, authorized and prepared under
+/// [`FENCE`], sent when `how` sent it, then failed by a report whose spender no attempt of ours
+/// relates to. Gives its id.
+fn withdrawal(fixture: &mut Fixture, c: &Chained, how: Contradiction) -> u64 {
+    let sent = time_ago(Duration::from_mins(39));
+    let failed = time_ago(Duration::from_mins(30));
+    let id = asked(fixture, c, 1, 1);
+    authorized(fixture, c, id);
     if how != Contradiction::UnpreparedSend {
-        fixture.push(
-            Some(ACCOUNT),
-            "withdrawal_prepared",
-            &json!({
-                "attempt": 1, "change": 1, "expiry": null, "fence": FENCE, "id": id, "kind": "send",
-                "network_fee": FEE.to_string(), "tx": c.send_hex, "txid": c.send_txid,
-            }),
-            &authorized,
-        );
+        prepared(fixture, c, id);
     }
     if matches!(
         how,
@@ -643,12 +675,7 @@ fn withdrawal(fixture: &mut Fixture, c: &Chained, how: Contradiction) -> u64 {
             | Contradiction::SentNamedElsewhere
             | Contradiction::UnpreparedBump
     ) {
-        fixture.push(
-            Some(ACCOUNT),
-            "withdrawal_broadcast",
-            &json!({"attempt": 1, "id": id, "reason": null, "result": "broadcast"}),
-            &sent,
-        );
+        answered(fixture, id, "broadcast");
         fixture.push(
             Some(ACCOUNT),
             "withdrawal_sent",
@@ -697,8 +724,48 @@ fn withdrawal(fixture: &mut Fixture, c: &Chained, how: Contradiction) -> u64 {
 /// says.
 pub async fn ambiguous(chain: &Chain, backend: &BitcoinNode, how: Contradiction) -> Ambiguous {
     let c = chained(chain, backend, how).await;
-    let mut fixture = funded(&c);
+    let mut fixture = funded(std::slice::from_ref(&c));
     let id = withdrawal(&mut fixture, &c, how);
+    built(c, fixture, id)
+}
+
+/// Builds, over real regtest transactions, a pilot-rules journal with one withdrawal for each of
+/// `made`, its ids rising, over a coin of its own: the chain as [`chained`] leaves it, the send
+/// prepared, and then each result named. None has a `sent` or a failure.
+async fn prepared_sends(
+    chain: &Chain,
+    backend: &BitcoinNode,
+    made: &[(Contradiction, &[&str])],
+) -> (Ambiguous, Vec<Prepared>) {
+    let mut coins = Vec::new();
+    for (how, _) in made {
+        coins.push(chained(chain, backend, *how).await);
+    }
+    let mut fixture = funded(&coins);
+    let deposits = u64::try_from(coins.len()).expect("in range");
+    let ids: Vec<u64> = (1..)
+        .zip(&coins)
+        .map(|(n, c)| asked(&mut fixture, c, n, deposits))
+        .collect();
+    for (c, id) in coins.iter().zip(&ids) {
+        authorized(&mut fixture, c, *id);
+        prepared(&mut fixture, c, *id);
+    }
+    for ((_, results), id) in made.iter().zip(&ids) {
+        for result in *results {
+            answered(&mut fixture, *id, result);
+        }
+    }
+    let sends = coins.iter().zip(&ids).map(|(c, id)| Prepared {
+        id: *id,
+        tx: c.send_hex.clone(),
+        txid: c.send_txid.clone(),
+    });
+    let sends = sends.collect();
+    (built(coins.remove(0), fixture, ids[0]), sends)
+}
+
+fn built(c: Chained, fixture: Fixture, id: u64) -> Ambiguous {
     Ambiguous {
         house_coin: c.house_coin.clone(),
         fixture,
@@ -786,6 +853,23 @@ impl PilotWorld {
     pub async fn new(how: Contradiction) -> Self {
         let chain = Chain::start();
         let ambiguous = ambiguous(&chain, &chain.backend().await, how).await;
+        Self::start(chain, ambiguous).await
+    }
+
+    /// A world on the journal [`prepared_sends`] builds, every record of it inside the verified
+    /// run. Its exchange has started again on it: a resume waits for the audit of the archive that
+    /// a start makes, and the first start finds none.
+    pub async fn of_sends(made: &[(Contradiction, &[&str])]) -> (Self, Vec<Prepared>) {
+        let chain = Chain::start();
+        let (first, sends) = prepared_sends(&chain, &chain.backend().await, made).await;
+        let mut world = Self::start(chain, first).await;
+        world.verify_fixture().await;
+        world.restart().await;
+        world.verify_fixture().await;
+        (world, sends)
+    }
+
+    async fn start(chain: Chain, ambiguous: Ambiguous) -> Self {
         let pki = Pki::new();
         let authority = Authority::new();
         let operator = authority.leaf(ExtendedKeyUsagePurpose::ClientAuth);
@@ -975,6 +1059,11 @@ impl PilotWorld {
 
     /// The withdrawal as the exchange's `watch` shows it.
     pub async fn watched(&self) -> Value {
+        self.watched_as(self.ambiguous.id).await
+    }
+
+    /// Withdrawal `id` as the exchange's `watch` shows it.
+    pub async fn watched_as(&self, id: u64) -> Value {
         let watch = self
             .pki
             .read(
@@ -986,7 +1075,7 @@ impl PilotWorld {
             .as_array()
             .expect("withdrawals")
             .iter()
-            .find(|w| w["id"] == self.ambiguous.id)
+            .find(|w| w["id"] == id)
             .cloned()
             .expect("the fixture's withdrawal")
     }
@@ -1018,14 +1107,36 @@ impl PilotWorld {
             outcome,
             (block, *height),
         );
-        self.pki
-            .post_as(
-                &self.operator,
-                self.server.operator_port.expect("the operator listener"),
-                "/operator/v1/pilot/attempt_resolved",
-                &body,
-            )
-            .await
+        self.operate("attempt_resolved", &body).await
+    }
+
+    async fn operate(&self, kind: &str, body: &Value) -> (u16, Value) {
+        let port = self.server.operator_port.expect("the operator listener");
+        let path = format!("/operator/v1/pilot/{kind}");
+        self.pki.post_as(&self.operator, port, &path, body).await
+    }
+
+    /// One operator's pause of the rail, journaled.
+    pub async fn pause(&self) {
+        let body = json!({"cause": "operator", "nonce": nonce(), "rail": RAIL});
+        let mut body = self.ambiguous.fixture.signed("rail_paused", None, body);
+        let signatures = body["operators"].as_array_mut().expect("signatures");
+        signatures.truncate(1);
+        let (status, answer) = self.operate("rail_paused", &body).await;
+        assert_eq!(status, 200, "the pause: {answer}");
+    }
+
+    /// Both operators' resume of the rail, journaled once the exchange has audited its archive.
+    pub async fn resume(&self) {
+        let body = json!({"nonce": nonce(), "rail": RAIL});
+        let body = self.ambiguous.fixture.signed("rail_resumed", None, body);
+        crate::common::poll("the resume", Duration::from_mins(1), || async {
+            let (status, answer) = self.operate("rail_resumed", &body).await;
+            let early = answer.to_string().contains("finishes checking the archive");
+            assert!(status == 200 || early, "the resume: {status} {answer}");
+            (status == 200).then_some(())
+        })
+        .await;
     }
 
     /// The coins the fixture's send left at the owner wallet, in satoshis.

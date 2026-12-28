@@ -11,6 +11,8 @@ mod chain;
 
 mod pilot;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,6 +29,7 @@ use fbx_custody_service::{
     Attempt, Dispatch, Evidence, Exchange, Fenced, Holder, Lease, Proven, Recorded, Renewal,
     SystemClock, TICK, TestClock, Verdict, WithdrawalState, dispatch,
 };
+use pilot::Contradiction::{PaidSendNamed, StrangersSpend, UnsentNamedElsewhere};
 use serde_json::{Value, json};
 
 const RAIL: &str = "BTC/bitcoin-regtest";
@@ -5715,4 +5718,280 @@ async fn a_lost_lease_or_answer_still_ends_the_pass() {
             assert_eq!(done, i <= n, "{answer:?}: withdrawal {id}: {reports:?}");
         }
     }
+}
+
+const RAIL_STATE: &str = "/internal/v1/rail_state";
+
+/// The details of the pages of `cause`.
+fn told(reports: &[Report], cause: &str) -> Vec<String> {
+    let all = pages(reports).into_iter().filter(|p| p.cause == cause);
+    all.map(|p| p.detail).collect()
+}
+
+/// The page of `send` on a paused rail: handed over by this service, or else the node `has` it or
+/// not.
+fn waits(send: &pilot::Prepared, has: Option<&str>) -> String {
+    let (id, txid) = (send.id, &send.txid);
+    let known = has.map_or_else(
+        || format!("was handed to the node and no broadcast is recorded: look up {txid}"),
+        |has| format!("may be on the network: look up {txid}; the node {has} it now"),
+    );
+    format!("withdrawal {id}: attempt 1 {known}; the rail is paused (operator), nothing goes out")
+}
+
+/// The results journaled for attempt 1 of withdrawal `id`, and whether it has its `sent`.
+async fn first_attempt(world: &pilot::PilotWorld, id: u64) -> (Vec<String>, bool) {
+    let attempt = &world.watched_as(id).await["attempts"][0];
+    (results(attempt), attempt["sent"] == true)
+}
+
+/// Holds the gate's read that follows the next `prepared`, and gives what lets it go.
+fn hold_gate(rewriter: &Rewriter) -> tokio::sync::mpsc::UnboundedReceiver<Sender<()>> {
+    let (reached, gate) = tokio::sync::mpsc::unbounded_channel();
+    let step = Arc::new(AtomicUsize::new(0));
+    let next = Arc::clone(&step);
+    let at = |step: &AtomicUsize, n| {
+        let moved = step.compare_exchange(n, n + 1, Ordering::SeqCst, Ordering::SeqCst);
+        moved.is_ok()
+    };
+    rewriter.rewrite("/internal/v1/prepared", move |_| {
+        at(&next, 0);
+    });
+    rewriter.rewrite("/internal/v1/verified_run", move |_| {
+        if at(&step, 1) {
+            let (go, wait) = std::sync::mpsc::channel();
+            reached.send(go).expect("the test waits");
+            tokio::task::block_in_place(|| wait.recv().expect("let go"));
+        }
+    });
+    gate
+}
+
+/// The operator's pause is journaled while the first withdrawal's gate read is under way. No bytes
+/// of it go out, by the after-prepared table or, for the second, which a stranger's spend made
+/// dead, by the once more a dead attempt gets. The third was broadcast before its newest result, so
+/// it goes out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_rail_gets_no_first_broadcast() {
+    let made: [(_, &[&str]); 3] = [
+        (UnsentNamedElsewhere, &[]),
+        (StrangersSpend, &[]),
+        (UnsentNamedElsewhere, &["broadcast", "unknown"]),
+    ];
+    let (world, sends) = pilot::PilotWorld::of_sends(&made).await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let backend = BitcoinNode::connect(world.chain.rpc_at(&node.url, &world.chain.wallet_name));
+    let rewriter = Rewriter::start(&world.pki, world.server.custody_port).await;
+    let mut gate = hold_gate(&rewriter);
+    let client = world.pki.client_of(rewriter.port);
+    let mut service = World::custodian(client, world.holder, backend.await.expect("a backend"));
+    world.chain.mine_empty(1);
+    assert_eq!(service.tick().await[0].end, End::NewGeneration);
+    let (mut reports, ()) = tokio::join!(service.tick(), async {
+        let go = gate.recv().await.expect("the gate's read");
+        world.pause().await;
+        go.send(()).expect("the read waits");
+    });
+    let handed = |n: usize| broadcasts_of(&node, &sends[n].tx);
+    assert_eq!(handed(0), 0, "no first broadcast after a pause was read");
+    assert_eq!(handed(1), 0, "nor a dead attempt's");
+    assert_eq!(handed(2), 1, "one the network had goes out");
+    let waits = [0, 1].map(|n| waits(&sends[n], Some("does not have")));
+    assert_eq!(told(&reports, "paused"), waits);
+    reports.extend(ticks(&mut service, 2).await);
+    assert_eq!(told(&reports, "paused"), waits, "once at a tip");
+    world.chain.mine_empty(1);
+    let next = ticks(&mut service, 2).await;
+    assert_eq!(told(&next, "paused"), waits, "once at the next");
+    reports.extend(next);
+    let clean = |r: &Report| r.end == End::Clean && r.standing.is_empty();
+    assert!(reports.iter().all(clean), "{reports:?}");
+    assert_eq!((handed(0), handed(1)), (0, 0));
+    assert_eq!(first_attempt(&world, sends[0].id).await, (vec![], false));
+    let again = ["broadcast", "unknown", "broadcast"].map(str::to_owned);
+    assert_eq!(
+        first_attempt(&world, sends[2].id).await,
+        (again.to_vec(), true)
+    );
+
+    world.resume().await;
+    tick_until(&mut service, "the first broadcast", async || {
+        first_attempt(&world, sends[0].id).await.1
+    })
+    .await;
+    assert_eq!(first_attempt(&world, sends[0].id).await.0, ["broadcast"]);
+    assert_eq!(handed(0), 1, "it goes out once");
+}
+
+/// The pause is journaled while the node has the bytes, as a call handed over before it may land. A
+/// new service, which remembers nothing of it, gives the attempt its `sent` alone.
+#[tokio::test]
+async fn a_refused_broadcast_leaves_the_other_withdrawals() {
+    let made: [(_, &[&str]); 2] = [(UnsentNamedElsewhere, &[]), (PaidSendNamed, &["broadcast"])];
+    let (world, sends) = pilot::PilotWorld::of_sends(&made).await;
+    let (one, two) = (sends[0].id, sends[1].id);
+    assert!(one < two, "the refused one is served first");
+    world.chain.mine(6);
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut service = world.service_through(&node.url, FEE_CAP).await;
+    assert_eq!(service.tick().await[0].end, End::NewGeneration);
+    node.hold("sendrawtransaction");
+    let (reports, ()) = tokio::join!(service.tick(), async {
+        node.reached("sendrawtransaction", NodeStep::Arrived, 1)
+            .await;
+        world.pause().await;
+        node.release("sendrawtransaction");
+    });
+    assert_eq!(standing(&reports, Step::Withdrawals), "", "refused once");
+    assert_eq!(world.watched_as(two).await["state"], "completed");
+    let page = refused(&reports);
+    let out = "attempt 1's bytes are on the network, not recorded";
+    assert!(page.len() == 1 && page[0].ends_with(out), "{page:?}");
+    assert_eq!(first_attempt(&world, one).await, (vec![], false));
+
+    let handed = || broadcasts_of(&node, &sends[0].tx);
+    let mut again = world.service_through(&node.url, FEE_CAP).await;
+    let mut later = ticks(&mut again, 3).await;
+    assert_eq!(handed(), 1, "none from a new service while paused");
+    assert_eq!(first_attempt(&world, one).await, (vec![], true));
+    world.resume().await;
+    later.extend(ticks(&mut service, 2).await);
+    assert_eq!(handed(), 1, "nor twice in one block");
+    world.pause().await;
+    world.chain.mine_empty(1);
+    later.extend(ticks(&mut service, 2).await);
+    assert_eq!(handed(), 1, "nor in the next while paused");
+    world.resume().await;
+    later.extend(ticks(&mut service, 3).await);
+    none_failed(&later);
+    assert_eq!(refused(&later), Vec::<String>::new(), "paged once");
+    let paused = [waits(&sends[0], Some("has")), waits(&sends[0], None)];
+    assert_eq!(told(&later, "paused"), paused, "never `not broadcast`");
+    let recorded = (vec!["broadcast".to_owned()], true);
+    assert_eq!(first_attempt(&world, one).await, recorded);
+    assert_eq!(handed(), 2, "once more to be recorded");
+}
+
+/// The node takes the bytes and the record's answer is a 503, as the pause is journaled: the page
+/// says that they were handed over, and a new service's that they may be out. Then the pause meets
+/// bytes the node refuses.
+#[tokio::test]
+async fn a_pause_page_says_what_is_known_of_the_bytes() {
+    let made: [(_, &[&str]); 2] = [(UnsentNamedElsewhere, &[]), (StrangersSpend, &[])];
+    let (world, sends) = pilot::PilotWorld::of_sends(&made).await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let send = "sendrawtransaction";
+    let rewriter = Rewriter::start(&world.pki, world.server.custody_port).await;
+    rewriter.answer_status("/internal/v1/broadcast", 503);
+    let backend = BitcoinNode::connect(world.chain.rpc_at(&node.url, &world.chain.wallet_name));
+    let client = world.pki.client_of(rewriter.port);
+    let mut service = World::custodian(client, world.holder, backend.await.expect("a backend"));
+    world.chain.mine_empty(1);
+    assert_eq!(service.tick().await[0].end, End::NewGeneration);
+    node.hold(send);
+    let (lost, ()) = tokio::join!(service.tick(), async {
+        node.reached(send, NodeStep::Arrived, 1).await;
+        world.pause().await;
+        node.release(send);
+    });
+    assert!(matches!(lost[0].end, End::Failed { .. }), "{lost:?}");
+    let dead = waits(&sends[1], Some("does not have"));
+    let told_by = told(&ticks(&mut service, 2).await, "paused");
+    assert_eq!(told_by, [waits(&sends[0], None), dead.clone()]);
+    let mut again = world.service_through(&node.url, FEE_CAP).await;
+    let told_by = told(&ticks(&mut again, 3).await, "paused");
+    assert_eq!(told_by, [waits(&sends[0], Some("has")), dead]);
+
+    world.resume().await;
+    node.hold(send);
+    let (reports, ()) = tokio::join!(again.tick(), async {
+        node.reached(send, NodeStep::Arrived, 2).await;
+        node.let_through(send);
+        node.reached(send, NodeStep::Arrived, 3).await;
+        world.pause().await;
+        node.release(send);
+    });
+    let page = refused(&reports);
+    let out = "; attempt 1's bytes went to the node, its answer not recorded: Refused {";
+    assert!(page.len() == 1 && page[0].contains(out), "{page:?}");
+}
+
+/// An answer with no `paused` ends the pass; one that comes with 9 s of lease left starts no
+/// broadcast. An attempt this service prepared and never handed over is known not to be broadcast,
+/// until the node has it.
+#[tokio::test]
+async fn a_pause_read_that_fails_or_is_late_starts_no_broadcast() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let (id, to, user, attempt) = prepared_and_stopped(&world, holder, 2).await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let rewriter = Rewriter::start(&world.pki, world.server.custody_port).await;
+    let clock = TestClock::default();
+    let (fault, moved) = (Arc::new(AtomicUsize::new(1)), clock.clone());
+    let set = Arc::clone(&fault);
+    rewriter.rewrite(RAIL_STATE, move |body| match set.load(Ordering::SeqCst) {
+        1 => *body = json!({"closing": false, "funding_stop": false, "house": null}),
+        2 => moved.advance(TO_9_S_LEFT),
+        3 => body["paused"] = json!([{"cause": "operator"}]),
+        _ => {}
+    });
+    let backend = BitcoinNode::connect(world.chain.rpc_at(&node.url, &world.chain.wallet_name));
+    let rail = Rail {
+        id: RAIL.to_owned(),
+        backend: backend.await.expect("a backend"),
+    };
+    let client = world.pki.client_of(rewriter.port);
+    let lease = Lease::new(holder, clock);
+    let mut service = Service::new(client, lease, vec![rail], 144).fee_cap(FEE_CAP);
+    let tx = attempt["tx"].as_str().expect("bytes");
+    world.chain.mine_empty(1);
+    assert_eq!(service.tick().await[0].end, End::NewGeneration);
+    let failed = service.tick().await;
+    assert_eq!(broadcasts_of(&node, tx), 0, "not read is not unpaused");
+    let ended = matches!(&failed[0].end, End::Failed { step, .. } if *step == Step::Withdrawals);
+    assert!(ended, "{failed:?}");
+    fault.store(2, Ordering::SeqCst);
+    let late = service.tick().await;
+    assert_eq!(late[0].end, End::ShortLease { call: "broadcast" });
+    assert_eq!(broadcasts_of(&node, tx), 0);
+    fault.store(0, Ordering::SeqCst);
+    timed_until(&mut service, "the broadcast", async |_| {
+        results(&world.attempts(id).await[0]) == ["broadcast"]
+    })
+    .await;
+    assert_eq!(broadcasts_of(&node, tx), 1);
+
+    fault.store(3, Ordering::SeqCst);
+    let two = user.withdraw_with(&to, AMOUNT, 2).await;
+    let mut page = Vec::new();
+    timed_until(&mut service, "the pause", async |reports| {
+        page = told(reports, "paused");
+        !page.is_empty()
+    })
+    .await;
+    let known = "is not broadcast; the rail is paused (operator), nothing goes out";
+    assert_eq!(page, [format!("withdrawal {two}: attempt 1 {known}")]);
+    let bytes = world.attempts(two).await[0]["tx"].clone();
+    world.chain.send_raw(bytes.as_str().expect("bytes"));
+    let page = told(&service.tick().await, "paused");
+    assert!(page.len() == 1 && page[0].contains("the node has it now"));
+}
+
+#[tokio::test]
+async fn a_paused_rail_still_sends_a_cancel() {
+    let world = pilot::PilotWorld::new(pilot::Contradiction::UnsentNamedElsewhere).await;
+    world.pause().await;
+    world.verify_head().await;
+    let mut service = world.service_capped(5_000).await;
+    let (cancel, mut reports) = until_cancel_prepared(&world, &mut service).await;
+    world.verify_head().await;
+    let sent = tick_until(&mut service, "the cancel recorded", async || {
+        let cancels = world.attempts_of("cancel").await;
+        results(&cancels[0]) == ["broadcast"]
+    });
+    reports.extend(sent.await);
+    none_failed(&reports);
+    let txid = cancel["txid"].as_str().expect("a txid").to_owned();
+    assert!(world.chain.mempool().contains(&txid));
+    assert_eq!(told(&reports, "paused"), Vec::<String>::new());
 }
