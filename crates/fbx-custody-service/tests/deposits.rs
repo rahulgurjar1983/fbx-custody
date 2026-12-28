@@ -18,7 +18,7 @@ use common::{Pki, Proxy, REGTEST, Server, User, owner_file};
 use fbx_custody_api::Custody;
 use fbx_custody_node::BitcoinNode;
 use fbx_custody_service::pass::{End, Page, Rail, Report, Service, Step};
-use fbx_custody_service::{Exchange, Holder, Lease, Renewal, SystemClock, TICK};
+use fbx_custody_service::{Exchange, Holder, Lease, Renewal, SystemClock, TICK, Verdict};
 use serde_json::{Value, json};
 use tokio::io::AsyncBufReadExt;
 use tokio::process::Command;
@@ -513,6 +513,12 @@ async fn no_verified_position_stops_broadcasts_and_cursors() {
         service.tick().await;
     }
     assert_eq!(world.cursor().await, None, "still no cursor moves");
+    let last = service.tick().await;
+    assert_eq!(
+        (&last[0].end, &last[0].backup),
+        (&End::Clean, &Some(Verdict::NoVerifiedRun)),
+        "a clean pass says that no verified run was there"
+    );
 }
 
 #[tokio::test]

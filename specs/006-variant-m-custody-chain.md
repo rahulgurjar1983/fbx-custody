@@ -542,7 +542,8 @@ lines, its owner red first on hosted CI):
 | 2b | Daemon and laptop targets (closed start-up) and the release artifact checker | `the_money_release_cannot_open_or_sign_with_the_hot_wallet` (built: `check/release_graph.py`, `manual/tests/closed_start.rs`) |
 | 3a | Atomic renewal; a dead epoch never comes back | `a_late_renewal_cannot_republish_a_dead_epoch` (built: `service/tests/service.rs`) |
 | 3b-1 | An epoch has one owner and one lease; a blocked output holds no lease lock; the release graph takes third-party packages from crates.io's index only | `a_lease_epoch_has_one_owner`, `an_epoch_of_another_lease_is_refused`, `an_epoch_reads_its_clock_under_the_lock`, `a_blocked_output_does_not_stop_a_drop_or_a_check` (built: `service/tests/service.rs`, `check/release_graph.py`) |
-| 3b-2 | Supervisor on its own thread; bounded monitor progress | `a_blocked_device_cannot_keep_a_dead_monitor_alive` |
+| 3b-2a | Bounded monitor progress, checked in the step that publishes a renewal; a handle that neither takes nor renews and ends only its own epoch; the keyless service has no `renew` | `only_a_complete_round_is_progress`, `no_renewal_is_published_after_the_progress_deadline`, `a_handle_ends_only_the_epoch_it_was_given` (built: `service/tests/service.rs`) |
+| 3b-2b | Supervisor on its own thread, the lease's only taker and renewer, which ends the epoch when progress is late | `a_blocked_device_cannot_keep_a_dead_monitor_alive` |
 | 3c | Incomplete passes, fenced pause, takeover | `an_overrun_never_pauses_under_a_lost_lease`, `a_second_holder_acquires_while_the_device_is_blocked` |
 | 4a | Serialized authorization, first-write restriction, one-use offers | `a_reconnect_or_replacement_invalidates_the_old_offer` |
 | 4b | Signed reply checks, bounded preparation, unknown outcomes | `a_lost_lease_discards_a_laptops_reply` |
@@ -565,6 +566,14 @@ dropped it a moment later.
 Two points slice 3b-1 leaves as they are. The hot service's `Lease::renew`, answered after a drop,
 still clears a hold a clone took since (only the hot service calls it, from one task). And
 `NotHeld::Over` still names both an ended epoch and a passed deadline: 3a's owner asserts it for both.
+
+What slice 3b-2a counts as progress. A pass or a reconciliation is complete only when it ended
+`Clean`, and a pass that found no verified run is not, because its cursor could not move. A step the
+exchange refused still ends `Clean`: the monitor works, and it pages when the refusal repeats. A pass
+that had nothing to ask the gate says so (`Report::backup` is `None`) and counts. No userspace
+watchdog runs while the whole machine is suspended. The boot clock counts that time, so every
+absolute deadline is checked again on resume, before anything is published. The pass still drops the
+lease without naming its epoch on a 409 `lease`, and compares tokens, not epochs: 3c.
 
 **Can start now against today's exchange:** S5a, S5b, S5c, S6-18 (review in parts), S6a0,
 S6a (transport and lease; explicit profile and journal read for money launch waits in S6f1),

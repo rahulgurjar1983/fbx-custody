@@ -16,10 +16,12 @@ use fbx_custody_api::{
     Identity, Outpoint, Pending, Reserved, Signed, Status, Terms, Tip,
 };
 
+#[cfg(feature = "hot-wallet")]
+use crate::Renewal;
 use crate::{
     Attempt, CallError, Clock, Dispatch, Disposition, Evidence, Exchange, Fenced, Gate,
-    JournaledAttempt, Landing, Lease, Posted, Proven, Reading, Recorded, Renewal, Restored,
-    Reversal, Sealed, Standing, Verdict, Watch, Watched, Withdrawal, WithdrawalState, dispatch,
+    JournaledAttempt, Landing, Lease, Posted, Proven, Reading, Recorded, Restored, Reversal,
+    Sealed, Standing, Verdict, Watch, Watched, Withdrawal, WithdrawalState, dispatch,
 };
 
 /// Confirmations that make a block final (spec 3, "Finality").
@@ -193,6 +195,8 @@ pub struct Report {
     pub pages: Vec<Page>,
     /// The deposits it sent as `pending`, own change left out.
     pub pending: Vec<Pending>,
+    /// The worst the verified-run gate answered in the pass: `None` when it was not asked.
+    pub backup: Option<Verdict>,
 }
 
 /// What one asset's reconciliation did (6f).
@@ -299,7 +303,8 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
         &self.lease
     }
 
-    /// One renewal of the lease.
+    /// One renewal of the lease. A build without `hot-wallet` renews an epoch, not through this.
+    #[cfg(feature = "hot-wallet")]
     pub async fn renew(&mut self) -> Renewal {
         self.lease.renew(&self.exchange).await
     }
@@ -340,6 +345,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
                 flying: Vec::new(),
                 pages: Vec::new(),
                 pending: Vec::new(),
+                backup: None,
                 policy: PhantomData::<P>,
             };
             let report = run.run().await;
@@ -763,6 +769,7 @@ struct Run<'a, C, B, P> {
     flying: Vec<(u64, u32, u64)>,
     pages: Vec<Page>,
     pending: Vec<Pending>,
+    backup: Option<Verdict>,
     policy: PhantomData<P>,
 }
 
@@ -938,6 +945,16 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
             end,
             pages: self.pages,
             pending: self.pending,
+            backup: self.backup,
+        }
+    }
+
+    /// Keeps the worst of what the gate answered in this pass.
+    fn asked(&mut self, verdict: Verdict) {
+        let better = verdict == Verdict::Inside
+            || self.backup == Some(Verdict::NoVerifiedRun) && verdict == Verdict::Outside;
+        if self.backup.is_none() || !better {
+            self.backup = Some(verdict);
         }
     }
 
@@ -1259,11 +1276,14 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         if cursor.as_ref() == Some(&next) {
             return Ok(());
         }
-        match self
+        let checked = self
             .gate
             .check_all(self.exchange, &learned, self.lease.bound())
-            .await
-        {
+            .await;
+        if let Ok(verdict) = &checked {
+            self.asked(verdict.clone());
+        }
+        match checked {
             Ok(Verdict::Inside) => {}
             Ok(Verdict::Outside | Verdict::NoVerifiedRun) => return Ok(()),
             Ok(Verdict::NewGeneration) => return Err(End::NewGeneration),
@@ -3227,11 +3247,14 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
                 ),
             ));
         };
-        let gated = match self
+        let gated = self
             .gate
             .gated(self.exchange, &prepared, self.lease.bound())
-            .await
-        {
+            .await;
+        if let Ok(gated) = &gated {
+            self.asked(gated.as_ref().err().cloned().unwrap_or(Verdict::Inside));
+        }
+        let gated = match gated {
             Ok(Ok(gated)) => gated,
             Ok(Err(Verdict::Inside | Verdict::Outside | Verdict::NoVerifiedRun)) => {
                 return Ok(None);

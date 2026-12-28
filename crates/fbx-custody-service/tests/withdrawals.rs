@@ -24,7 +24,7 @@ use fbx_custody_node::BitcoinNode;
 use fbx_custody_service::pass::{End, Page, Point, Rail, Report, Service};
 use fbx_custody_service::{
     Attempt, Dispatch, Evidence, Exchange, Fenced, Holder, Lease, Proven, Recorded, Renewal,
-    SystemClock, TICK, TestClock, WithdrawalState, dispatch,
+    SystemClock, TICK, TestClock, Verdict, WithdrawalState, dispatch,
 };
 use serde_json::{Value, json};
 
@@ -3901,6 +3901,8 @@ async fn a_pilot_journal_ends_an_unsent_ambiguous_attempt_by_its_own_cancel_once
         world.chain.mempool().is_empty(),
         "the cancel waits for the verified run to hold its preparation: {held:?}"
     );
+    let backup = held.last().and_then(|report| report.backup.clone());
+    assert_eq!(backup, Some(Verdict::Outside), "the pass says so: {held:?}");
     world.verify_head().await;
     let sent = tick_until(&mut service, "the cancel's broadcast", async || {
         world.chain.mempool().contains(&cancel_txid)
