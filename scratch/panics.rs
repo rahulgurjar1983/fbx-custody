@@ -6,7 +6,7 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::{Pki, lender};
@@ -16,11 +16,12 @@ use fbx_custody_service::{Clock, Holder, Lease, TestClock};
 
 const RAIL: &str = "BTC/bitcoin-regtest";
 
-/// A clock that, once dead, panics at each reading by the supervisor's thread.
+/// A clock that, once dead, panics at each reading by the supervisor's thread. It counts the waits.
 #[derive(Debug, Clone, Default)]
 struct Panics {
     time: TestClock,
     dead: Arc<AtomicBool>,
+    waits: Arc<AtomicUsize>,
 }
 
 fn on_its_thread() -> bool {
@@ -35,6 +36,7 @@ impl Clock for Panics {
     }
 
     fn until(&self, at: Duration) -> impl Future<Output = ()> + Send + use<> {
+        self.waits.fetch_add(1, Ordering::SeqCst);
         self.time.until(at)
     }
 }
@@ -70,6 +72,12 @@ async fn a_panic_with_a_blocked_error_output_still_ends_the_epoch() {
     let mut seen = Vec::new();
     for held in [true, false] {
         if !held {
+            let at_rest = tokio::time::timeout(Duration::from_secs(10), async {
+                while clock.waits.load(Ordering::SeqCst) < 2 {
+                    tokio::task::yield_now().await;
+                }
+            });
+            at_rest.await.expect("its renewals and its deadline wait");
             clock.dead.store(true, Ordering::SeqCst);
             clock.time.advance(RENEW_EVERY);
         }

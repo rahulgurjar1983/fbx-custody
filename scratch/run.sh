@@ -51,7 +51,7 @@ case "$1" in
   hook)
     cp scratch/panics.rs crates/fbx-custody-service/tests/panics.rs
     cp scratch/supervisor-hook-off.rs crates/fbx-custody-service/src/supervisor.rs
-    cargo +1.96.0 test -p fbx-custody-service --locked --test panics >h.log 2>&1; code=$?
+    timeout 600 cargo +1.96.0 test -p fbx-custody-service --locked --test panics >h.log 2>&1; code=$?
     grep -E "^error|FAILED|panicked at" -A4 h.log
     say "hook off: exit $code; $(grep '^test result' h.log)"
     grep -q "^test .*FAILED" h.log || exit 1
@@ -59,7 +59,7 @@ case "$1" in
     cargo +1.96.0 clippy -p fbx-custody-service --all-targets --locked -- -D warnings || exit 1
     failed=0
     for _ in $(seq "$2"); do
-      cargo +1.96.0 test -p fbx-custody-service --locked --test panics >h.log 2>&1 || { failed=$((failed + 1)); cat h.log; }
+      timeout 600 cargo +1.96.0 test -p fbx-custody-service --locked --test panics >h.log 2>&1 || { failed=$((failed + 1)); cat h.log; }
     done
     say "hook on: $2 runs, $failed failed; $(grep '^test result' h.log)"
     clean; [ "$failed" = 0 ]
