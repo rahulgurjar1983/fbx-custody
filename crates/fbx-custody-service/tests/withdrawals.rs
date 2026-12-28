@@ -21,7 +21,7 @@ use fbx_custody_api::{
     Status,
 };
 use fbx_custody_node::BitcoinNode;
-use fbx_custody_service::pass::{End, Page, Point, Rail, Report, Service};
+use fbx_custody_service::pass::{End, Page, Point, Rail, Report, Service, Step};
 use fbx_custody_service::{
     Attempt, Dispatch, Evidence, Exchange, Fenced, Holder, Lease, Proven, Recorded, Renewal,
     SystemClock, TICK, TestClock, Verdict, WithdrawalState, dispatch,
@@ -2733,6 +2733,7 @@ async fn a_refusal_pages_only_when_the_next_pass_is_refused_the_same_way() {
         End::Clean,
         "a refused address ends its own step only, and the pass goes on: {once:?}"
     );
+    assert!(once[0].standing.is_empty(), "it stands once: {once:?}");
     let twice = service.tick().await;
     let refused: Vec<Page> = pages(&twice)
         .into_iter()
@@ -2750,6 +2751,11 @@ async fn a_refusal_pages_only_when_the_next_pass_is_refused_the_same_way() {
         "the page carries the exchange's reason: {refused:?}"
     );
     assert_eq!(twice[0].end, End::Clean, "{twice:?}");
+    let standing: Vec<_> = twice[0].standing.iter().collect();
+    assert!(
+        matches!(standing[..], [(Step::Addresses, why)] if refused[0].detail.contains(why)),
+        "the pass says which step stands refused, and why: {twice:?}"
+    );
 }
 
 #[tokio::test]

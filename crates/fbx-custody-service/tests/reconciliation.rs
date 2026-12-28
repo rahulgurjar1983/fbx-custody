@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use chain::Chain;
 use chain::proxy::{Proxy as NodeProxy, Step as NodeStep};
-use common::{Loser, Pki, REGTEST, Server, User};
+use common::{Loser, Pki, Proxy, REGTEST, Server, User};
 use fbx_custody_node::BitcoinNode;
 use fbx_custody_service::pass::{End, RECONCILE_BOUND, Rail, Reconciliation, Service, Step};
 use fbx_custody_service::{Clock, Exchange, Holder, Lease, Renewal, SystemClock, TICK, TestClock};
@@ -598,6 +598,40 @@ async fn a_credited_deposit_past_the_cursor_is_not_listed() {
         (&record["final_unjournaled_in"], &record["owed"]),
         (&json!([]), &json!(PAID.to_string()))
     );
+}
+
+#[tokio::test]
+async fn a_pass_and_a_reconciliation_say_when_their_first_read_began() {
+    let world = World::new().await;
+    let proxy = Proxy::start(world.server.custody_port).await;
+    let clock = TestClock::default();
+    let exchange = world.pki.client_of(proxy.port);
+    let mut service = World::custodian(exchange, clock.clone(), world.chain.backend().await);
+    take_over(&mut service).await;
+    let mut started = Vec::new();
+    for reconciles in [false, true] {
+        let held = proxy.held_bytes();
+        proxy.hold();
+        let (began, ()) = tokio::join!(
+            async {
+                if reconciles {
+                    service.reconcile().await[0].started
+                } else {
+                    service.pass().await[0].started
+                }
+            },
+            async {
+                common::poll("the first answer", Duration::from_secs(30), || async {
+                    (proxy.held_bytes() > held).then_some(())
+                })
+                .await;
+                clock.advance(TICK);
+                proxy.release();
+            }
+        );
+        started.push(began);
+    }
+    assert_eq!(started, [Duration::ZERO, TICK], "before the clock moved on");
 }
 
 #[tokio::test]

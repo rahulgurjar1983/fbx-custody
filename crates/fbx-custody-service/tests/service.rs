@@ -15,12 +15,16 @@ use std::time::Duration;
 use common::{
     Answerer, Authority, Pki, Proxy, REGTEST, Redirector, Rewriter, Server, owner_file, poll,
 };
-use fbx_custody_service::pass::{End, Point, Reconciliation, Report, Step};
-use fbx_custody_service::progress::{PROGRESS_BOUND, Progress, START_BOUND};
+use fbx_custody_service::pass::{
+    End, Point, RECONCILE_BOUND, RECONCILE_EVERY, Reconciliation, Report, Step,
+};
+use fbx_custody_service::progress::{
+    Backup, Check, PASS_BOUND, PROGRESS_BOUND, Progress, START_BOUND, Snapshot,
+};
 use fbx_custody_service::{
-    AssetLimits, Clock, Epoch, Exchange, Gate, Generation, HELD_LINE_EVERY, Held, Holder, Journal,
-    JournalRail, Lease, MarketLimits, NotHeld, Position, Renewal, SystemClock, TICK, TestClock,
-    Verdict,
+    AssetLimits, Clock, Epoch, Exchange, FIRST_CALL_BOUND, Gate, Generation, HELD_LINE_EVERY, Held,
+    Holder, Journal, JournalRail, Lease, MarketLimits, NotHeld, Position, Renewal, SystemClock,
+    TICK, TestClock, Verdict,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
@@ -1287,26 +1291,44 @@ async fn a_handle_ends_only_the_epoch_it_was_given() {
 }
 
 const RAIL: &str = "BTC/bitcoin-regtest";
+const OTHER: &str = "BTC/bitcoin";
 
-/// A pass over `rail` that ended with `end`, its gate having answered `backup`.
+/// A pass over `rail` from 0 s that ended with `end`, its gate having answered `backup`.
 fn pass(rail: &str, end: End, backup: Option<Verdict>) -> Vec<Report> {
     vec![Report {
         rail: rail.to_owned(),
+        started: Duration::ZERO,
         end,
         pages: Vec::new(),
         pending: Vec::new(),
+        standing: BTreeMap::new(),
         backup,
     }]
 }
 
+/// A clean pass over [`RAIL`] that started at `started`.
+fn pass_from(started: Duration, backup: Option<Verdict>) -> Vec<Report> {
+    let mut reports = pass(RAIL, End::Clean, backup);
+    reports[0].started = started;
+    reports
+}
+
+/// A reconciliation from 0 s that ended with `end`.
 fn reconciliation(end: End) -> Vec<Reconciliation> {
     vec![Reconciliation {
         asset: "BTC".to_owned(),
+        started: Duration::ZERO,
         end,
         reading: None,
         difference: None,
         pages: Vec::new(),
     }]
+}
+
+fn reconciliation_from(started: Duration, end: End) -> Vec<Reconciliation> {
+    let mut reconciled = reconciliation(end);
+    reconciled[0].started = started;
+    reconciled
 }
 
 /// Every way a pass or a reconciliation ends that is not complete.
@@ -1342,9 +1364,8 @@ fn only_a_complete_round_is_progress() {
         wrong.push("a monitor of no rail is taken".to_owned());
     }
     let ends = incomplete().map(|end| (end, None)).into_iter();
-    let unverified = [Verdict::NoVerifiedRun, Verdict::NewGeneration];
-    let clean = unverified.map(|verdict| (End::Clean, Some(verdict)));
-    for (end, backup) in ends.chain(clean) {
+    let renewed = (End::Clean, Some(Verdict::NewGeneration));
+    for (end, backup) in ends.chain([renewed]) {
         let case = format!("{end:?}, {backup:?}");
         let (_, on) = progress(&[RAIL]);
         on.passes(&pass(RAIL, End::Clean, None));
@@ -1361,8 +1382,7 @@ fn only_a_complete_round_is_progress() {
             wrong.push(format!("reconciled, {case}: due at {:?}", on.deadline()));
         }
     }
-    let other = "BTC/bitcoin";
-    let (_, on) = progress(&[RAIL, other]);
+    let (_, on) = progress(&[RAIL, OTHER]);
     for _ in 0..3 {
         on.passes(&[]);
         on.passes(&pass(RAIL, End::Clean, None));
@@ -1372,30 +1392,277 @@ fn only_a_complete_round_is_progress() {
     if on.deadline() != START_BOUND {
         wrong.push(format!("a rail left out: due at {:?}", on.deadline()));
     }
-    on.passes(&pass(other, End::Clean, None));
-    assert_eq!(on.deadline(), PROGRESS_BOUND, "control: the rail left out");
+    on.passes(&pass(OTHER, End::Clean, Some(Verdict::NoVerifiedRun)));
+    assert_eq!(
+        on.deadline(),
+        PROGRESS_BOUND,
+        "the rail left out, which found no verified run"
+    );
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[test]
 fn a_round_is_due_from_its_oldest_check_and_a_passed_deadline_stands() {
     let (clock, on) = progress(&[RAIL]);
-    assert_eq!(on.backup(), None, "no round yet");
+    assert_eq!(on.snapshot().backup, Backup::Unknown, "no pass yet");
     on.passes(&pass(RAIL, End::Clean, Some(Verdict::Outside)));
     clock.advance(Duration::from_secs(40));
     on.reconciled(&reconciliation(End::Clean));
-    let due = (on.deadline(), on.backup());
-    let behind = (PROGRESS_BOUND, Some(Verdict::Outside));
+    let due = (on.deadline(), on.snapshot().backup);
+    let behind = (PROGRESS_BOUND, Backup::Behind);
     assert_eq!(due, behind, "a backup behind is progress, and is told");
     clock.advance(Duration::from_mins(1));
-    on.reconciled(&reconciliation(End::Clean));
-    on.passes(&pass(RAIL, End::Clean, Some(Verdict::Inside)));
-    let next = Duration::from_secs(100).saturating_add(PROGRESS_BOUND);
-    assert_eq!((on.deadline(), on.backup()), (next, Some(Verdict::Inside)));
-    clock.advance(PROGRESS_BOUND);
-    on.passes(&pass(RAIL, End::Clean, None));
-    on.reconciled(&reconciliation(End::Clean));
+    on.reconciled(&reconciliation_from(clock.now(), End::Clean));
+    let oldest = Duration::from_secs(90);
+    on.passes(&pass_from(oldest, Some(Verdict::Inside)));
+    let next = oldest.saturating_add(PROGRESS_BOUND);
+    let due = (on.deadline(), on.snapshot().backup);
+    assert_eq!(due, (next, Backup::Inside), "due from its oldest start");
+    clock.advance(next.saturating_sub(clock.now()));
+    on.passes(&pass_from(clock.now(), None));
+    on.reconciled(&reconciliation_from(clock.now(), End::Clean));
     assert_eq!(on.deadline(), next, "a round at the deadline is too late");
+}
+
+#[test]
+fn a_check_is_as_old_as_its_reads() {
+    let early = Duration::from_secs(1);
+    let mut wrong = Vec::new();
+    for case in ["the pass", "the reconciliation"] {
+        let (clock, on) = progress(&[RAIL]);
+        on.passes(&pass(RAIL, End::Clean, None));
+        on.reconciled(&reconciliation(End::Clean));
+        clock.advance(Duration::from_secs(149));
+        let (passed, reconciled) = if case == "the pass" {
+            (early, clock.now())
+        } else {
+            (clock.now(), early)
+        };
+        on.reconciled(&reconciliation_from(reconciled, End::Clean));
+        on.passes(&pass_from(passed, None));
+        if on.deadline() != early.saturating_add(PROGRESS_BOUND) {
+            let due = on.deadline();
+            wrong.push(format!("{case} from 1 s, stuck to 149 s: due at {due:?}"));
+        }
+    }
+    let (_, on) = progress(&[RAIL]);
+    on.passes(&pass_from(PROGRESS_BOUND, None));
+    on.reconciled(&reconciliation_from(PROGRESS_BOUND, End::Clean));
+    if on.deadline() != PROGRESS_BOUND {
+        wrong.push(format!("a start still to come: due at {:?}", on.deadline()));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_missing_backup_keeps_the_watcher_and_closes_signing() {
+    let mut wrong = Vec::new();
+    for (answered, told) in [
+        (Some(Verdict::NoVerifiedRun), Backup::Missing),
+        (Some(Verdict::Outside), Backup::Behind),
+        (None, Backup::Unknown),
+        (Some(Verdict::Inside), Backup::Inside),
+    ] {
+        let (clock, on) = progress(&[RAIL, OTHER]);
+        on.passes(&pass(OTHER, End::Clean, Some(Verdict::Inside)));
+        let before = on.snapshot().backup;
+        on.passes(&pass(RAIL, End::Clean, answered.clone()));
+        on.reconciled(&reconciliation(End::Clean));
+        let found = (before, on.deadline(), on.snapshot().backup);
+        if found != (Backup::Unknown, PROGRESS_BOUND, told) {
+            wrong.push(format!("{answered:?} beside a rail inside: {found:?}"));
+        }
+        let failed = End::TipMoved(Step::Withdrawals);
+        on.passes(&pass(RAIL, failed, Some(Verdict::Inside)));
+        if on.snapshot().backup != Backup::Unknown {
+            wrong.push("a pass cut short vouches for the backup".to_owned());
+        }
+        on.passes(&pass(RAIL, End::Clean, Some(Verdict::Inside)));
+        clock.advance(PROGRESS_BOUND);
+        if on.snapshot().backup != Backup::Unknown {
+            wrong.push("a run that is over vouches for the backup".to_owned());
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_snapshot_names_each_check_missing_and_what_stands_against_it() {
+    let (_, on) = progress(&[RAIL, OTHER]);
+    let rail = |rail: &str| Check::Rail(rail.to_owned());
+    let asset = Check::Reconciliation("BTC".to_owned());
+    let missing = [rail(RAIL), rail(OTHER), asset.clone()].map(|check| (check, None));
+    let mut whole = Snapshot {
+        deadline: START_BOUND,
+        missing: missing.into(),
+        refused: BTreeMap::new(),
+        backup: Backup::Unknown,
+        differences: BTreeMap::new(),
+    };
+    assert_eq!(on.snapshot(), whole, "nothing reported yet");
+
+    let mut refused = pass(RAIL, End::Clean, None);
+    let reason = "another account's".to_owned();
+    refused[0].standing.insert(Step::Addresses, reason.clone());
+    on.passes(&refused);
+    let moved = End::TipMoved(Step::Deposits);
+    on.passes(&pass(RAIL, moved.clone(), None));
+    on.passes(&pass(OTHER, End::Clean, Some(Verdict::Inside)));
+    let mut answered = reconciliation(End::Clean);
+    answered[0].difference = Some(-5);
+    on.reconciled(&answered);
+    on.reconciled(&reconciliation(End::OverBound));
+    let stands = Snapshot {
+        deadline: START_BOUND,
+        missing: [(rail(RAIL), Some(moved)), (asset, Some(End::OverBound))].into(),
+        refused: [((RAIL.to_owned(), Step::Addresses), reason)].into(),
+        backup: Backup::Unknown,
+        differences: [("BTC".to_owned(), -5)].into(),
+    };
+    assert_eq!(on.snapshot(), stands, "each kept past an incomplete check");
+
+    on.passes(&pass(RAIL, End::Clean, Some(Verdict::Outside)));
+    answered[0].difference = Some(0);
+    on.reconciled(&answered);
+    (whole.deadline, whole.backup) = (PROGRESS_BOUND, Backup::Behind);
+    assert_eq!(on.snapshot(), whole, "a complete round clears them");
+}
+
+/// Runs the monitor's loop on `clock` until its second reconciliation from now is reported, the
+/// first one skipped, and gives the time then left to the deadline.
+///
+/// `last` is when the one before started. Each pass is as long as [`PASS_BOUND`] lets it be, but
+/// for those before a look at the reconciliation 1 ns too early, which makes the next look latest.
+fn left_after_a_skip(clock: &TestClock, on: &Progress<TestClock>, mut last: Duration) -> Duration {
+    let nearly = RECONCILE_EVERY.saturating_sub(Duration::from_nanos(1));
+    let mut ends = [End::OverBound, End::Clean].into_iter();
+    loop {
+        let started = clock.now();
+        let early = last.saturating_add(nearly).saturating_sub(started);
+        clock.advance(if early.is_zero() {
+            PASS_BOUND
+        } else if early > PASS_BOUND {
+            Duration::ZERO
+        } else {
+            early
+        });
+        on.passes(&pass_from(started, None));
+        let now = clock.now();
+        if now.saturating_sub(last) >= RECONCILE_EVERY {
+            last = now;
+            clock.advance(RECONCILE_BOUND);
+            let end = ends.next().expect("two reconciliations");
+            let left = on.deadline().saturating_sub(clock.now());
+            on.reconciled(&reconciliation_from(last, end.clone()));
+            if end == End::Clean {
+                return left;
+            }
+        }
+        clock.advance(TICK);
+    }
+}
+
+#[test]
+fn the_bounds_outlast_one_skipped_reconciliation_in_the_worst_phase() {
+    let (clock, on) = progress(&[RAIL]);
+    clock.advance(PASS_BOUND);
+    on.passes(&pass(RAIL, End::Clean, None));
+    let last = clock.now();
+    clock.advance(RECONCILE_BOUND);
+    on.reconciled(&reconciliation_from(last, End::Clean));
+    clock.advance(TICK);
+    let after_a_round = left_after_a_skip(&clock, &on, last);
+
+    let (clock, on) = progress(&[RAIL]);
+    let at_once = left_after_a_skip(&clock, &on, Duration::ZERO);
+
+    let (clock, on) = progress(&[RAIL]);
+    let taken = FIRST_CALL_BOUND.saturating_mul(2).saturating_add(TICK);
+    clock.advance(taken.saturating_add(TICK));
+    let taken_late = left_after_a_skip(&clock, &on, Duration::ZERO);
+
+    let left = [after_a_round, at_once, taken_late];
+    let spare = TICK..TICK.saturating_mul(2);
+    assert!(
+        left.iter().all(|left| *left >= TICK)
+            && spare.contains(&after_a_round)
+            && spare.contains(&taken_late),
+        "a tick is left and not two, after a round, from a start and from a late one: {left:?}"
+    );
+}
+
+#[test]
+fn a_new_run_ignores_the_old_runs_reports() {
+    let (clock, on) = progress(&[RAIL]);
+    let old = on.clone();
+    let mut different = reconciliation(End::Clean);
+    different[0].difference = Some(7);
+    old.reconciled(&different);
+    clock.advance(Duration::from_mins(1));
+    on.begin().expect("no epoch is held");
+    let (began, begun) = (clock.now(), on.snapshot());
+    let mut wrong = Vec::new();
+    let empty = (began.saturating_add(START_BOUND), 2, 0);
+    if (begun.deadline, begun.missing.len(), begun.differences.len()) != empty {
+        wrong.push(format!("not an empty round with a new bound: {begun:?}"));
+    }
+    clock.advance(TICK);
+    for started in [began.saturating_sub(Duration::from_nanos(1)), began] {
+        different[0].started = started;
+        old.reconciled(&different);
+        old.passes(&pass_from(started, Some(Verdict::Inside)));
+        old.reconciled(&reconciliation_from(started, End::OverBound));
+        if on.snapshot() != begun {
+            let now = on.snapshot();
+            wrong.push(format!("from {started:?}, begun at {began:?}: {now:?}"));
+        }
+    }
+    let next = began.saturating_add(Duration::from_nanos(1));
+    old.reconciled(&reconciliation_from(next, End::Clean));
+    on.passes(&pass_from(next, None));
+    if on.deadline() != next.saturating_add(PROGRESS_BOUND) {
+        wrong.push(format!("its own round: due at {:?}", on.deadline()));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_run_begins_only_once_the_epoch_before_is_over() {
+    let (_pki, _server, mut on) = epochs().await;
+    let client = on.client.clone();
+    for dropped in [true, false] {
+        let epoch = on.first().await;
+        let progress = Progress::new(&on.lease, &[RAIL.to_owned()]).expect("a rail");
+        let (mut lease, sent, old) = (on.lease.clone(), client.clone(), progress.clone());
+        let held = epoch.clone();
+        let renewal = tokio::spawn(async move { lease.renew_while(&sent, &held, &old).await });
+        let (answer, back) = on.answer().await;
+        on.clock.advance(TICK);
+        let early = progress.begin();
+        if early != Err(NotHeld::AlreadyHeld) || progress.deadline() != START_BOUND {
+            on.wrong.push(format!("begun while held: {early:?}"));
+        }
+        if dropped {
+            on.lease.drop_epoch(&epoch);
+        } else {
+            on.clock.advance(START_BOUND);
+        }
+        progress.begin().expect("no epoch is held");
+        back.send(answer).expect("the answer goes on");
+        let late = renewal.await.expect("the renewal");
+        if late.is_ok() || on.lease.holding().is_some() {
+            on.wrong.push(format!("the old epoch renewed: {late:?}"));
+        }
+        let next = on.take().await;
+        let mut lease = on.lease.clone();
+        let renewed = on
+            .passed(lease.renew_while(&client, &next, &progress))
+            .await;
+        if renewed.is_err() {
+            on.wrong.push(format!("the new run's epoch: {renewed:?}"));
+        }
+    }
+    assert!(on.wrong.is_empty(), "{}", on.wrong.join("\n"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1403,8 +1670,8 @@ async fn no_renewal_is_published_after_the_progress_deadline() {
     let (_pki, _server, mut on) = epochs().await;
     let client = on.client.clone();
     for (case, whole, due) in [
-        ("a complete round, then none", true, 150),
-        ("none", false, 120),
+        ("a complete round, then none", true, 245),
+        ("none", false, 220),
     ] {
         let epoch = on.first().await;
         let progress = Progress::new(&on.lease, &[RAIL.to_owned()]).expect("a rail");
@@ -1413,6 +1680,7 @@ async fn no_renewal_is_published_after_the_progress_deadline() {
             progress.reconciled(&reconciliation(End::Clean));
         }
         let mut lease = on.lease.clone();
+        on.clock.advance(Duration::from_secs(due % 10));
         for _ in 1..due / 10 - 1 {
             on.clock.advance(Duration::from_secs(10));
             progress.passes(&pass(RAIL, End::Clean, None));
@@ -1430,8 +1698,8 @@ async fn no_renewal_is_published_after_the_progress_deadline() {
         if renewed != Err(NotHeld::NoProgress) {
             on.wrong.push(format!("{case}: the renewal: {renewed:?}"));
         }
-        let mut read = vec![0];
-        read.extend((30..=due + 10).step_by(10));
+        let mut read = vec![0, 30];
+        read.extend((due % 10 + 40..=due + 10).step_by(10));
         read.push(0);
         on.over(case, &epoch, &read).await;
     }
@@ -1439,7 +1707,7 @@ async fn no_renewal_is_published_after_the_progress_deadline() {
     let epoch = on.first().await;
     let progress = Progress::new(&on.lease, &[RAIL.to_owned()]).expect("a rail");
     let mut lease = on.lease.clone();
-    for _ in 0..5 {
+    for _ in 0..10 {
         on.clock.advance(Duration::from_secs(20));
         let renewed = on.passed(lease.renew_while(&client, &epoch, &progress));
         renewed.await.expect("renewed before the deadline");
