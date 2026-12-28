@@ -602,7 +602,7 @@ spec 3's pause.
 | 409 `refused` on `authorize` | drops the terms; `relock` frees the coins | signs |
 | 409 `refused` on `prepared` | discards the signed bytes, pages | broadcasts them |
 | `prepared` answers `first` false | drops its own bytes, takes the journal's from `watch` | broadcasts bytes the journal does not hold |
-| 409 `refused` on `broadcast`, `sent`, `completed`, `reopened`, `paid_twice`, `failed` and the reversals | reads `watch` again and decides from it; pages if it still differs from the chain | writes a different record to get past it |
+| 409 `refused` on `broadcast`, `sent`, `completed`, `reopened`, `paid_twice`, `failed` and the reversals | leaves that withdrawal and goes on with the next; the next pass reads `watch` again and decides from it; pages when the refusal is new, then once at each new tip. A `broadcast` refused still ends the pass (spec 6, slices 3b-5a and 3b-5b) | writes a different record to get past it |
 | The node is down or over its bound | ends the rail's pass; the lease is kept, other rails run | treats no answer as `NotSent`, `Dead` or not in chain |
 | The node's answer does not decode | the same, and pages | uses part of the answer |
 | The tip moves during a step's reads | discards the step's readings, ends the step | writes from them |
