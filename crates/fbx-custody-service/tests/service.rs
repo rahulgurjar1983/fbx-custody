@@ -1387,7 +1387,7 @@ fn a_round_is_due_from_its_oldest_check_and_a_passed_deadline_stands() {
     let due = (on.deadline(), on.backup());
     let behind = (PROGRESS_BOUND, Some(Verdict::Outside));
     assert_eq!(due, behind, "a backup behind is progress, and is told");
-    clock.advance(Duration::from_secs(60));
+    clock.advance(Duration::from_mins(1));
     on.reconciled(&reconciliation(End::Clean));
     on.passes(&pass(RAIL, End::Clean, Some(Verdict::Inside)));
     let next = Duration::from_secs(100).saturating_add(PROGRESS_BOUND);
