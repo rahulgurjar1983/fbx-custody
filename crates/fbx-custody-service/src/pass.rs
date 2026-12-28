@@ -258,7 +258,7 @@ pub struct Service<C, B> {
     stuck: HashMap<(u64, u32), u64>,
     refusals: HashMap<(String, Step), String>,
     writes: HashMap<String, BTreeMap<Write, Refusal>>,
-    unrecorded: HashMap<(u64, u32), String>,
+    handed: HashMap<(u64, u32), Option<String>>,
     stop: Option<Point>,
     reconciled_at: Option<Duration>,
     overran: HashSet<String>,
@@ -299,7 +299,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
             stuck: HashMap::new(),
             refusals: HashMap::new(),
             writes: HashMap::new(),
-            unrecorded: HashMap::new(),
+            handed: HashMap::new(),
             stop: None,
             reconciled_at: None,
             overran: HashSet::new(),
@@ -363,7 +363,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
                 stuck: &mut self.stuck,
                 refusals: &mut self.refusals,
                 writes: self.writes.entry(rail.id.clone()).or_default(),
-                unrecorded: &mut self.unrecorded,
+                handed: &mut self.handed,
                 left: BTreeSet::new(),
                 again: BTreeSet::new(),
                 tip: String::new(),
@@ -797,8 +797,9 @@ struct Run<'a, C, B, P> {
     refusals: &'a mut HashMap<(String, Step), String>,
     /// The rail's refused writes, until `watch` has their withdrawal no more.
     writes: &'a mut BTreeMap<Write, Refusal>,
-    /// The tip at which an attempt's bytes last went to the node and their record was refused.
-    unrecorded: &'a mut HashMap<(u64, u32), String>,
+    /// The attempts whose bytes the node was handed, each with the tip then if the record of it was
+    /// refused.
+    handed: &'a mut HashMap<(u64, u32), Option<String>>,
     /// The writes refused in this pass, whose withdrawals it leaves.
     left: BTreeSet<Write>,
     /// Those of them that stood refused before it.
@@ -1110,18 +1111,35 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
     }
 
     /// Whether the rail is paused as `rail_state` says now, which pages on the cadence of a refused
-    /// write. A pause refuses neither `sent` nor a completion. A failed read ends the pass.
-    async fn paused(&mut self, id: u64, attempt: u32) -> Result<bool, End> {
+    /// write. A pause refuses neither `sent` nor a completion. A failed read ends the pass. The page
+    /// says what is known of `signed`: that it is not broadcast only when this service wrote its
+    /// `prepared`, never handed its bytes over, and the node does not have them.
+    async fn paused(&mut self, id: u64, signed: &Signed) -> Result<bool, End> {
         let read = self.exchange.rail_state(&self.rail.id, self.lease.bound());
         let causes = match read.await {
             Ok(state) if state.paused.is_empty() => return Ok(false),
             Ok(state) => state.paused.join(", "),
             Err(e) => return Err(self.exchange_failed(Step::Withdrawals, &e)),
         };
-        let write = (Step::Withdrawals, id, "paused", causes.clone());
+        let (n, txid) = (signed.attempt, &signed.txid);
+        let known = if self.handed.contains_key(&(id, n)) {
+            format!("was handed to the node and no broadcast is recorded: look up {txid}")
+        } else {
+            let there = match self.rail.backend.status(signed).await {
+                Ok(status) => matches!(status, Status::InFlight { .. } | Status::Final { .. }),
+                Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
+            };
+            let has = if there { "has" } else { "does not have" };
+            if !there && self.prepared.get(&(id, n)).is_some_and(Posted::first) {
+                "is not broadcast".to_owned()
+            } else {
+                format!("may be on the network: look up {txid}; the node {has} it now")
+            }
+        };
+        let why = format!("attempt {n} {known}; the rail is paused ({causes}), nothing goes out");
+        let write = (Step::Withdrawals, id, "paused", why.clone());
         let kept = self.writes.entry(write).or_default();
         if kept.paged.replace(self.tip.clone()).as_ref() != Some(&self.tip) {
-            let why = format!("attempt {attempt} is not broadcast: the rail is paused ({causes})");
             self.page("paused", format!("withdrawal {id}: {why}"));
         }
         Ok(true)
@@ -3369,16 +3387,21 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
     /// and their record was refused, or when the rail is paused: there the writer takes only the
     /// record of a cancel or of an attempt with a `broadcast` result, its newest or not. The pause
     /// is read last, so only one journaled before the node call can meet bytes that are out.
-    async fn goes_at(&mut self, id: u64, attempt: &Attempt) -> Result<Option<String>, End> {
+    async fn goes_at(
+        &mut self,
+        id: u64,
+        attempt: &Attempt,
+        signed: &Signed,
+    ) -> Result<Option<String>, End> {
         let tip = match self.rail.backend.tip().await {
             Ok(tip) => tip.block.hash,
             Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
         };
-        if self.unrecorded.get(&(id, attempt.attempt)) == Some(&tip) {
+        if matches!(self.handed.get(&(id, attempt.attempt)), Some(Some(at)) if *at == tip) {
             return Ok(None);
         }
         let first = !attempt.broadcasts.contains(&Recorded::Broadcast);
-        if first && attempt.kind != AttemptKind::Cancel && self.paused(id, attempt.attempt).await? {
+        if first && attempt.kind != AttemptKind::Cancel && self.paused(id, signed).await? {
             return Ok(None);
         }
         Ok(Some(tip))
@@ -3399,7 +3422,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         };
         let so = format!("attempt {attempt}'s bytes {so}");
         self.refused_so(Step::Withdrawals, id, "broadcast", error, &so)?;
-        self.unrecorded.insert((id, attempt), tip);
+        self.handed.insert((id, attempt), Some(tip));
         Ok(())
     }
 
@@ -3462,10 +3485,11 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         self.stop(Point::Verified)?;
         self.fenced()?;
         self.stop(Point::BeforeBroadcast)?;
-        let Some(tip) = self.goes_at(id, attempt).await? else {
+        let Some(tip) = self.goes_at(id, attempt, gated.signed()).await? else {
             return Ok(None);
         };
         self.room("broadcast", RPC_BOUND)?;
+        self.handed.insert((id, attempt.attempt), None);
         let rail = self.rail;
         let answer = self
             .bounded(
@@ -3493,7 +3517,6 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
                 return refused.map(|()| None);
             }
         }
-        self.unrecorded.remove(&(id, attempt.attempt));
         self.stop(Point::Recorded)?;
         if let Broadcast::Refused { code, reason } = &answer {
             self.page(
