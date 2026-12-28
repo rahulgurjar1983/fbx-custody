@@ -189,18 +189,38 @@ fn rows(
 #[derive(Debug, Clone)]
 pub struct Exchange {
     http: reqwest::Client,
+    tls: rustls::ClientConfig,
     base: reqwest::Url,
     link: Link,
 }
 
 impl Exchange {
-    /// A client over `http` for `base`, with a link no client had before.
-    pub(crate) fn linked(http: reqwest::Client, base: reqwest::Url) -> Self {
-        Self {
+    /// A client over `tls` for `base`, with a link no client had before.
+    ///
+    /// # Errors
+    /// The HTTP client cannot be built.
+    pub(crate) fn linked(tls: rustls::ClientConfig, base: reqwest::Url) -> reqwest::Result<Self> {
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .https_only(true)
+            .tls_backend_preconfigured(tls.clone())
+            .build()?;
+        Ok(Self {
             http,
+            tls,
             base,
             link: Link::fresh(),
-        }
+        })
+    }
+
+    /// Another client of the same listener and identity that shares no connection with this one:
+    /// a clone would wait for the runtime that opened the pooled connection it is given.
+    ///
+    /// # Errors
+    /// The HTTP client cannot be built.
+    pub(crate) fn apart(&self) -> reqwest::Result<Self> {
+        Self::linked(self.tls.clone(), self.base.clone())
     }
 
     /// The mutual-TLS client every call goes through.
@@ -648,15 +668,7 @@ mod tests {
         .expect("TLS versions")
         .with_root_certificates(rustls::RootCertStore::empty())
         .with_no_client_auth();
-        Exchange {
-            http: reqwest::Client::builder()
-                .no_proxy()
-                .tls_backend_preconfigured(tls)
-                .build()
-                .expect("a client"),
-            base: "https://localhost:1".parse().expect("a URL"),
-            link: Link::fresh(),
-        }
+        Exchange::linked(tls, "https://localhost:1".parse().expect("a URL")).expect("a client")
     }
 
     /// Attempts 1 and 2 of withdrawal 12 and attempt 1 of withdrawal 13, as the client `link`

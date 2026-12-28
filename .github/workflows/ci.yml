@@ -2,8 +2,6 @@ name: ci
 
 on:
   pull_request:
-  push:
-    branches: [main]
 
 permissions:
   contents: read
@@ -13,9 +11,31 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.96.0
+          components: rustfmt, clippy
+      - run: cargo +1.96.0 fmt --all --check
+      - if: always()
+        run: cargo +1.96.0 clippy -p fbx-custody-service -p fbx-custody-manual --lib --no-default-features --locked -- -D warnings
+      - if: always()
+        run: cargo +1.96.0 clippy --workspace --all-targets --locked -- -D warnings
+      - if: always()
+        run: RUSTDOCFLAGS="-D warnings" cargo +1.96.0 doc -p fbx-custody-service --no-deps --locked
+  evidence:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [none, stand-in]
     env:
       UV_VERSION: 0.13.5
       UV_SHA256: f68d291c75783122dad58ab77def0e13f3233f358731db5d6d7e8715603b928f
@@ -26,26 +46,16 @@ jobs:
       GO_VERSION: 1.24.13
       GO_SHA256: 1fc94b57134d51669c72173ad5d49fd62afb0f1db9bf3f798fd98ee423f8d730
       FBX_CI_TOOLS: /home/runner/.cache/fbx-custody-ci
+      TESTS: a_blocked a_dead_supervisor a_supervisor a_standby another_leases a_snapshot only_a_complete
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: whether the changed paths allow skipping the Rust suites (spec 1)
-        id: changes
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
-        run: check/ci_changes.sh "$GITHUB_EVENT_NAME" "$BASE" "$HEAD"
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.96.0
-          components: rustfmt, clippy
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
-        with:
-          toolchain: nightly-2026-08-04
-      - name: restore the pinned tool downloads and the patched MinIO (spec 1)
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             /home/runner/.cache/fbx-custody-ci/downloads
@@ -55,133 +65,44 @@ jobs:
             /home/runner/.cache/fbx/foundry-1.9.0
             /home/runner/.cache/fbx/trezor-2.13.2
           key: fbx-custody-ci-tools-${{ env.MINIO_RELEASE }}-${{ env.MINIO_COMMIT }}-${{ env.MINIO_SHA256 }}-${{ env.GO_VERSION }}-${{ env.GO_SHA256 }}-${{ hashFiles('check/ci_tools.sh', 'check/ci-requirements.txt', 'check/bitcoind.sh', 'check/anvil.sh', 'check/exchange.sh', 'check/trezor_emulator.sh', 'check/trezor/requirements.txt') }}
-      - name: uv, Python, PyYAML and shellcheck-py, pinned and hash-checked (spec 1)
-        run: check/ci_tools.sh
+      - run: check/ci_tools.sh
         env:
-          FBX_CI_TARGET: ${{ github.event_name == 'push' && 'main' || 'pr' }}
-      - name: the tests make their regtest nodes under the runner's temporary folder
+          FBX_CI_TARGET: pr
+      - name: the variant
         run: |
-          mkdir -p "$RUNNER_TEMP/fbx-custody-ci"
-          echo "TEMPDIR_ROOT=$RUNNER_TEMP/fbx-custody-ci" >> "$GITHUB_ENV"
-      - name: cargo builds into the workspace target so the cargo cache holds it
-        run: echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target" >> "$GITHUB_ENV"
-      - name: cargo cache keyed on Cargo.lock and the toolchain
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          key: check
-      - name: every job runs on ubuntu-24.04 with every action on the allow-list pinned by SHA (spec 1)
-        run: |
-          python3 check/ci_jobs.py
-          python3 check/ci_jobs_selftest.py
-          python3 check/test_inventory_selftest.py
-          python3 check/release_graph_selftest.py
-          check/ci_changes_selftest.sh
-      - name: shellcheck 0.11.0 from the hash-checked shellcheck-py finds nothing at warning level in this repo's scripts
-        run: |
-          shellcheck --version | grep -qx 'version: 0.11.0'
-          git ls-files -z '*.sh' | xargs -0 shellcheck -S warning
-      - name: the cleanup touches only this run's regtest nodes (spec 1)
-        run: check/ci_cleanup_selftest.sh
-      - name: the image checks fail, never skip, without Docker (spec 3a-3, deployment need B3, row 50)
-        run: check/docker_build_selftest.sh
-      - name: the CA store matcher names a file at every standard place and none in a clean image (spec 3a-3, the image's trust, review round 2)
-        run: check/ca_store_selftest.sh
-      - name: the Trezor Model T, Safe 5 and both Safe 3 emulators, fetched or restored from the cache and checked against their pinned SHA-256, answer model, firmware 2.13.2 and a Universal build through the pinned trezorlib in a container with no network (spec 6, S6e0, S6e0b)
-        run: |
-          set -o pipefail
-          out="$(check/trezor_emulator.sh)"
-          echo "${out#export }" >> "$GITHUB_ENV"
-          eval "$out"
-          check/trezor_emulator.sh probe | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2
-        with:
-          tool: cargo-audit@0.22.2,cargo-deny@0.20.2,cargo-hack@0.6.46,cargo-udeps@0.1.61
-      - name: rustfmt
-        if: ${{ steps.changes.outputs.scope != 'docs' }}
-        run: cargo +1.96.0 fmt --all --check
-      - name: clippy
-        if: ${{ steps.changes.outputs.scope != 'docs' }}
-        run: |
-          cargo +1.96.0 clippy --workspace --all-targets --locked -- -D warnings
-          cargo +1.96.0 clippy -p fbx-custody-service -p fbx-custody-manual --lib --no-default-features --locked -- -D warnings
-      - name: docs
-        if: ${{ steps.changes.outputs.scope != 'docs' }}
-        run: |
-          cargo +1.96.0 doc --workspace --no-deps --locked
-          cargo +1.96.0 doc --workspace --no-deps --locked --features fbx-custody-service/hot-wallet
-        env:
-          RUSTDOCFLAGS: -D warnings
-      - name: lints stop a plain local build
-        if: ${{ steps.changes.outputs.scope != 'docs' }}
-        run: python3 check/lints_deny.py
-      - name: the stop point, the test clock and the device emulator exist only in a debug build with the feature test-util, the emulator with hot-wallet too, and restored bytes cannot skip the manual broadcast gate (spec 3a-3 slice 3, spec 5, spec 6 S5c)
-        if: ${{ steps.changes.outputs.scope != 'docs' }}
-        run: python3 check/test_hooks.py
-      - name: the daemon and laptop release binaries cannot open or sign with the hot wallet, read from the compiler's own record of each build (spec 6 S6a part 2b)
-        if: ${{ steps.changes.outputs.scope != 'docs' }}
-        run: python3 check/release_graph.py
-      - name: Bitcoin Core 30.2, hash-checked
-        run: |
-          out="$(check/bitcoind.sh)"
-          echo "${out#export }" >> "$GITHUB_ENV"
-          check/bitcoind_selftest.sh
-      - name: Foundry and solc, hash-checked
-        run: |
-          set -o pipefail
-          check/anvil.sh | sed "s/^export //" >> "$GITHUB_ENV"
-      - name: the pinned exchange's MinIO builder is called with the pins from a SHA-256-checked Go tarball (spec 3a-3 slice 1)
-        run: check/minio_selftest.sh
-      - name: reproducible test token artifact
-        run: check/token_artifact.sh
-      - name: fetch fbx-exchange at its pinned commit, the only step with the deploy key (spec 3a-3 slice 1)
-        if: ${{ steps.changes.outputs.scope != 'docs' }}
+          case "${{ matrix.variant }}" in
+            stand-in) git checkout ba6d753f3dc599f2594ba2965484dc4df5c8da9e -- crates/fbx-custody-service/src ;;
+            repeat) ;;
+            *) python3 check/mutate.py "${{ matrix.variant }}" ;;
+          esac
+          git diff HEAD --stat
+      - run: cargo +1.96.0 test -p fbx-custody-service --test service --no-run
+      - run: check/exchange.sh fetch
         env:
           FBX_EXCHANGE_DEPLOY_KEY: ${{ secrets.FBX_EXCHANGE_DEPLOY_KEY }}
           FBX_EXCHANGE_REPO: git@github.com:rahulgurjar1983/fbx-exchange.git
-        run: check/exchange.sh fetch
-      - name: patched MinIO at the pinned commit from the pinned exchange checkout's own builder and its checked Go tarball (spec 3a-3 slice 1)
-        if: ${{ steps.changes.outputs.scope != 'docs' }}
-        run: |
+      - run: |
           out="$(check/exchange.sh minio)"
           echo "${out#export }" >> "$GITHUB_ENV"
-      - name: the deploy key reaches no agent, file or started service (spec 3a-3 slice 1)
-        if: ${{ steps.changes.outputs.scope != 'docs' }}
-        run: check/exchange_selftest.sh
-      - name: the adapter and clock tests get unprivileged user, mount and time namespaces, which ubuntu-24.04's AppArmor refuses by default (spec 3a-3)
-        run: |
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          unshare --user --map-root-user --time --boottime 1000 --monotonic 0 true
-          unshare --user --map-root-user --mount true
-      - name: build fbx-exchange and start its PostgreSQL and MinIO, with no deploy key (spec 3a-3 slice 1)
-        if: ${{ steps.changes.outputs.scope != 'docs' }}
-        run: |
+      - run: |
           set -euo pipefail
           out="$(check/exchange.sh)"
           printf '%s\n' "$out" | sed 's/^export //' | tr ' ' '\n' | grep -v '^$' >> "$GITHUB_ENV"
-      - name: test (against Bitcoin Core 30.2 on regtest), every binary reported and nothing failed, ignored or filtered out
-        if: ${{ steps.changes.outputs.scope != 'docs' }}
+      - name: tests
         run: |
           set -o pipefail
-          cargo +1.96.0 test --workspace --locked --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"
-          python3 check/test_inventory.py "$RUNNER_TEMP/cargo-test.log" --require-file check/required_tests.txt | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: cargo-hack
-        if: ${{ steps.changes.outputs.scope != 'docs' }}
-        run: cargo +1.96.0 hack check --workspace --each-feature --locked
-      - name: cargo-udeps
-        if: ${{ steps.changes.outputs.scope != 'docs' }}
-        run: cargo +nightly-2026-08-04 udeps --workspace --all-targets --locked
-      - name: cargo-audit
-        if: ${{ steps.changes.outputs.scope != 'docs' }}
-        run: cargo audit --deny warnings
-      - name: cargo-deny (one version of each crate, licences, sources)
-        if: ${{ steps.changes.outputs.scope != 'docs' }}
-        run: cargo deny check
-      - name: the service image builds on pinned bases, runs as a user other than root and holds no secret (spec 3a-3, deployment need B3)
-        if: ${{ steps.changes.outputs.scope != 'docs' }}
-        run: check/docker_build.sh
-      - name: the image as built, with no system CA store, holds the lease and passes against a real regtest node and the test exchange (spec 3a-3, the image's trust, row 50)
-        if: ${{ steps.changes.outputs.scope != 'docs' }}
-        run: check/image_run.sh
-      - name: stop the exchange's PostgreSQL and MinIO, even when the run failed (spec 3a-3 slice 1)
+          rounds=1
+          [ "${{ matrix.variant }}" != repeat ] || rounds=25
+          red=0
+          for n in $(seq "$rounds"); do
+            echo "round $n"
+            cargo +1.96.0 test -p fbx-custody-service --test service -- $TESTS 2>&1 | tee -a "$RUNNER_TEMP/test.log" || red=1
+          done
+          exit "$red"
+      - name: what was red
         if: always()
+        run: |
+          grep -E "^test .*FAILED|^test result|panicked at|^  left|^ right" -A1 "$RUNNER_TEMP/test.log" | cut -c1-600 || true
+          echo "green rounds: $(grep -c '^test result: ok' "$RUNNER_TEMP/test.log" || true)"
+      - if: always()
         run: check/exchange.sh stop

@@ -10,10 +10,11 @@
 
 use std::time::Duration;
 
+use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{oneshot, watch};
 
 use crate::progress::{Progress, Snapshot};
-use crate::{Clock, Epoch, Exchange, Handle, Lease, NotHeld, Refused, TICK};
+use crate::{Clock, Epoch, Exchange, Handle, Lease, NotHeld, Refused, TICK, chain};
 
 /// How long after one renewal was sent the next one is: a third of the 30 s custody lease.
 pub const RENEW_EVERY: Duration = Duration::from_secs(10);
@@ -108,10 +109,27 @@ impl<C: Clock + Clone + 'static> Supervisor<C> {
     /// # Errors
     /// `rails` is empty, or the thread, its runtime or its exchange client cannot be made.
     pub fn start(exchange: &Exchange, lease: &Lease<C>, rails: &[String]) -> Result<Self, Refused> {
+        let refused = |detail: String| Refused::new("the lease supervisor", detail);
         let progress = Progress::new(lease, rails)?;
+        let exchange = exchange.apart().map_err(|e| refused(chain(&e)))?;
+        let runtime = Builder::new_current_thread().enable_all().build();
         let (told, seen) = watch::channel(State::Taking);
-        let (owner, _gone) = oneshot::channel();
-        tokio::spawn(stand_in(exchange.clone(), lease.clone(), told));
+        let (owner, gone) = oneshot::channel();
+        let mut run = Run {
+            exchange,
+            lease: lease.clone(),
+            progress: progress.clone(),
+            told,
+            runtime: Some(runtime.map_err(|e| refused(e.to_string()))?),
+            ended: Ended {
+                why: Why::Died,
+                stood: None,
+            },
+        };
+        std::thread::Builder::new()
+            .name("custody-lease".to_owned())
+            .spawn(move || run.go(gone))
+            .map_err(|e| refused(e.to_string()))?;
         Ok(Self {
             progress,
             reader: Reader {
@@ -133,26 +151,117 @@ impl<C: Clock + Clone + 'static> Supervisor<C> {
     }
 }
 
-/// Stands in for the supervisor's thread until it is built: the hot service's renewals, on the
-/// caller's runtime and connections.
-async fn stand_in<C: Clock>(exchange: Exchange, mut lease: Lease<C>, told: watch::Sender<State>) {
-    loop {
-        let mut sent_at = lease.now();
-        match lease.take(&exchange).await {
-            Ok(epoch) => {
-                told.send_replace(State::Held(epoch.clone()));
-                loop {
-                    lease.until(sent_at.saturating_add(RENEW_EVERY)).await;
-                    sent_at = lease.now();
-                    if lease.renew_epoch(&exchange, &epoch).await.is_err() {
-                        break;
-                    }
+/// What the thread owns. Its drop, a panic's included, ends the epoch, then tells it, and only
+/// then lets the runtime go, without waiting for a name look-up that may never end.
+struct Run<C: Clock> {
+    exchange: Exchange,
+    lease: Lease<C>,
+    progress: Progress<C>,
+    told: watch::Sender<State>,
+    runtime: Option<Runtime>,
+    ended: Ended,
+}
+
+impl<C: Clock> Drop for Run<C> {
+    fn drop(&mut self) {
+        self.end();
+        self.told.send_replace(State::Over(self.ended.clone()));
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+impl<C: Clock> Run<C> {
+    /// Ends the epoch if one was taken. It reads no clock, which may be what panicked.
+    fn end(&self) {
+        if let State::Held(epoch) = &*self.told.borrow() {
+            self.lease.drop_epoch(epoch);
+        }
+    }
+}
+
+impl<C: Clock + Clone> Run<C> {
+    fn go(&mut self, gone: oneshot::Receiver<()>) {
+        let Some(runtime) = &self.runtime else {
+            return;
+        };
+        let why = runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _gone = gone => Why::Released,
+                why = self.last() => why,
+            }
+        });
+        self.end();
+        let stood = Some(self.progress.snapshot());
+        self.ended = Ended { why, stood };
+    }
+
+    /// Takes the lease, waiting while another holder has it, then renews its epoch until that
+    /// fails or the epoch must end, which cuts a renewal on its way. Gives why.
+    async fn last(&self) -> Why {
+        let mut lease = self.lease.clone();
+        let (epoch, mut sent_at) = loop {
+            let sent_at = lease.now();
+            if let Err(why) = self.progress.begin() {
+                return Why::NotTaken(why);
+            }
+            match lease.take(&self.exchange).await {
+                Ok(epoch) => break (epoch, sent_at),
+                Err(NotHeld::Standby) => {
+                    self.told.send_replace(State::Standby);
+                    reach(&lease, sent_at.saturating_add(TICK)).await;
+                }
+                Err(why) => return Why::NotTaken(why),
+            }
+        };
+        self.told.send_replace(State::Held(epoch.clone()));
+        let renewals = async {
+            loop {
+                reach(&lease, sent_at.saturating_add(RENEW_EVERY)).await;
+                sent_at = lease.now();
+                let renewed = lease.renew_while(&self.exchange, &epoch, &self.progress);
+                if let Err(why) = renewed.await {
+                    return why;
                 }
             }
-            Err(_) => {
-                told.send_replace(State::Standby);
-            }
+        };
+        tokio::select! {
+            biased;
+            why = due(&self.lease, &self.progress, &epoch) => Why::Lost(why),
+            why = renewals => Why::Lost(why),
         }
-        lease.until(sent_at.saturating_add(TICK)).await;
+    }
+}
+
+/// Ends once `epoch` must: the deadline of `progress` has passed, the lease's own has, or another
+/// part ended it.
+async fn due<C: Clock>(lease: &Lease<C>, progress: &Progress<C>, epoch: &Epoch) -> NotHeld {
+    let mut drops = lease.drops();
+    loop {
+        if progress.passed(lease.now()) {
+            return NotHeld::NoProgress;
+        }
+        let held = lease.holding().filter(|_| lease.holds(epoch));
+        let Some(held) = held else {
+            return NotHeld::Over;
+        };
+        tokio::select! {
+            _dropped = drops.changed() => {}
+            () = reach(lease, held.deadline.min(progress.deadline())) => {}
+        }
+    }
+}
+
+/// Ends once the lease's clock reads `at`, read again every [`TICK`]: the timer under it does not
+/// count the time the machine was suspended.
+async fn reach<C: Clock>(lease: &Lease<C>, at: Duration) {
+    loop {
+        let now = lease.now();
+        if now >= at {
+            return;
+        }
+        lease.until(at.min(now.saturating_add(TICK))).await;
     }
 }

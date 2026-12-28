@@ -544,10 +544,12 @@ lines, its owner red first on hosted CI):
 | 3b-1 | An epoch has one owner and one lease; a blocked output holds no lease lock; the release graph takes third-party packages from crates.io's index only | `a_lease_epoch_has_one_owner`, `an_epoch_of_another_lease_is_refused`, `an_epoch_reads_its_clock_under_the_lock`, `a_blocked_output_does_not_stop_a_drop_or_a_check` (built: `service/tests/service.rs`, `check/release_graph.py`) |
 | 3b-2a | Bounded monitor progress, checked in the step that publishes a renewal; a handle that neither takes nor renews and ends only its own epoch; the keyless service has no `renew` | `only_a_complete_round_is_progress`, `no_renewal_is_published_after_the_progress_deadline`, `a_handle_ends_only_the_epoch_it_was_given` (built: `service/tests/service.rs`) |
 | 3b-3 | The progress contract after its review: ages from the reads, a missing backup keeps the watcher, one snapshot, bounds as sums over the service's constants, a run can begin anew; `Lease::renew` leaves the keyless surface | `a_check_is_as_old_as_its_reads`, `a_missing_backup_keeps_the_watcher_and_closes_signing`, `a_new_run_ignores_the_old_runs_reports`, `the_bounds_outlast_one_skipped_reconciliation_in_the_worst_phase` (built: `service/tests/service.rs`) |
-| 3b-4 | Supervisor on its own thread, the lease's only taker and renewer, which ends the epoch when progress is late; holds each call of the pass to `PASS_BOUND`; `Service::new` stops taking a whole `Lease` | `a_blocked_device_cannot_keep_a_dead_monitor_alive` |
+| 3b-4 | Supervisor on its own thread, with its own exchange connections, the lease's only taker and renewer for one run; it ends the epoch when progress is late and on every way out, and tells readers why | `a_blocked_device_cannot_keep_a_dead_monitor_alive`, `a_blocked_runtime_cannot_keep_a_dead_monitor_alive`, `a_dead_supervisor_ends_its_epoch` (built: `service/tests/service.rs`) |
+| 3b-4b | The supervisor starts another run by itself, after a report of a pass that started after the last end and a pause of fixed, capped steps; each restart is told; `AlreadyHeld` still stops it for good | `an_exchange_restart_ends_a_run_and_the_next_starts_by_itself`, `a_dead_monitor_gets_no_second_run` |
 | 3b-5 | A refused withdrawal step no longer ends the pass (custody issue 98) | A paused rail with one prepared withdrawal still credits deposits and completes another withdrawal |
+| 3b-6 | The monitor loop, with `Service::new` no longer taking a whole `Lease`: it holds passes to `PASS_BOUND` by a budget between items, never by cutting an honest long pass each time (a backlog with the backup missing credits its whole batch again each pass); keeps each run's pages and reports outside the timed future; pages a verified run missing for a set time, which nothing does today; never runs beside an old, stuck monitor; and allows for an exchange whose `lease_ms` is not `FIRST_CALL_BOUND`, which the bounds assume | The real loop on the test clock, not a copy of its shape |
 | 3c | Incomplete passes, fenced pause, takeover | `an_overrun_never_pauses_under_a_lost_lease`, `a_second_holder_acquires_while_the_device_is_blocked` |
-| 4a | Serialized authorization, first-write restriction, one-use offers | `a_reconnect_or_replacement_invalidates_the_old_offer` |
+| 4a | Serialized authorization, first-write restriction, one-use offers. The snapshot is only a veto: `Missing` or `NewGeneration`, a difference that is not zero, a standing refusal that matters to the act, a passed deadline, or no complete round yet in the run (`last_round`). Then `Gate::check_all(&[])` at admission and the act's own gate check right before it; a new `Gate` answers `NewGeneration` first and must be primed | `a_reconnect_or_replacement_invalidates_the_old_offer` |
 | 4b | Signed reply checks, bounded preparation, unknown outcomes | `a_lost_lease_discards_a_laptops_reply` |
 | 4c | Sole relay owner, receipt transfer, matching transaction | `only_the_verified_posted_transaction_reaches_relay` |
 | 5a | Framed stdio protocol, cancellation, signer status | `a_disconnected_offer_cannot_be_used`, `a_waiting_withdrawal_has_one_current_signer_status` |
@@ -571,20 +573,21 @@ still clears a hold a clone took since (only the hot service calls it, from one 
 
 What slices 3b-2a and 3b-3 count as progress. A pass or a reconciliation is complete only when it
 ended `Clean`, and its age counts from its start. A pass that found no verified run is complete too:
-a stopped monitor would also stop recording reorgs, which need no backup. A missing backup closes
-signing, and so does an unknown one, after a pass that had nothing to ask the gate. A step the
-exchange refused still ends `Clean`: the monitor works, and it pages when the refusal repeats.
-Nothing in the snapshot is permission to sign. No userspace
+a stopped monitor would also stop recording reorgs, which need no backup. No value of the backup's
+state opens signing; `Missing` and `NewGeneration` close it; for the others the act asks the gate.
+A step the exchange refused still ends `Clean`: the monitor works, and it pages when the refusal
+repeats. Nothing in the snapshot is permission to sign. No userspace
 watchdog runs while the whole machine is suspended. The boot clock counts that time, so every
 absolute deadline is checked again on resume, before anything is published. The pass still drops the
 lease without naming its epoch on a 409 `lease`, and compares tokens, not epochs: 3c.
 
 The bounds of slice 3b-3 assume that one call of the pass, all rails included, takes at most
-`PASS_BOUND`, one lease. Slice 3b-4 enforces that, and no binary may rely on the bounds before. They
-outlast one skipped reconciliation, not an exchange restart: the supervisor's restart covers that.
+`PASS_BOUND`, one lease. Slice 3b-6 enforces that, and no binary may rely on the bounds before. They
+outlast one skipped reconciliation, not an exchange restart: slice 3b-4b's next run covers that.
 
 Recovery, decided 2026-12-28: a run may start again by itself only after the monitor has reported a
-pass that started after the last run ended. A person is told, and nobody has to restart it.
+pass that started after the last run ended. Without a lease a pass returns before any read, so such
+a report proves only that the loop runs. A person is told, and nobody has to restart it.
 
 **Can start now against today's exchange:** S5a, S5b, S5c, S6-18 (review in parts), S6a0,
 S6a (transport and lease; explicit profile and journal read for money launch waits in S6f1),
