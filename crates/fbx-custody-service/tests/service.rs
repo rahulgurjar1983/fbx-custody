@@ -1393,11 +1393,7 @@ fn only_a_complete_round_is_progress() {
         wrong.push(format!("a rail left out: due at {:?}", on.deadline()));
     }
     on.passes(&pass(OTHER, End::Clean, Some(Verdict::NoVerifiedRun)));
-    assert_eq!(
-        on.deadline(),
-        PROGRESS_BOUND,
-        "the rail left out, which found no verified run"
-    );
+    assert_eq!(on.deadline(), PROGRESS_BOUND, "control: the rail left out");
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -1426,13 +1422,8 @@ fn a_round_is_due_from_its_oldest_check_and_a_passed_deadline_stands() {
 
 #[test]
 fn a_check_is_as_old_as_its_reads() {
-    let (early, late) = (Duration::from_secs(1), Duration::from_secs(149));
-    let starts = [
-        (early, late),
-        (late, early),
-        (PROGRESS_BOUND, PROGRESS_BOUND),
-    ];
-    let due = starts.map(|(passed, reconciled)| {
+    let [early, late, ahead] = [1, 149, 1_000].map(Duration::from_secs);
+    let due = [(early, late), (late, early), (ahead, ahead)].map(|(passed, reconciled)| {
         let (clock, on) = progress(&[RAIL]);
         on.passes(&pass(RAIL, End::Clean, None));
         on.reconciled(&reconciliation(End::Clean));
@@ -1492,7 +1483,6 @@ fn a_snapshot_names_each_check_missing_and_what_stands_against_it() {
         differences: BTreeMap::new(),
     };
     assert_eq!(on.snapshot(), whole, "nothing reported yet");
-
     let mut refused = pass(RAIL, End::Clean, None);
     let reason = "another account's".to_owned();
     refused[0].standing.insert(Step::Addresses, reason.clone());
@@ -1511,7 +1501,6 @@ fn a_snapshot_names_each_check_missing_and_what_stands_against_it() {
         ..whole.clone()
     };
     assert_eq!(on.snapshot(), stands, "each kept past an incomplete check");
-
     on.passes(&pass(RAIL, End::Clean, Some(Verdict::Outside)));
     answered[0].difference = Some(0);
     on.reconciled(&answered);
@@ -1563,15 +1552,12 @@ fn the_bounds_outlast_one_skipped_reconciliation_in_the_worst_phase() {
     on.reconciled(&reconciliation_from(last, End::Clean));
     clock.advance(TICK);
     let after_a_round = left_after_a_skip(&clock, &on, last);
-
     let (clock, on) = progress(&[RAIL]);
     let at_once = left_after_a_skip(&clock, &on, Duration::ZERO);
-
     let (clock, on) = progress(&[RAIL]);
     let taken = FIRST_CALL_BOUND.saturating_mul(2).saturating_add(TICK);
     clock.advance(taken.saturating_add(TICK));
     let taken_late = left_after_a_skip(&clock, &on, Duration::ZERO);
-
     let left = [after_a_round, at_once, taken_late].map(|left| left.as_secs() / TICK.as_secs());
     assert_eq!(left, [1, 2, 1], "ticks left at the worst, the first unused");
 }
@@ -1585,11 +1571,11 @@ fn a_new_run_ignores_the_old_runs_reports() {
     old.reconciled(&different);
     clock.advance(Duration::from_mins(1));
     on.begin().expect("no epoch is held");
-    let (began, begun) = (clock.now(), on.snapshot());
+    let (began, empty) = (clock.now(), on.snapshot());
     let mut wrong = Vec::new();
-    let empty = (began.saturating_add(START_BOUND), 2, 0);
-    if (begun.deadline, begun.missing.len(), begun.differences.len()) != empty {
-        wrong.push(format!("not an empty round with a new bound: {begun:?}"));
+    let new = (began.saturating_add(START_BOUND), 2, 0);
+    if (empty.deadline, empty.missing.len(), empty.differences.len()) != new {
+        wrong.push(format!("not an empty round with a new bound: {empty:?}"));
     }
     clock.advance(TICK);
     for started in [began.saturating_sub(Duration::from_nanos(1)), began] {
@@ -1597,7 +1583,7 @@ fn a_new_run_ignores_the_old_runs_reports() {
         old.reconciled(&different);
         old.passes(&pass_from(started, Some(Verdict::Inside)));
         old.reconciled(&reconciliation_from(started, End::OverBound));
-        if on.snapshot() != begun {
+        if on.snapshot() != empty {
             let now = on.snapshot();
             wrong.push(format!("from {started:?}, begun at {began:?}: {now:?}"));
         }

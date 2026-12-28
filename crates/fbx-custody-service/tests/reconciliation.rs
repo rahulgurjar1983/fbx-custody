@@ -600,6 +600,21 @@ async fn a_credited_deposit_past_the_cursor_is_not_listed() {
     );
 }
 
+/// What `call` gives, the clock having moved a tick on while its first answer waited.
+async fn stuck<T>(proxy: &Proxy, clock: &TestClock, call: impl Future<Output = T>) -> T {
+    let held = proxy.held_bytes();
+    proxy.hold();
+    let moved = async {
+        common::poll("the first answer", Duration::from_secs(30), || async {
+            (proxy.held_bytes() > held).then_some(())
+        })
+        .await;
+        clock.advance(TICK);
+        proxy.release();
+    };
+    tokio::join!(call, moved).0
+}
+
 #[tokio::test]
 async fn a_pass_and_a_reconciliation_say_when_their_first_read_began() {
     let world = World::new().await;
@@ -608,30 +623,12 @@ async fn a_pass_and_a_reconciliation_say_when_their_first_read_began() {
     let exchange = world.pki.client_of(proxy.port);
     let mut service = World::custodian(exchange, clock.clone(), world.chain.backend().await);
     take_over(&mut service).await;
-    let mut started = Vec::new();
-    for reconciles in [false, true] {
-        let held = proxy.held_bytes();
-        proxy.hold();
-        let (began, ()) = tokio::join!(
-            async {
-                if reconciles {
-                    service.reconcile().await[0].started
-                } else {
-                    service.pass().await[0].started
-                }
-            },
-            async {
-                common::poll("the first answer", Duration::from_secs(30), || async {
-                    (proxy.held_bytes() > held).then_some(())
-                })
-                .await;
-                clock.advance(TICK);
-                proxy.release();
-            }
-        );
-        started.push(began);
-    }
-    assert_eq!(started, [Duration::ZERO, TICK], "before the clock moved on");
+    let passed = stuck(&proxy, &clock, Box::pin(service.pass())).await;
+    let reconciled = stuck(&proxy, &clock, Box::pin(service.reconcile())).await;
+    assert_eq!(
+        (passed[0].started, reconciled[0].started),
+        (Duration::ZERO, TICK)
+    );
 }
 
 #[tokio::test]
