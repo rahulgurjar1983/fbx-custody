@@ -28,7 +28,7 @@ pub use provenance::{
 
 use fbx_custody_api::{
     AccountId, Address, Amount, AttemptKind, BlockRef, Broadcast, Deposit, Outpoint, Pending,
-    Spender, Status, Terms,
+    Signed, Spender, Status, Terms,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -2290,6 +2290,97 @@ pub struct RailState {
     pub funding_stop: bool,
     /// The rail's first journaled house address, if it has one.
     pub house: Option<String>,
+    /// Every owner wallet ever added to the rail, by address, a removed one too; empty on a test
+    /// journal, which has none.
+    pub wallets: Vec<(String, WalletState)>,
+}
+
+/// An owner wallet's state, as `rail_state` names it. Any other name does not decode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WalletState {
+    /// Added, and not active yet.
+    Pending,
+    /// Withdrawals may pay it.
+    Active,
+    /// A recovery waits for both operators to confirm it.
+    Suspended,
+    /// Both operators removed it.
+    Removed,
+}
+
+/// Why no first broadcast of a payment starts, by one [`RailState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stop {
+    /// `destination`, or `paused` when the pause alone stops it.
+    pub cause: &'static str,
+    /// The reasons, for a person.
+    pub why: String,
+}
+
+const REMOVED: &str = "was removed, nothing goes out; only a cancel closes this withdrawal unpaid, and nothing makes that cancel yet";
+
+impl RailState {
+    /// What stops a first broadcast that pays `to`: any pause, and a destination that is not an
+    /// `active` owner wallet. The writer keeps one spelling of an address, so it is compared letter
+    /// for letter, as the writer does. With `None` for `to`, only a pause stops it.
+    #[must_use]
+    pub fn stops(&self, to: Option<&Address>) -> Option<Stop> {
+        let state = |to: &Address| self.wallets.iter().find(|(a, _)| a == to.as_str());
+        let destination = match to.map(|to| state(to).map(|(_, state)| *state)) {
+            None | Some(Some(WalletState::Active)) => None,
+            Some(None) => Some("is not a wallet of the owner's, nothing goes out"),
+            Some(Some(WalletState::Pending)) => {
+                Some("is pending, nothing goes out until it is active")
+            }
+            Some(Some(WalletState::Suspended)) => {
+                Some("is suspended, nothing goes out until it is active")
+            }
+            Some(Some(WalletState::Removed)) => Some(REMOVED),
+        };
+        let paused = (!self.paused.is_empty()).then(|| {
+            let causes = self.paused.join(", ");
+            format!("the rail is paused ({causes}), nothing goes out")
+        });
+        let cause = if destination.is_some() {
+            "destination"
+        } else {
+            "paused"
+        };
+        let destination = destination.map(|is| format!("its destination {is}"));
+        let why: Vec<String> = paused.into_iter().chain(destination).collect();
+        (!why.is_empty()).then(|| Stop {
+            cause,
+            why: why.join("; "),
+        })
+    }
+}
+
+/// What is known of the bytes of `signed`, which this process never handed to the node: that they
+/// are not broadcast only when it wrote their `prepared` (`first`) and the node does not have them.
+#[must_use]
+pub fn known(signed: &Signed, first: bool, status: &Status) -> String {
+    let (n, txid) = (signed.attempt, &signed.txid);
+    let there = matches!(status, Status::InFlight { .. } | Status::Final { .. });
+    if first && !there {
+        return format!("attempt {n} is not broadcast");
+    }
+    let has = if there { "has" } else { "does not have" };
+    format!("attempt {n} may be on the network: look up {txid}; the node {has} it now")
+}
+
+/// That the bytes of attempt `attempt` went to the node, which gave `answer`, and the exchange did
+/// not take the record of it.
+#[must_use]
+pub fn not_recorded(attempt: u32, answer: &Broadcast) -> String {
+    match answer {
+        Broadcast::Broadcast => {
+            format!("attempt {attempt}'s bytes are on the network, not recorded")
+        }
+        other => format!(
+            "attempt {attempt}'s bytes went to the node, its answer not recorded: {other:?}"
+        ),
+    }
 }
 
 #[derive(Deserialize)]
@@ -2308,6 +2399,13 @@ struct RailStateBody {
     closing: bool,
     funding_stop: bool,
     house: Option<HouseBody>,
+    wallets: Vec<WalletBody>,
+}
+
+#[derive(Deserialize)]
+struct WalletBody {
+    address: String,
+    state: WalletState,
 }
 
 impl Exchange {
@@ -2368,6 +2466,11 @@ impl Exchange {
             closing: body.closing,
             funding_stop: body.funding_stop,
             house: body.house.map(|h| h.address),
+            wallets: body
+                .wallets
+                .into_iter()
+                .map(|w| (w.address, w.state))
+                .collect(),
         })
     }
 }

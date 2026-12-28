@@ -293,6 +293,8 @@ pub enum Contradiction {
     /// than the custody wallet's house: the writer refuses the cancel's authorization (spec 3a-4,
     /// review round 2, H5).
     ForeignHouse,
+    /// The withdrawal is asked for and holds nothing else: no authorization, no attempt, no failure.
+    Requested,
 }
 
 /// The confirmations that make a deposit final. The service's deposits cursor is the block
@@ -323,6 +325,7 @@ pub struct Ambiguous {
 /// A send [`prepared_sends`] journaled as attempt 1 of its withdrawal.
 pub struct Prepared {
     pub id: u64,
+    pub to: String,
     pub tx: String,
     pub txid: String,
 }
@@ -439,12 +442,8 @@ async fn chained(chain: &Chain, backend: &BitcoinNode, how: Contradiction) -> Ch
     let house = if how == Contradiction::ForeignHouse {
         chain.miner_address().to_string()
     } else {
-        backend
-            .house()
-            .await
-            .expect("the house address")
-            .as_str()
-            .to_owned()
+        let house = backend.house().await.expect("the house address");
+        house.as_str().to_owned()
     };
     let owner = chain.miner_address().to_string();
     let house_coin = (how == Contradiction::UnpreparedBump).then(|| chain.pay(&house, HOUSE_COIN));
@@ -510,7 +509,8 @@ async fn chained(chain: &Chain, backend: &BitcoinNode, how: Contradiction) -> Ch
         Contradiction::UnsentNamedElsewhere
         | Contradiction::UnpreparedBump
         | Contradiction::UnpreparedSend
-        | Contradiction::ForeignHouse => {
+        | Contradiction::ForeignHouse
+        | Contradiction::Requested => {
             let (block, height) = block_holding(chain, &funding);
             (funding.clone(), block, height)
         }
@@ -731,7 +731,8 @@ pub async fn ambiguous(chain: &Chain, backend: &BitcoinNode, how: Contradiction)
 
 /// Builds, over real regtest transactions, a pilot-rules journal with one withdrawal for each of
 /// `made`, its ids rising, over a coin of its own: the chain as [`chained`] leaves it, the send
-/// prepared, and then each result named. None has a `sent` or a failure.
+/// prepared unless it is only [`Contradiction::Requested`], and then each result named. None has a
+/// `sent` or a failure.
 async fn prepared_sends(
     chain: &Chain,
     backend: &BitcoinNode,
@@ -747,9 +748,11 @@ async fn prepared_sends(
         .zip(&coins)
         .map(|(n, c)| asked(&mut fixture, c, n, deposits))
         .collect();
-    for (c, id) in coins.iter().zip(&ids) {
-        authorized(&mut fixture, c, *id);
-        prepared(&mut fixture, c, *id);
+    for (((how, _), c), id) in made.iter().zip(&coins).zip(&ids) {
+        if *how != Contradiction::Requested {
+            authorized(&mut fixture, c, *id);
+            prepared(&mut fixture, c, *id);
+        }
     }
     for ((_, results), id) in made.iter().zip(&ids) {
         for result in *results {
@@ -758,6 +761,7 @@ async fn prepared_sends(
     }
     let sends = coins.iter().zip(&ids).map(|(c, id)| Prepared {
         id: *id,
+        to: c.owner.clone(),
         tx: c.send_hex.clone(),
         txid: c.send_txid.clone(),
     });
@@ -1124,6 +1128,15 @@ impl PilotWorld {
         signatures.truncate(1);
         let (status, answer) = self.operate("rail_paused", &body).await;
         assert_eq!(status, 200, "the pause: {answer}");
+    }
+
+    /// Both operators' removal of the owner wallet `address`, journaled.
+    pub async fn remove(&self, address: &str) {
+        let body = json!({"address": address, "nonce": nonce(), "rail": RAIL});
+        let kind = "owner_wallet_removed";
+        let body = self.ambiguous.fixture.signed(kind, None, body);
+        let (status, answer) = self.operate(kind, &body).await;
+        assert_eq!(status, 200, "the removal: {answer}");
     }
 
     /// Both operators' resume of the rail, journaled once the exchange has audited its archive.

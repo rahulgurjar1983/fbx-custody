@@ -22,7 +22,7 @@ use fbx_custody_node::{BitcoinNode, CheckedSigned, Planned};
 use fbx_custody_service::{
     Attempt, CallError, Clock, Epoch, Exchange, FIRST_CALL_BOUND, Fenced, Gate, Gated,
     JournaledAttempt, Learned, Lease, NotHeld, Posted, Prepared, RailState, Restore, Restored,
-    Sealed, Verdict, VerifiedRun, Watch, Withdrawal, WithdrawalState,
+    Sealed, Verdict, VerifiedRun, Watch, Withdrawal, WithdrawalState, known, not_recorded,
 };
 use tokio::sync::watch;
 
@@ -507,8 +507,10 @@ where
 
     /// Gate 1's reads under the lease, each raced against its loss, then the withdrawal.
     async fn start_then(&mut self, id: u64) -> Result<Ended, Ended> {
-        self.rail_open("nothing is authorized, signed or posted")
-            .await?;
+        self.rail_open(&format!(
+            "this session authorized, signed and posted nothing; withdrawal {id} is as the journal has it"
+        ))
+        .await?;
         let session = self.session;
         let noted = unless_lost(
             &mut self.seen,
@@ -567,7 +569,7 @@ where
             }
             (WithdrawalState::Requested, None) => self.fresh(withdrawal, &listed, &watch).await,
             (WithdrawalState::Sending, Some(attempt)) if attempt.broadcasts.is_empty() => {
-                self.resume(id, attempt).await
+                self.resume(withdrawal, attempt).await
             }
             (state, _) => Err(Ended::Refused(format!(
                 "withdrawal {id} is {state:?}: the adapter takes a request or an unbroadcast preparation only"
@@ -645,7 +647,7 @@ where
         let posted = self
             .signed_and_posted(id, terms.attempt, &planned, ask_by, deadline)
             .await?;
-        self.broadcast(id, terms.attempt, posted).await
+        self.broadcast(withdrawal, terms.attempt, posted).await
     }
 
     /// Gates 7 to 9: the rail again, the age just before the device is asked (not past
@@ -720,7 +722,12 @@ where
 
     /// Gates 8 and 9 for an attempt an earlier holder prepared: its position is learned by
     /// posting the journal's bytes again, which the writer answers with the existing record.
-    async fn resume(&mut self, id: u64, attempt: &JournaledAttempt) -> Result<Ended, Ended> {
+    async fn resume(
+        &mut self,
+        withdrawal: &Withdrawal,
+        attempt: &JournaledAttempt,
+    ) -> Result<Ended, Ended> {
+        let id = withdrawal.id;
         if attempt.kind != AttemptKind::Send || attempt.network_fee > self.session.fee_cap {
             return Err(Ended::Refused(format!(
                 "withdrawal {id}: the journaled attempt {} is not a send within the fee cap",
@@ -742,7 +749,7 @@ where
             .await
             .map_err(|e| refused("prepared", &e))?;
         drop(restored);
-        self.broadcast(id, attempt.attempt, posted).await
+        self.broadcast(withdrawal, attempt.attempt, posted).await
     }
 
     /// Waits until `learned` is inside the verified run of the generation noted, reading it every
@@ -794,13 +801,66 @@ where
         }
     }
 
+    /// `rail_state` once more, after the gate's wait: the first broadcast of `signed`, which pays
+    /// `to`, does not start on a paused rail nor to a destination that is not an `active` owner
+    /// wallet (`RailState::stops`). The refusal says what is known of the bytes, whose `prepared` this
+    /// session wrote when `first`, and what the operator does next.
+    async fn may_go(
+        &mut self,
+        id: u64,
+        to: &Address,
+        signed: &Signed,
+        first: bool,
+    ) -> Result<(), Ended> {
+        let session = self.session;
+        let n = signed.attempt;
+        let read = session
+            .exchange
+            .rail_state(&session.rail, session.lease.bound());
+        let state = unless_lost(&mut self.seen, read).await?.map_err(|e| {
+            Ended::Refused(format!(
+                "withdrawal {id}: attempt {n} is not handed to the node by this session: rail_state: {e}"
+            ))
+        })?;
+        let Some(stop) = state.stops(Some(to)) else {
+            return Ok(());
+        };
+        let known = unless_lost(&mut self.seen, session.node.status(signed))
+            .await?
+            .map_or_else(
+                |_e| {
+                    let txid = &signed.txid;
+                    format!(
+                        "attempt {n} may be on the network: look up {txid}; the node did not say"
+                    )
+                },
+                |status| known(signed, first, &status),
+            );
+        let next = if stop.cause == "paused" {
+            "; after the resume run the same command again"
+        } else {
+            ""
+        };
+        let why = stop.why;
+        Err(Ended::Refused(format!(
+            "withdrawal {id}: {known}; {why}{next}"
+        )))
+    }
+
     /// The journal's bytes read back and checked, then the backed-up-preparation gate, then the
-    /// gated bytes to the node, the result to the journal and, once the node has them, `sent`.
+    /// rail and the destination ([`Self::may_go`]), then the gated bytes to the node, the result to
+    /// the journal and, once the node has them, `sent`.
     ///
     /// The bytes must be of the transaction `posted` names, and take the posted bytes' place in
     /// its record only through [`Posted::read_back`]. The node call goes under a fence checked
     /// just before it and is raced against the lease's loss.
-    async fn broadcast(&mut self, id: u64, number: u32, posted: Posted) -> Result<Ended, Ended> {
+    async fn broadcast(
+        &mut self,
+        withdrawal: &Withdrawal,
+        number: u32,
+        posted: Posted,
+    ) -> Result<Ended, Ended> {
+        let id = withdrawal.id;
         let session = self.session;
         let watch = session
             .exchange
@@ -819,6 +879,7 @@ where
                 "withdrawal {id}: the journal's attempt {number} is not the one posted"
             )));
         }
+        let first = posted.first();
         let read_back = posted.read_back(&session.exchange, &restored);
         drop(posted);
         let Some(prepared) = read_back else {
@@ -827,6 +888,8 @@ where
             )));
         };
         let gated = self.gated(&prepared).await?;
+        self.may_go(id, &withdrawal.to, gated.signed(), first)
+            .await?;
         let fenced = self.fenced()?;
         let answer = unless_lost(&mut self.seen, session.node.broadcast(&gated))
             .await?
@@ -846,7 +909,11 @@ where
             .exchange
             .broadcast(fenced, id, number, &answer, self.bound())
             .await
-            .map_err(|e| refused("broadcast", &e))?;
+            .map_err(|e| {
+                let (out, txid) = (not_recorded(number, &answer), &restored.signed().txid);
+                let what = format!("withdrawal {id}: {out}: look up {txid}; broadcast");
+                refused(&what, &e)
+            })?;
         match answer {
             Broadcast::Broadcast => {}
             Broadcast::Refused { code, .. } => {

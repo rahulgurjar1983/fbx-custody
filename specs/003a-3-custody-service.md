@@ -407,9 +407,9 @@ The points, for a send, a bump or a cancel alike (on a test journal 2 and 3 are 
 | 10 | complete | `POST completed` once `Final` | `status(signed)` each pass | answers the live record | `watch` shows `sent`: `status` again |
 
 **Before every broadcast** of a `send` or a `bump`, first or repeated, the `rail_state` read of
-point 7 decides: a destination not `active` is not broadcast and goes to the safety cancel (6e); a
-paused rail stops a first broadcast (1c, "What each flag refuses": a `withdrawal_broadcast` other
-than a cancel's or one for an attempt with an earlier `broadcast` result is refused while paused).
+point 7 decides: a destination not `active` is not broadcast and goes to the safety cancel (6e),
+which the service does not do yet (below); a paused rail stops a first broadcast (1c, "What each
+flag refuses": a `withdrawal_broadcast` other than a cancel's or one for an attempt with an earlier `broadcast` result is refused while paused).
 That is the guarantee: no broadcast **starts** after the service has read a removal or a pause. A
 call already handed to the node may still land, with or without a change of lease, when the
 removal or pause is journaled between the read and the node call: 1m section 2's "Left over" for
@@ -427,6 +427,12 @@ page then says that the bytes are on the network, not recorded. They go no more 
 the rail is paused; at the next tip after the resume they go once more and are recorded. The tip is
 in memory only: a restart in that window costs at most one more send of the same bytes, and only if
 the rail is resumed at that same tip.
+
+The destination half is not built in the service: a removed destination still gets its payment. Spec 6
+slice 3b-5e builds it for a first broadcast, slice 6 for a repeat. The manual adapter has it since
+slice 3b-5d. A removed wallet stays in `wallets` as `removed`, so being listed is not enough: the
+destination must be there as `active`, letter for letter, since the writer keeps one spelling. A test
+journal has no wallets and asks for none.
 
 **After `withdrawal_prepared` is inside the verified run**, each pass runs `status` on the attempt
 and acts by the journal's newest result for it. Two uncertainties are kept apart. *Did the node take
@@ -485,6 +491,9 @@ after `refused`: never after none or `unknown`.
   not a user's hold.
 
 ### e. The safety cancel
+
+Not built (slice 6). Where a removed destination stops a first broadcast, the hold stays: nothing
+makes the cancel below yet.
 
 On a mainnet journal, a withdrawal whose destination `rail_state` shows `removed` and which has a
 live attempt gets a cancel (1m section 2, "After a removal"). The service pages, takes the terms

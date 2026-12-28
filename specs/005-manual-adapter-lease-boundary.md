@@ -103,14 +103,22 @@ back from `watch`, after checking that their id is the one it posted.
     for the same withdrawal and attempt number, the record the writer answered. From here
     these bytes, not the posted ones, are in memory.
 11. **Backed-up-preparation gate, then the node:** the gate the custody service asks before a
-    broadcast (`Gate::gated` on the `Prepared`), but not its `rail_state` read after it, which the
-    adapter does not make here yet (spec 6 slice 3b-5d): a pause during this wait is missed. Read every
-    5 s while the lease holds; a new generation ends the session. Only the `Gated` bytes go to the
-    node, under a fence checked just before and raced against the loss; then fenced `broadcast`
-    and, once the node has them, `sent`. A refusal's reason from the node (free text, which could
-    quote the bytes) is replaced by a fixed text before it is posted. After a journal restore that
+    broadcast (`Gate::gated` on the `Prepared`), read every 5 s. Four things end the wait: the
+    record is inside the verified run; the run is of a new generation; a read of it fails, other than
+    503 `backup`; or the lease is lost. It has no time limit, and the adapter prints nothing while it
+    waits (spec 6 slice 5a brings a status). Then **the rail and the destination** (spec 6 slice
+    3b-5d): `rail_state` is read once more, in a fresh session and in a resumed one. Any pause, a
+    destination that is not an `active` owner wallet, or a failed read ends the session, with no bytes
+    and no record. A closing rail does not (3a-3, 6h), but the next run stops at step 3. The text says
+    whether the bytes may be out, with the txid to look up. After a pause, the same command resumes.
+    After a removal nothing closes it unpaid yet and its hold stays: S9c brings the cancel signed
+    on the device. If the owner adds the wallet again and it is `active`, the same command pays it.
+    Only the `Gated` bytes go to the node, under a fence checked just before and raced against the
+    loss; then fenced `broadcast` and, once the node has them, `sent`. A refusal's reason from the
+    node (free text, which could quote the bytes) is replaced by a fixed text before it is posted. After a journal restore that
     lost the attempt, `watch` does not show it and the session ends `Refused` before the gate;
-    nothing is broadcast.
+    nothing is broadcast. When the exchange does not take the `broadcast` record, as after a pause in
+    the last gap, the text says that the bytes are out; the same command records them after the resume.
 
 ## Lease loss around a post or a broadcast
 
@@ -194,6 +202,9 @@ holds the lease, and waits at each renewal mark for the renewal.
 | `posts_the_transactions_own_bytes_not_the_devices_spelling` | an answer in upper-case hex is taken, posted as lower-case hex, and broadcast |
 | `the_authorization_lifetime_is_the_exchanges_unprepared_max` | `AUTHORIZATION_LIFETIME` equals `UNPREPARED_MAX` as written in the pinned exchange checkout's `fbx-budget` |
 | `broadcasts_only_after_the_preparation_is_verified` | for 2 s after session A's `prepared`, and until its lease is lost, the node does not have the transaction; session B, a new holder at token 2, broadcasts the journal's bytes once the checkpoint covers the preparation, never asking the device |
+| `a_pause_during_the_gate_wait_sends_no_payment`, `a_pause_during_the_gate_wait_in_resume_sends_no_payment` | the operator pauses the rail while the preparation's backup lags: the node is handed nothing and nothing is recorded, in a fresh session and in a resumed one, and the text says what is known and what to do. The same command then says that it did nothing on the still paused rail; with a pause while the node has the bytes, that they are out and not recorded; and after the resume it records them |
+| `a_removed_destination_gets_no_first_broadcast`, `a_removed_destination_in_resume` | both operators remove the destination during that wait: no bytes, no record, and the text says that it was removed; the same command again ends the same way |
+| `a_rail_state_without_wallets_sends_nothing` | the last read's answer has no `wallets`, or null, or a state the client does not know: the session ends refused. It has no wallet, the destination in upper-case letters only, or the destination as `pending` or `suspended`: the text says so. The node is handed nothing each time |
 | `broadcasts_the_journal_bytes_not_the_device_bytes` | `watch` serves the journal's attempt with its witnesses removed (same id): what the node is handed is those bytes, it refuses them, the journal records `refused`, and the device's valid bytes never reach it |
 | `takes_the_planned_transaction_signed_sighash_all_and_journals_its_own_fee` | the control: the plan signed `SIGHASH_ALL` is posted as signed, and its journaled fee is the coin's value less the outputs |
 | `refuses_a_signature_that_moves_the_change`, `…_pays_more_fee_than_planned`, `…_with_another_lock_time` | refused before posting as "not the transaction our node planned"; nothing journaled; the node never has it |
