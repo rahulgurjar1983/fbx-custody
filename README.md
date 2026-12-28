@@ -318,14 +318,14 @@ standard error is blocked then, the epoch ends only by lapsing (part 3b-4c). No 
 ## The supervisor starts again by itself (spec 6 slice S6a part 3b-4b)
 
 It asks for the lease, the first time too, only once the monitor has reported a pass: one that
-started after the last end and a pause. After an exchange failure the pause is short and grows from
-5 s to 60 s; after the monitor's own failure it is 40 s, so that a healthy standby gets the lease
-first. `Reader::runs` counts each start and end and keeps the last reason. A lease that another part
-of the process holds, a dropped supervisor or a dead thread stops it for good.
+started after the last end and a pause, or in standby after its last request. A dead monitor so loses
+its place. The pause grows from 5 s to 60 s after an exchange failure, and is 40 s after the monitor's
+own, so that a healthy standby gets the lease first. `Reader::runs` counts each start and end and
+keeps the last reason. Another part's lease, a drop or a dead thread stops it for good.
 
 - Verify: `eval "$(check/exchange.sh)"`, then `cargo test -p fbx-custody-service --locked --test
-  service -- an_exchange_restart a_dead_monitor a_pause a_sick_instance a_suspension`: `PASS`; then
-  `check/exchange.sh stop`.
+  service -- an_exchange_restart a_dead_monitor a_pause a_sick_instance a_standby a_suspension`:
+  `PASS`; then `check/exchange.sh stop`.
 
 ## The token's own decode (spec 6 slice S5c part 2e-2b)
 
