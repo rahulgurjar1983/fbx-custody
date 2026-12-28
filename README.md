@@ -344,11 +344,12 @@ On a test journal a reorganisation can bring a dead send back beside the one tha
 cancel then takes the coins of both. Later passes send it, wait for it and page `give_up` once a tip;
 none replaces a cancel the node has, before or after a restart, a payment or another reorganisation.
 One the node refused gives way to one that outbids the node's mempool; above the fee cap the withdrawal
-pages and waits. A send left alone by a dead cancel goes on as any single one.
+pages and waits. A send left alone by a dead cancel goes on as any single one. A single send's cancel
+never pays for a recipient's child: it waits.
 
 - Verify: `eval "$(check/bitcoind.sh)" && eval "$(check/exchange.sh)"`, then `cargo test -p
-  fbx-custody-service --locked --test withdrawals -- apart a_send_the_live_cancel a_send_left_alone`:
-  `PASS`; then `check/exchange.sh stop`.
+  fbx-custody-service --locked --test withdrawals -- apart a_send_the_live_cancel a_send_left_alone
+  a_single_send`: `PASS`; then `check/exchange.sh stop`.
 
 ## No first broadcast on a paused rail (spec 6 slice S6a part 3b-5b)
 

@@ -509,15 +509,28 @@ after `refused`: never after none or `unknown`.
   shares no coin with, or when the node refused it for its fee. `give_up` pages once a tip. When
   the chain has spent every coin of a live attempt, no cancel can conflict with it: the withdrawal
   pages `cancel_blocked`, once a tip, and waits; the pass goes on.
-- **What a cancel to give up pays.** The most of two fees: the replaced attempts' sum plus its own
-  size, as before, and what the node needs to drop all its mempool holds over the coins,
-  descendants included (`cancel_needs`). So a child the recipient adds does not hold the cancel
-  off. A waiting cancel that the node refused, at this tip too, is replaced when that second fee
-  is above its own, by at most one at a tip (in memory only: a restart may add one). An `unknown`
-  result replaces nothing. Above the cap nothing is signed: the withdrawal pages once a tip and
+- **What a cancel to give up pays.** The replaced attempts' sum plus its own size. While two live
+  sends share no coin, it pays what the node needs to drop all its mempool holds over the coins,
+  descendants included (`cancel_needs`), if that is more: those two can both pay, so a child the
+  recipient adds must not hold the cancel off. A waiting cancel that the node refused, at this tip
+  too, is then replaced when that fee is above its own, by at most one at a tip (in memory only: a
+  restart may add one). An `unknown` result replaces nothing.
+- **Why a single send's cancel does not pay more.** One send, or sends that all share a coin, pay
+  once at most, so waiting is safe. A recipient can hang a large, slow child on the send, which
+  makes the node refuse the bump and then the cancel. Paying for that child would cost the house
+  up to the cap, and the recipient nothing: the child is dropped and the hold refunded, and they
+  can do it again. So the cancel stays at its own price and waits, with the node's `refused` page
+  once a tip.
+- **The cap on a cancel.** Above the cap nothing is signed: the withdrawal pages once a tip and
   waits, and the pass goes on. The page is `cancel_stuck` for a cancel the node refused, with its
   txid, its fee, the blocks at which it was refused, the fee needed and the cap; and
-  `cancel_blocked` when there is no cancel yet.
+  `cancel_blocked` when there is no cancel yet. The cap is per attempt; repeated withdrawals have
+  no total limit.
+- **Limits of that price.** The node refuses any cancel that would drop more than 100
+  transactions, and one below a mempool minimum above 3 sat/vB, which the price does not see when
+  nothing is over the coins. An active bidder can still win: they evict the cancel just after it
+  was signed and get the last word before each block, and a bid above the cap beats any version.
+  Accepted, because a pilot journal on Bitcoin cannot hold two sends apart.
 - **A send left alone.** When the newest attempt can no longer confirm and another send or bump is
   live, the pass acts on that one as on any single one: it is sent again, bumped or given up,
   under the next free attempt number. It gets no `sent`, which 1c takes for the newest only; its
@@ -534,8 +547,11 @@ after `refused`: never after none or `unknown`.
      above the fee the page names and start the service again: it reads the cap only at its start.
      The next passes sign one cancel at that fee. The cap holds for every attempt, so set the old
      one again once the cancel is in a block.
-  3. If one send is there, waiting is safe: the withdrawal completes when it is final. Until then
-     the hold and the coins stay.
+  3. Waiting is safe only when the withdrawal's live sends share a coin, or all but one of them
+     are final or dead: then at most one can pay. Otherwise the other send may be in other
+     mempools or be published later, though this node does not show it. Look up the txid of each
+     send, and whether its coins are spent, on another node or an explorer. If both confirm, the
+     second is recorded as `paid_twice`.
   4. If the page stays with the cap raised, the node's words are in its `refused` page: escalate
      to the owner.
 - **Giving up.** `plan_cancel` over the live attempts, through the ten points with kind `cancel`.
