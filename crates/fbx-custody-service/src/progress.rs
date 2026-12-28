@@ -208,7 +208,7 @@ impl<C: Clock> Progress<C> {
         let ended = |check: &Check| (check.clone(), round.ended.get(check).cloned());
         let is_rail = |check: &&Check| matches!(check, Check::Rail(_));
         let found = |rail: &Check| round.backup.get(rail).copied().unwrap_or(Backup::Unknown);
-        let worst = self.expected.iter().filter(is_rail).map(found).min();
+        let worst = self.expected.iter().filter(is_rail).map(found).max();
         let told = worst.filter(|_| self.lease.now() < round.deadline);
         Snapshot {
             deadline: round.deadline,
@@ -242,11 +242,12 @@ impl<C: Clock> Progress<C> {
         let mut round = self.round();
         let now = self.lease.now();
         let old = round.began.is_some_and(|began| started <= began);
-        if now > round.deadline || old || !self.expected.contains(check) {
+        if now >= round.deadline || old || !self.expected.contains(check) {
             return;
         }
         keep(&mut round);
         if !complete {
+            round.done.remove(check);
             round.ended.insert(check.clone(), end.clone());
             return;
         }
