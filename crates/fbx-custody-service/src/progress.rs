@@ -14,7 +14,7 @@ use crate::pass::{End, RECONCILE_BOUND, RECONCILE_EVERY, Reconciliation, Report,
 use crate::{Clock, FIRST_CALL_BOUND, Lease, NotHeld, Refused, TICK, Verdict};
 
 /// The longest one call of the pass, over all its rails, is assumed to take: one custody lease, the
-/// most any single call in it may. Nothing holds a pass to it before spec 6 slice 3b-4.
+/// most any single call in it may. Nothing holds a pass to it before spec 6 slice 3b-6.
 pub const PASS_BOUND: Duration = FIRST_CALL_BOUND;
 
 /// The longest between the starts of two reconciliations: one look at the clock comes just too
@@ -53,7 +53,8 @@ pub enum Check {
 
 /// What each rail's last pass found of the backup, the worst of them: the worse, the greater.
 ///
-/// Every one but [`Backup::Inside`] closes signing, and that one does not open it.
+/// No value opens signing. [`Backup::Missing`] and [`Backup::NewGeneration`] close it; for the
+/// others the act asks the gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Backup {
     /// Every record the passes asked about was inside the verified run then.
@@ -76,6 +77,8 @@ pub enum Backup {
 pub struct Snapshot {
     /// When the next complete round is due, on the lease's clock.
     pub deadline: Duration,
+    /// The oldest start in the run's last complete round; `None` before the first.
+    pub last_round: Option<Duration>,
     /// Each check the round in hand still misses, with how it last ended if that was incomplete.
     pub missing: BTreeMap<Check, Option<End>>,
     /// The reason of each standing refusal, until a complete pass of the rail is without it.
@@ -92,6 +95,7 @@ struct Round {
     /// When the run began; `None` for the first, which has none before it.
     began: Option<Duration>,
     deadline: Duration,
+    last: Option<Duration>,
     done: BTreeMap<Check, Duration>,
     ended: BTreeMap<Check, End>,
     refused: BTreeMap<(String, Step), String>,
@@ -216,11 +220,17 @@ impl<C: Clock> Progress<C> {
         let told = worst.filter(|_| self.lease.now() < round.deadline);
         Snapshot {
             deadline: round.deadline,
+            last_round: round.last,
             missing: self.expected.iter().filter(missing).map(ended).collect(),
             refused: round.refused.clone(),
             backup: told.unwrap_or(Backup::Unknown),
             differences: round.differences.clone(),
         }
+    }
+
+    /// Whether this is progress on `lease` itself: on another it proves nothing.
+    pub(crate) fn is_on(&self, lease: &Lease<C>) -> bool {
+        Arc::ptr_eq(&self.lease.state, &lease.state)
     }
 
     /// Whether the deadline has passed at `now`. The clock never goes back, so it then stands
@@ -260,6 +270,7 @@ impl<C: Clock> Progress<C> {
         if round.done.len() == self.expected.len() {
             let done = std::mem::take(&mut round.done);
             let oldest = done.into_values().min().unwrap_or(now);
+            round.last = Some(oldest);
             round.deadline = oldest.saturating_add(PROGRESS_BOUND);
         }
     }

@@ -20,6 +20,7 @@ pub mod progress;
 /// the raw `prepared` serializer and the gate's receipt types, none of which the rest of the crate
 /// can make by hand.
 mod provenance;
+pub mod supervisor;
 
 pub use provenance::{
     Exchange, Gated, JournaledAttempt, Posted, Prepared, Restore, Restored, Sealed,
@@ -870,14 +871,7 @@ impl Exchange {
         .with_root_certificates(store)
         .with_client_auth_cert(vec![cert], key)
         .map_err(|e| Refused::new("FBX_CUSTODY_KEY", e.to_string()))?;
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .https_only(true)
-            .tls_backend_preconfigured(tls)
-            .build()
-            .map_err(|e| Refused::new("FBX_CUSTODY_CA", chain(&e)))?;
-        Ok(Self::linked(http, base.clone()))
+        Self::linked(tls, base.clone()).map_err(|e| Refused::new("FBX_CUSTODY_CA", chain(&e)))
     }
 
     async fn call(
@@ -2577,6 +2571,8 @@ struct LeaseState {
     held: Option<Held>,
     length: Option<Duration>,
     drops: u64,
+    /// Changed by each drop, for who waits for one.
+    dropped: tokio::sync::watch::Sender<()>,
     epoch: u64,
     #[cfg(all(feature = "test-util", debug_assertions))]
     history: Vec<Option<Held>>,
@@ -2600,6 +2596,7 @@ impl LeaseState {
     fn drop_now(&mut self) {
         self.held = None;
         self.drops = self.drops.wrapping_add(1);
+        self.dropped.send_replace(());
     }
 }
 
@@ -2767,6 +2764,11 @@ impl<C: Clock> Lease<C> {
         }
     }
 
+    /// Changes with each drop from now on, a clone's or a [`Handle`]'s included.
+    pub(crate) fn drops(&self) -> tokio::sync::watch::Receiver<()> {
+        self.state().dropped.subscribe()
+    }
+
     /// Drops the lease at once, as a 409 `lease` on any write does.
     pub fn drop_lease(&mut self) {
         self.state().drop_now();
@@ -2903,6 +2905,7 @@ impl<C: Clock> Lease<C> {
     /// As [`Lease::renew_epoch`], only while the deadline of `progress` has not passed. It is
     /// checked before a request is sent, and again under the one taking of the lock that
     /// publishes, against the clock's time read there; once it has passed, the epoch ends.
+    /// Progress on another lease counts as passed.
     ///
     /// # Errors
     /// Why the epoch has ended.
@@ -2921,7 +2924,7 @@ impl<C: Clock> Lease<C> {
         epoch: &Epoch,
         progress: Option<&Progress<C>>,
     ) -> Result<Held, NotHeld> {
-        let stalled = |now| progress.is_some_and(|progress| progress.passed(now));
+        let stalled = |now| progress.is_some_and(|on| !on.is_on(self) || on.passed(now));
         let (t0, bound) = {
             let mut state = self.state();
             let now = self.clock.now();
