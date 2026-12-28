@@ -22,10 +22,11 @@ case "$1" in
       n=$((n + 1)); [ $((n % 3)) = "$2" ] || continue
       clean; python3 scratch/mutate.py "$name" || { left=1; continue; }
       # shellcheck disable=SC2086
-      suite $all >m.log; code=$?
+      reds=0
+      for _ in 1 2 3; do suite $all >m.log; code=$?; grep -q "^test .*FAILED" m.log && reds=$((reds + 1)); done
       echo "=== $name exit $code"; grep -E "^error|^test .*FAILED|panicked at" -A2 m.log | head -60
-      say "mutant $name: exit $code: $(grep '^test .*FAILED' m.log | sed 's/^test //; s/ \.\.\. FAILED//' | tr '\n' ' ')"
-      grep -q "^test .*FAILED" m.log || { left=1; say "SURVIVED or did not build: $name"; }
+      say "mutant $name: red $reds of 3, exit $code: $(grep '^test a.*FAILED' m.log | sed 's/^test //; s/ \.\.\. FAILED//' | tr '\n' ' ')"
+      [ "$reds" = 3 ] || { left=1; say "SURVIVED or did not build: $name"; }
     done
     clean; exit "$left"
     ;;

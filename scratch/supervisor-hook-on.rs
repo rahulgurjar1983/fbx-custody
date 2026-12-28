@@ -6,9 +6,11 @@
 //! monitor has shown that it still runs.
 //!
 //! It calls nobody back and prints nothing itself, but Rust's default panic hook writes to standard
-//! error before a panic unwinds: [`quiet_panics`] keeps this thread out of it. No thread runs while the whole machine is suspended,
-//! but the clock counts that time, and every deadline is read against it again within a [`TICK`]
-//! of the machine's return; a [`Reader`] reads the lease's own at once.
+//! error before a panic unwinds: [`quiet_panics`] keeps this thread out of it.
+//!
+//! No thread runs while the whole machine is suspended, but the clock counts that time, and every
+//! deadline is read against it again within a [`TICK`] of the machine's return; a [`Reader`] reads
+//! the lease's own at once.
 
 use std::time::Duration;
 
@@ -86,8 +88,8 @@ pub enum Why {
     /// The lease was not taken. With [`NotHeld::AlreadyHeld`] the live epoch is another part's of
     /// this process, and is left as it is.
     NotTaken(NotHeld),
-    /// The epoch ended: [`NotHeld::NoProgress`] when the monitor was late, [`NotHeld::Over`] when
-    /// another part ended it or it lapsed.
+    /// The epoch ended: [`NotHeld::NoProgress`] when the monitor was late, whatever else was wrong
+    /// by then; [`NotHeld::Over`] when another part ended it or it lapsed.
     Lost(NotHeld),
     /// The [`Supervisor`] was dropped. The epoch ended here; the exchange was not told, and keeps
     /// the lease for this holder until it runs out there.
@@ -351,11 +353,13 @@ impl<C: Clock + Clone> Run<C> {
                 }
             }
         };
-        tokio::select! {
+        let why = tokio::select! {
             biased;
-            why = due(&self.lease, &self.progress, &epoch) => Why::Lost(why),
-            why = renewals => Why::Lost(why),
-        }
+            why = due(&self.lease, &self.progress, &epoch) => why,
+            why = renewals => why,
+        };
+        let late = self.progress.passed(self.lease.now());
+        Why::Lost(if late { NotHeld::NoProgress } else { why })
     }
 }
 

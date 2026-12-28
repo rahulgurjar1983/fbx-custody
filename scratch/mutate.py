@@ -19,6 +19,7 @@ MUTANTS = {
     "a-later-start-counts-as-now": [(PROGRESS, "starts.filter(|started| *started <= now).max();", "starts.map(|started| started.min(now)).max();")],
     "no-pass-without-a-lease-counts": [(PROGRESS, "reports.iter().map(|report| report.started);", "reports.iter().filter(|report| report.end != End::NotHolding).map(|report| report.started);")],
     "no-tick-re-read": [(SUP, "        lease.until(at.min(now.saturating_add(TICK))).await;", "        lease.until(at).await;")],
+    "a-late-monitor-not-named": [(SUP, "Why::Lost(if late {", "Why::Lost(if late && why == NotHeld::Standby {")],
     "already-held-is-no-stop": [(SUP, "            if why == Why::NotTaken(NotHeld::AlreadyHeld) {", "            if why == Why::Died {")],
     "a-stop-told-as-an-end": [(SUP, "        self.tell(State::Stopped(self.ended.clone()));", "        self.tell(State::Over(self.ended.clone()));")],
     "restarts-not-counted": [(SUP, "                told.runs.begun = told.runs.begun.saturating_add(1);\n", "                told.runs.begun = told.runs.begun.max(1);\n")],
