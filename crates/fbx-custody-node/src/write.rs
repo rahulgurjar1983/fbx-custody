@@ -1935,11 +1935,19 @@ impl CustodyWrite for BitcoinNode {
         let direct: BTreeSet<String> = spent.into_iter().filter_map(|s| s.spendingtxid).collect();
         let (mut pairs, mut below) = (Vec::new(), BTreeMap::new());
         for txid in &direct {
-            let own: Pooled = self.call("getmempoolentry", json!([txid]), false).await?;
+            let read = async {
+                let own: Pooled = self.call("getmempoolentry", json!([txid]), false).await?;
+                let method = "getmempooldescendants";
+                let theirs: BTreeMap<String, Pooled> =
+                    self.call(method, json!([txid, true]), false).await?;
+                Ok::<_, CustodyError>((own, theirs))
+            };
+            let (own, theirs) = match read.await {
+                Ok(both) => both,
+                Err(CustodyError::Rpc { code, .. }) if code == NOT_IN_WALLET => continue,
+                Err(e) => return Err(e),
+            };
             pairs.push((own.sats()?, own.vsize));
-            let theirs: BTreeMap<String, Pooled> = self
-                .call("getmempooldescendants", json!([txid, true]), false)
-                .await?;
             below.extend(theirs);
         }
         let mut under = 0u64;
@@ -1949,7 +1957,7 @@ impl CustodyWrite for BitcoinNode {
                 .ok_or_else(|| overflow("the descendants' fees"))?;
         }
         let (_, fee) = replacing_fee(coins.len(), &pairs, under)?;
-        Ok((!direct.is_empty()).then(|| Amount::from(fee)))
+        Ok((!pairs.is_empty()).then(|| Amount::from(fee)))
     }
 
     async fn mempool_height(&self, txid: &str) -> Result<Option<u64>, CustodyError> {

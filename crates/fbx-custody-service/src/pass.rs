@@ -2417,11 +2417,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
                 .await?;
             return Ok(());
         }
-        let apart = |a: &Signed, b: &Signed| a.inputs.iter().all(|c| !b.inputs.contains(c));
-        let split = open
-            .iter()
-            .enumerate()
-            .any(|(i, (_, _, a, _))| open[i + 1..].iter().any(|(_, _, b, _)| apart(a, b)));
+        let split = any_apart(open.iter().map(|(_, _, s, _)| s));
         let (_, attempt, signed, status) = newest;
         let alive = !matches!(status, Status::Final { .. } | Status::Dead { .. });
         let ends_all = attempt.kind == AttemptKind::Cancel
@@ -3373,8 +3369,9 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
     }
 
     /// The fee of the planned cancel, and the attempts of `open` it replaces: all but a cancel the node
-    /// refused. It is the most of what they ask and what the node's mempool asks (6d). Above the cap
-    /// `cap` there is none: a page says so, and the withdrawal waits.
+    /// refused. It is what they ask, or what the node's mempool asks if that is more and two of them
+    /// share no coin: only those can both pay (6d). Above the cap `cap` there is none: a page says so, and the
+    /// withdrawal waits.
     async fn cancel_price(
         &mut self,
         id: u64,
@@ -3388,11 +3385,16 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
         };
         let held = open.iter().filter(|(_, a, _, s)| !refused(a, s));
         let replaces: Vec<Signed> = held.map(|(_, _, s, _)| s.clone()).collect();
+        let both_pay = any_apart(open.iter().map(|(_, _, s, _)| s));
         let backend = &self.rail.backend;
         let priced = async {
             let coins = planned.reserved.coins()?;
-            let needs = backend.cancel_needs(coins).await?.unwrap_or(Amount::ZERO);
-            Ok::<_, CustodyError>(needs.max(backend.cancel_reserve(coins.len(), &replaces)?))
+            let asked = backend.cancel_reserve(coins.len(), &replaces)?;
+            if !both_pay {
+                return Ok(asked);
+            }
+            let needs = backend.cancel_needs(coins).await?;
+            Ok::<_, CustodyError>(needs.map_or(asked, |needs| needs.max(asked)))
         };
         let fee = self.bounded("cancel_needs", RPC_BOUND, priced).await?;
         if fee <= cap {
@@ -3802,6 +3804,19 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
             Err(e) => self.write_refused(Step::Withdrawals, id, "completed", &e),
         }
     }
+}
+
+/// Whether `a` and `b` share no coin.
+fn apart(a: &Signed, b: &Signed) -> bool {
+    a.inputs.iter().all(|c| !b.inputs.contains(c))
+}
+
+/// Whether any two of `attempts` share no coin.
+fn any_apart<'s>(attempts: impl Iterator<Item = &'s Signed>) -> bool {
+    let all: Vec<&Signed> = attempts.collect();
+    all.iter()
+        .enumerate()
+        .any(|(i, a)| all[i + 1..].iter().any(|b| apart(a, b)))
 }
 
 /// The terms of every coin a cancel of `withdrawal` takes (spec 3a-4 section 4): each of

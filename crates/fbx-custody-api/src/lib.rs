@@ -641,7 +641,7 @@ pub trait CustodyWrite: Custody {
     fn cancel_reserve(&self, coins: usize, replaces: &[Signed]) -> Result<Amount, CustodyError>;
 
     /// The fee at which the node takes a cancel of `coins` in place of all its mempool holds over them,
-    /// descendants included. `None` when it holds nothing there.
+    /// descendants included. `None` when it holds nothing there. What leaves it meanwhile does not count.
     fn cancel_needs(
         &self,
         coins: &[Outpoint],
