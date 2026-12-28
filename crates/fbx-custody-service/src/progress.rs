@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use tokio::sync::watch;
+
 use crate::pass::{End, RECONCILE_BOUND, RECONCILE_EVERY, Reconciliation, Report, Step};
 use crate::{Clock, FIRST_CALL_BOUND, Lease, NotHeld, Refused, TICK, Verdict};
 
@@ -115,6 +117,8 @@ pub struct Progress<C> {
     expected: Arc<BTreeSet<Check>>,
     /// Taken after the lease's lock, never before it, and held for no call but the clock's.
     round: Arc<Mutex<Round>>,
+    /// The newest start of any pass reported, whatever became of it, in a run or between two.
+    shown: Arc<watch::Sender<Option<Duration>>>,
 }
 
 impl<C: Clock + Clone> Progress<C> {
@@ -137,6 +141,7 @@ impl<C: Clock + Clone> Progress<C> {
                 deadline: lease.now().saturating_add(START_BOUND),
                 ..Round::default()
             })),
+            shown: Arc::default(),
         })
     }
 }
@@ -188,6 +193,16 @@ impl<C: Clock> Progress<C> {
                 round.backup.insert(check.clone(), backup);
             });
         }
+        let now = self.lease.now();
+        let starts = reports.iter().map(|report| report.started);
+        let newest = starts.filter(|started| *started <= now).max();
+        self.shown.send_if_modified(|shown| {
+            let newer = newest > *shown;
+            if newer {
+                *shown = newest;
+            }
+            newer
+        });
     }
 
     /// Reports what a reconciliation did. An empty one was not due: it reports nothing.
@@ -226,6 +241,11 @@ impl<C: Clock> Progress<C> {
             backup: told.unwrap_or(Backup::Unknown),
             differences: round.differences.clone(),
         }
+    }
+
+    /// When the newest pass reported so far started. A start later than its report is left out.
+    pub(crate) fn shown(&self) -> watch::Receiver<Option<Duration>> {
+        self.shown.subscribe()
     }
 
     /// Whether this is progress on `lease` itself: on another it proves nothing.
