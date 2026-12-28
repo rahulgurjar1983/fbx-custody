@@ -254,6 +254,7 @@ fn lost_text(why: &NotHeld) -> String {
             "the renewal's answer came after the lease's previous deadline".to_owned()
         }
         NotHeld::Failed(error) => format!("the renewal failed: {error}"),
+        NotHeld::NoProgress => "the monitor made no progress".to_owned(),
         NotHeld::Superseded => "the lease was dropped while a renewal was on its way".to_owned(),
     }
 }

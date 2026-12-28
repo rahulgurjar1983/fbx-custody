@@ -193,6 +193,8 @@ pub struct Report {
     pub pages: Vec<Page>,
     /// The deposits it sent as `pending`, own change left out.
     pub pending: Vec<Pending>,
+    /// The worst the verified-run gate answered in the pass: `None` when it was not asked.
+    pub backup: Option<Verdict>,
 }
 
 /// What one asset's reconciliation did (6f).
@@ -938,6 +940,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
             end,
             pages: self.pages,
             pending: self.pending,
+            backup: None,
         }
     }
 

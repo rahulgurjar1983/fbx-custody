@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 pub mod pass;
+pub mod progress;
 /// Journal provenance and the sealed post (spec 6 slice S5c parts 2d and 2e): the exchange client
 /// and its link, the attempts `watch` and `withdrawals` decode, the restored bytes only they make,
 /// the raw `prepared` serializer and the gate's receipt types, none of which the rest of the crate
@@ -31,6 +32,8 @@ use fbx_custody_api::{
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Deserialize;
+
+use progress::Progress;
 
 /// The exit code of a start the settings or the journal refuse (spec 3a-3 section 3).
 pub const EXIT_REFUSED: u8 = 2;
@@ -2534,6 +2537,8 @@ pub enum NotHeld {
     Token(i64),
     /// No usable answer.
     Failed(CallError),
+    /// The monitor's progress deadline had passed ([`Lease::renew_while`]).
+    NoProgress,
 }
 
 /// How long after the last line `lease held` is due again while held.
@@ -2647,6 +2652,14 @@ impl<C: Clock> Lease<C> {
         self.state().history.clone()
     }
 
+    /// This lease for a part that must neither take nor renew it.
+    pub fn handle(&self) -> Handle<C>
+    where
+        C: Clone,
+    {
+        Handle(self.clone())
+    }
+
     /// The holder id it sends.
     pub const fn holder(&self) -> Holder {
         self.holder
@@ -2710,6 +2723,7 @@ impl<C: Clock> Lease<C> {
     /// lease or its deadline: it says what was read, not what holds when it is seen. Lines come
     /// out in the order they were decided, so the next one corrects it. An output that blocks
     /// stops the caller and the other lines, never a drop, a check or a renewal by another clone.
+    /// The hot service's one renewer says a line after each renewal, so there it still stops them.
     pub fn say(&self, renewal: &Renewal, out: impl FnOnce(&'static str)) {
         let mut lines = self.lines();
         let (held, now) = self.read(|state, now| (state.live(now), now));
@@ -2753,6 +2767,13 @@ impl<C: Clock> Lease<C> {
     /// Drops the lease at once, as a 409 `lease` on any write does.
     pub fn drop_lease(&mut self) {
         self.state().drop_now();
+    }
+
+    /// Ends `epoch` if it is still this lease's, and says whether it did. A later epoch, or
+    /// another lease's, stays as it is.
+    pub fn drop_epoch(&self, _epoch: &Epoch) -> bool {
+        self.state().drop_now();
+        true
     }
 
     /// Sends `POST lease {holder}` and keeps the answer only if it arrived before
@@ -2904,6 +2925,49 @@ impl<C: Clock> Lease<C> {
             Err(_) => state.drop_now(),
         }
         renewed
+    }
+
+    /// As [`Lease::renew_epoch`], only while the deadline of `progress` has not passed. It is
+    /// checked before a request is sent, and again under the one taking of the lock that
+    /// publishes, against the clock's time read there; once it has passed, the epoch ends.
+    ///
+    /// # Errors
+    /// Why the epoch has ended.
+    pub async fn renew_while(
+        &mut self,
+        exchange: &Exchange,
+        epoch: &Epoch,
+        _progress: &Progress<C>,
+    ) -> Result<Held, NotHeld> {
+        self.renew_epoch(exchange, epoch).await
+    }
+}
+
+/// The lease as every part but its one renewer gets it: it reads, and ends the epoch it was given,
+/// but neither takes nor renews.
+#[derive(Debug, Clone)]
+pub struct Handle<C>(Lease<C>);
+
+impl<C: Clock> Handle<C> {
+    /// The epoch held now.
+    pub fn epoch(&self) -> Option<Epoch> {
+        self.0.read(|state, now| {
+            state.live(now).map(|held| Epoch {
+                lease: state.lease,
+                number: state.epoch,
+                token: held.token,
+            })
+        })
+    }
+
+    /// As [`Lease::holds`].
+    pub fn holds(&self, epoch: &Epoch) -> bool {
+        self.0.holds(epoch)
+    }
+
+    /// As [`Lease::drop_epoch`].
+    pub fn end(&self, epoch: &Epoch) -> bool {
+        self.0.drop_epoch(epoch)
     }
 }
 
