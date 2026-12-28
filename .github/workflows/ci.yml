@@ -35,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [repeat, stand-in, stand-in-c, stand-in-e, stand-in-f, ends-at-next-renewal-c, ends-at-next-renewal-e, ends-at-next-renewal-f, never-renews, shared-runtime, shared-client, no-guard, guard-tells-only, ends-at-next-renewal, renewal-not-cut, begin-once, deaf-to-a-drop, stale-held, spins-when-over, says-a-line, partial-round-counts, any-progress, ends-anothers-epoch, standby-is-an-end, no-last-round]
+        variant: [draft, draft-no-back-off, draft-no-report]
     env:
       UV_VERSION: 0.13.5
       UV_SHA256: f68d291c75783122dad58ab77def0e13f3233f358731db5d6d7e8715603b928f
@@ -46,7 +46,7 @@ jobs:
       GO_VERSION: 1.24.13
       GO_SHA256: 1fc94b57134d51669c72173ad5d49fd62afb0f1db9bf3f798fd98ee423f8d730
       FBX_CI_TOOLS: /home/runner/.cache/fbx-custody-ci
-      TESTS: a_blocked a_dead_supervisor a_supervisor a_standby another_leases a_snapshot only_a_complete
+      TESTS: a_blocked a_dead_supervisor a_supervisor a_standby another_leases a_snapshot only_a_complete an_exchange_restart a_dead_monitor a_restart
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -74,6 +74,11 @@ jobs:
             stand-in) git checkout ba6d753f3dc599f2594ba2965484dc4df5c8da9e -- crates/fbx-custody-service/src ;;
             stand-in-*) git checkout ba6d753f3dc599f2594ba2965484dc4df5c8da9e -- crates/fbx-custody-service/src; python3 check/mutate.py "${{ matrix.variant }}" ;;
             repeat) ;;
+            draft*)
+              cp check/draft/supervisor.rs check/draft/progress.rs crates/fbx-custody-service/src/
+              cp check/draft/service.rs crates/fbx-custody-service/tests/
+              cp check/draft/common.rs crates/fbx-custody-service/tests/common/mod.rs
+              python3 check/mutate.py "${{ matrix.variant }}" ;;
             *) python3 check/mutate.py "${{ matrix.variant }}" ;;
           esac
           git diff HEAD --stat
@@ -93,7 +98,7 @@ jobs:
         run: |
           set -o pipefail
           rounds=1
-          [ "${{ matrix.variant }}" != repeat ] || rounds=25
+          case "${{ matrix.variant }}" in repeat | draft) rounds=25 ;; esac
           red=0
           for n in $(seq "$rounds"); do
             echo "round $n"

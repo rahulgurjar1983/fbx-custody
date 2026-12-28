@@ -2902,9 +2902,10 @@ impl<C: Clock> Lease<C> {
         self.renew_if(exchange, epoch, None).await
     }
 
-    /// As [`Lease::renew_epoch`], only while the deadline of `progress`, which must be on this
-    /// lease, has not passed. It is checked before a request is sent, and again under the one taking of the lock that
+    /// As [`Lease::renew_epoch`], only while the deadline of `progress` has not passed. It is
+    /// checked before a request is sent, and again under the one taking of the lock that
     /// publishes, against the clock's time read there; once it has passed, the epoch ends.
+    /// Progress on another lease counts as passed.
     ///
     /// # Errors
     /// Why the epoch has ended.

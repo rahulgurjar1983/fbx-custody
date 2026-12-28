@@ -1,0 +1,2760 @@
+//! The custody service's slice 1 (spec 3a-3 section 9, rows 1 to 4 (the lease) and the gate):
+//! the binary's start, the mutual-TLS client, the lease and the verified-run gate, against a real
+//! fbx-exchange server at the pinned commit (`check/exchange.sh`).
+
+mod common;
+
+#[path = "../../fbx-custody-node/tests/common/mod.rs"]
+mod chain;
+
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
+use std::process::Stdio;
+use std::time::Duration;
+
+use common::{
+    Answerer, Authority, Pki, Proxy, REGTEST, Redirector, Rewriter, Server, owner_file, poll,
+};
+use fbx_custody_service::pass::{
+    End, Point, RECONCILE_BOUND, RECONCILE_EVERY, Reconciliation, Report, Step,
+};
+use fbx_custody_service::progress::{
+    Backup, Check, PASS_BOUND, PROGRESS_BOUND, Progress, START_BOUND, Snapshot,
+};
+use fbx_custody_service::supervisor::{
+    BACK_OFF, RENEW_EVERY, Reader, State, Supervisor, Told, Why,
+};
+use fbx_custody_service::{
+    AssetLimits, Clock, Epoch, Exchange, FIRST_CALL_BOUND, Gate, Generation, HELD_LINE_EVERY, Held,
+    Holder, Journal, JournalRail, Lease, MarketLimits, NotHeld, Position, Renewal, SystemClock,
+    TICK, TestClock, Verdict,
+};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+use tokio::process::{Child, ChildStderr, ChildStdout, Command};
+
+const LEASE: Duration = Duration::from_secs(30);
+
+struct Service {
+    dir: tempfile::TempDir,
+    settings: Vec<(String, String)>,
+}
+
+impl Service {
+    fn new(pki: &Pki, port: u16) -> Self {
+        let dir = tempfile::tempdir().expect("a directory");
+        let ca = owner_file(dir.path(), "exchange-ca.pem", &pki.server_ca.pem);
+        let cert = owner_file(dir.path(), "custody.pem", &pki.client.pem);
+        let key = owner_file(dir.path(), "custody-key.pem", &pki.client.key_pem);
+        let cookie = owner_file(dir.path(), "cookie", "__cookie__:x");
+        let path = |p: &std::path::Path| p.display().to_string();
+        let settings = [
+            ("FBX_CUSTODY_JOURNAL", "ab".repeat(32)),
+            (
+                "FBX_CUSTODY_INTERNAL_URL",
+                format!("https://localhost:{port}"),
+            ),
+            ("FBX_CUSTODY_CA", path(&ca)),
+            ("FBX_CUSTODY_CERT", path(&cert)),
+            ("FBX_CUSTODY_KEY", path(&key)),
+            ("FBX_CUSTODY_RAILS", "BTC/bitcoin-regtest".to_owned()),
+            ("FBX_BITCOIN_RPC_URL", "http://127.0.0.1:18443".to_owned()),
+            ("FBX_BITCOIN_RPC_COOKIE", path(&cookie)),
+            ("FBX_BITCOIN_WALLET", "custody".to_owned()),
+            ("FBX_BITCOIN_FEE_CAP", "100000".to_owned()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+        Self { dir, settings }
+    }
+
+    /// Points the binary at `chain`'s node, which it reaches before it asks for the lease.
+    fn node(&mut self, chain: &chain::Chain) {
+        self.set("FBX_BITCOIN_RPC_URL", &chain.node.rpc_url());
+        let cookie = chain.node.params.cookie_file.display().to_string();
+        self.set("FBX_BITCOIN_RPC_COOKIE", &cookie);
+        self.set("FBX_BITCOIN_WALLET", &chain.wallet_name);
+    }
+
+    fn set(&mut self, name: &str, value: &str) {
+        self.settings.retain(|(k, _)| k != name);
+        self.settings.push((name.to_owned(), value.to_owned()));
+    }
+
+    fn without(&self, name: &str) -> Vec<(String, String)> {
+        self.settings
+            .iter()
+            .filter(|(k, _)| k != name)
+            .cloned()
+            .collect()
+    }
+
+    async fn run_for(settings: &[(String, String)], limit: Duration) -> (Option<i32>, String) {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_fbx-custody-service"))
+            .env_clear()
+            .envs(settings.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("the service starts");
+        let mut stderr = child.stderr.take().expect("stderr");
+        let exit = if let Ok(status) = tokio::time::timeout(limit, child.wait()).await {
+            Some(status.expect("an exit status").code().unwrap_or(-1))
+        } else {
+            child.kill().await.expect("the service stops");
+            None
+        };
+        let mut text = String::new();
+        stderr.read_to_string(&mut text).await.expect("stderr");
+        (exit, text)
+    }
+
+    fn spawn(settings: &[(String, String)]) -> Running {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_fbx-custody-service"))
+            .env_clear()
+            .envs(settings.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("the service starts");
+        let lines = tokio::io::BufReader::new(child.stdout.take().expect("stdout")).lines();
+        let stderr = child.stderr.take().expect("stderr");
+        Running {
+            child,
+            lines,
+            stderr,
+        }
+    }
+}
+
+/// A running service binary whose stdout lines a test reads as they come.
+struct Running {
+    child: Child,
+    lines: tokio::io::Lines<tokio::io::BufReader<ChildStdout>>,
+    stderr: ChildStderr,
+}
+
+impl Running {
+    /// Reads stdout lines until one is `want`, within `limit`, and gives every line read.
+    async fn until(&mut self, want: &str, limit: Duration) -> Vec<String> {
+        let mut said = Vec::new();
+        let found = tokio::time::timeout(limit, async {
+            while let Some(line) = self.lines.next_line().await.expect("stdout") {
+                let done = line == want;
+                said.push(line);
+                if done {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        if !found {
+            let _ = self.child.start_kill();
+            let mut text = String::new();
+            let _ = self.stderr.read_to_string(&mut text).await;
+            panic!(
+                "the service closed its stdout or passed {limit:?} without saying {want:?}; it said {said:?}; stderr: {text}"
+            );
+        }
+        said
+    }
+
+    /// Every stdout line the service says during `window`, through which it must keep running:
+    /// a closed stdout before the window ends, or an exit by its end, fails the test.
+    async fn during(&mut self, window: Duration) -> Vec<String> {
+        let mut said = Vec::new();
+        let closed = tokio::time::timeout(window, async {
+            while let Some(line) = self.lines.next_line().await.expect("stdout") {
+                said.push(line);
+            }
+        })
+        .await
+        .is_ok();
+        let exit = self.child.try_wait().expect("the service's state");
+        assert!(
+            !closed && exit.is_none(),
+            "the service stopped within {window:?} (stdout closed: {closed}, exit: {exit:?}); it said {said:?}"
+        );
+        said
+    }
+}
+
+async fn journal_of(pki: &Pki, server: &Server) -> Journal {
+    let client = pki.client_of(server.custody_port);
+    poll("the journal", Duration::from_secs(30), || async {
+        client.journal(LEASE).await.ok()
+    })
+    .await
+}
+
+fn certification_limits() -> BTreeMap<String, AssetLimits> {
+    let limit = |ceiling: &str, day: Option<&str>| AssetLimits {
+        ceiling: ceiling.to_owned(),
+        day: day.map(str::to_owned),
+        deposit_day: None,
+        exchange_day: None,
+        net: None,
+    };
+    BTreeMap::from([
+        ("BTC".to_owned(), limit("2100000000000000", Some("5000000"))),
+        (
+            "ETH".to_owned(),
+            limit("1000000000000000000000000000", None),
+        ),
+        ("TRX".to_owned(), limit("1000000000000000000", None)),
+        (
+            "USDT".to_owned(),
+            limit("1000000000000000000", Some("5000000000")),
+        ),
+    ])
+}
+
+fn certification_markets() -> BTreeMap<String, MarketLimits> {
+    BTreeMap::from([(
+        "BTC-USDT".to_owned(),
+        MarketLimits {
+            max_lots: 10_000,
+            max_open: 200,
+            max_price: 10_000_000_000,
+            max_value: "1000000000000".to_owned(),
+            min_price: 1,
+        },
+    )])
+}
+
+#[tokio::test]
+async fn a_bad_setting_exits_2_naming_it() {
+    let pki = Pki::new();
+    let service = Service::new(&pki, 1);
+    let (exit, stderr) = Service::run_for(&service.settings, Duration::from_secs(3)).await;
+    assert_eq!(exit, None, "good settings start and wait: {stderr}");
+    assert!(stderr.contains("waiting for the exchange"), "{stderr}");
+    for name in [
+        "FBX_CUSTODY_JOURNAL",
+        "FBX_CUSTODY_INTERNAL_URL",
+        "FBX_CUSTODY_CA",
+        "FBX_CUSTODY_CERT",
+        "FBX_CUSTODY_KEY",
+        "FBX_CUSTODY_RAILS",
+        "FBX_BITCOIN_RPC_URL",
+        "FBX_BITCOIN_RPC_COOKIE",
+        "FBX_BITCOIN_WALLET",
+        "FBX_BITCOIN_FEE_CAP",
+    ] {
+        let (exit, stderr) =
+            Service::run_for(&service.without(name), Duration::from_secs(10)).await;
+        assert_eq!(exit, Some(2), "without {name}: {stderr}");
+        assert!(
+            stderr.contains(&format!("{name}: must be set")),
+            "without {name}: {stderr}"
+        );
+    }
+    let key = service.dir.path().join("custody-key.pem");
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).expect("mode");
+    let (exit, stderr) = Service::run_for(&service.settings, Duration::from_secs(10)).await;
+    assert_eq!(exit, Some(2), "a key others can read: {stderr}");
+    assert!(
+        stderr.contains("FBX_CUSTODY_KEY") && stderr.contains("readable by others"),
+        "{stderr}"
+    );
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).expect("mode");
+    let two = format!("{}{}", pki.client.pem, pki.server.pem);
+    let two = owner_file(service.dir.path(), "two.pem", &two);
+    for (name, value, says) in [
+        (
+            "FBX_CUSTODY_INTERNAL_URL",
+            "http://localhost:1".to_owned(),
+            "https",
+        ),
+        ("FBX_CUSTODY_JOURNAL", "AB".repeat(32), "64 lower-case hex"),
+        (
+            "FBX_CUSTODY_CERT",
+            two.display().to_string(),
+            "more than one certificate",
+        ),
+        (
+            "FBX_CUSTODY_RAILS",
+            "ETH/ethereum-anvil".to_owned(),
+            "no backend",
+        ),
+        (
+            "FBX_BITCOIN_RPC_URL",
+            "http://10.0.0.1:18443".to_owned(),
+            "127.0.0.1",
+        ),
+        ("FBX_BITCOIN_FEE_CAP", "0".to_owned(), "above 0"),
+        ("FBX_BITCOIN_WALLET", " ".to_owned(), "set but empty"),
+    ] {
+        let mut bad = Service::new(&pki, 1);
+        bad.set(name, &value);
+        let (exit, stderr) = Service::run_for(&bad.settings, Duration::from_secs(10)).await;
+        assert_eq!(exit, Some(2), "{name}={value}: {stderr}");
+        assert!(
+            stderr.contains(name) && stderr.contains(says),
+            "{name}={value}: {stderr}"
+        );
+    }
+}
+
+fn old_test_limits() -> serde_json::Value {
+    serde_json::json!({
+        "BTC": {"ceiling": "2100000000000000", "day": "5000000", "exchange_day": null, "net": null},
+        "ETH": {"ceiling": "1000000000000000000000000000", "day": null, "exchange_day": null, "net": null},
+        "TRX": {"ceiling": "1000000000000000000", "day": null, "exchange_day": null, "net": null},
+        "USDT": {"ceiling": "1000000000000000000", "day": "5000000000", "exchange_day": null, "net": null},
+    })
+}
+
+fn old_pilot_limits() -> serde_json::Value {
+    serde_json::json!({
+        "BTC": {"ceiling": "2100000000000000", "day": "1800000", "deposit_day": "180000", "exchange_day": "1800000", "net": "90000"},
+        "ETH": {"ceiling": "1000000000000000000000000000", "day": null, "deposit_day": null, "exchange_day": null, "net": null},
+        "TRX": {"ceiling": "1000000000000000000", "day": null, "deposit_day": null, "exchange_day": null, "net": null},
+        "USDT": {"ceiling": "1000000000000000000", "day": "1000000000", "deposit_day": "100000000", "exchange_day": "1000000000", "net": "50000000"},
+    })
+}
+
+fn old_markets() -> serde_json::Value {
+    serde_json::json!({
+        "BTC-USDT": {"max_lots": 10_000, "max_open": 200, "max_price": 10_000_000_000_u64, "max_value": "1000000000000", "min_price": 1},
+    })
+}
+
+fn journal_body(
+    launch: &str,
+    mainnet: bool,
+    rail: &str,
+    limits: &serde_json::Value,
+    markets: &serde_json::Value,
+) -> serde_json::Value {
+    serde_json::json!({
+        "launch": launch,
+        "mainnet": mainnet,
+        "rails": [{"minimum": "10000", "rail": rail, "token": null}],
+        "limits": limits,
+        "markets": markets,
+    })
+}
+
+async fn counted_node() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let node = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let port = node.local_addr().expect("an address").port();
+    let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = std::sync::Arc::clone(&connections);
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((stream, _)) = node.accept().await {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            open.push(stream);
+        }
+    });
+    (port, connections)
+}
+
+#[tokio::test]
+async fn the_hot_service_refuses_a_manual_launch() {
+    let pki = Pki::new();
+    let launch = "ab".repeat(32);
+    let mut flagged = journal_body(
+        &launch,
+        false,
+        "BTC/bitcoin-regtest",
+        &old_test_limits(),
+        &old_markets(),
+    );
+    flagged["pilot_rules"] = serde_json::json!(true);
+    let mainnet = journal_body(
+        &launch,
+        true,
+        "BTC/bitcoin",
+        &serde_json::Value::Null,
+        &serde_json::Value::Null,
+    );
+    for (case, answer, rail, is_mainnet) in [
+        (
+            "explicit pilot_rules",
+            flagged,
+            "BTC/bitcoin-regtest",
+            false,
+        ),
+        ("mainnet journal", mainnet, "BTC/bitcoin", true),
+    ] {
+        let exchange = Answerer::start(&pki, answer.to_string()).await;
+        let (node_port, connections) = counted_node().await;
+        let mut service = Service::new(&pki, exchange.port);
+        service.set("FBX_CUSTODY_JOURNAL", &launch);
+        service.set("FBX_CUSTODY_RAILS", rail);
+        service.set(
+            "FBX_BITCOIN_RPC_URL",
+            &format!("http://127.0.0.1:{node_port}"),
+        );
+        if is_mainnet {
+            let passphrase = owner_file(
+                service.dir.path(),
+                "passphrase",
+                "the operator's passphrase\n",
+            );
+            service.set(
+                "FBX_BITCOIN_PASSPHRASE_FILE",
+                &passphrase.display().to_string(),
+            );
+            service.set(
+                "FBX_CUSTODY_EXPLORERS",
+                "https://one.example,https://two.example",
+            );
+            service.set(
+                "FBX_CUSTODY_PRICES",
+                "https://three.example,https://four.example",
+            );
+            service.set("FBX_CUSTODY_WATCH_BLOCKS", "144");
+        }
+        let (exit, stderr) = Service::run_for(&service.settings, Duration::from_secs(30)).await;
+        assert_eq!(exit, Some(2), "{case}: {stderr}");
+        assert!(
+            stderr.starts_with("fbx-custody-service: FBX_CUSTODY_JOURNAL: ")
+                && stderr.contains("manual"),
+            "{case}: the refusal names the manual launch: {stderr}"
+        );
+        if is_mainnet {
+            assert!(
+                stderr.contains("mainnet"),
+                "{case}: the refusal names the mainnet journal: {stderr}"
+            );
+        }
+        assert_eq!(
+            connections.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "{case}: the node is never reached"
+        );
+        let requests = exchange.requests();
+        assert!(
+            !requests.is_empty()
+                && requests
+                    .iter()
+                    .all(|r| r.starts_with("GET /internal/v1/journal")),
+            "{case}: the exchange is asked for the journal only: {requests:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_old_pilot_rules_journal_answer_without_the_flag_is_refused() {
+    let pki = Pki::new();
+    let launch = "ab".repeat(32);
+    let pilot = old_pilot_limits();
+    let single = serde_json::json!({
+        "BTC": {"ceiling": "2100000000000000", "day": "1800000", "deposit_day": "180000", "exchange_day": "1800000", "net": "90000"},
+        "ETH": {"ceiling": "1000000000000000000000000000", "day": null, "exchange_day": null, "net": null},
+        "TRX": {"ceiling": "1000000000000000000", "day": null, "exchange_day": null, "net": null},
+        "USDT": {"ceiling": "1000000000000000000", "day": "1000000000", "exchange_day": "1000000000", "net": "50000000"},
+    });
+    for (case, limits) in [("pilot limits", pilot), ("one deposit_day", single)] {
+        let answer = journal_body(
+            &launch,
+            false,
+            "BTC/bitcoin-regtest",
+            &limits,
+            &old_markets(),
+        );
+        let exchange = Answerer::start(&pki, answer.to_string()).await;
+        let (node_port, connections) = counted_node().await;
+        let mut service = Service::new(&pki, exchange.port);
+        service.set("FBX_CUSTODY_JOURNAL", &launch);
+        service.set(
+            "FBX_BITCOIN_RPC_URL",
+            &format!("http://127.0.0.1:{node_port}"),
+        );
+        let (exit, stderr) = Service::run_for(&service.settings, Duration::from_secs(30)).await;
+        assert_eq!(exit, Some(2), "{case}: {stderr}");
+        assert!(
+            stderr.starts_with("fbx-custody-service: FBX_CUSTODY_JOURNAL: ")
+                && stderr.contains("manual"),
+            "{case}: the refusal names the manual launch: {stderr}"
+        );
+        assert_eq!(
+            connections.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "{case}: the node is never reached"
+        );
+        let requests = exchange.requests();
+        assert!(
+            !requests.is_empty()
+                && requests
+                    .iter()
+                    .all(|r| r.starts_with("GET /internal/v1/journal")),
+            "{case}: the exchange is asked for the journal only: {requests:?}"
+        );
+    }
+}
+
+fn malformed_journal_cases(launch: &str) -> Vec<(&'static str, serde_json::Value)> {
+    let mut missing_key = old_test_limits();
+    missing_key.as_object_mut().expect("limits").remove("USDT");
+    let mut extra_key = old_test_limits();
+    extra_key["DOGE"] = serde_json::json!({
+        "ceiling": "2100000000000000", "day": null, "exchange_day": null, "net": null,
+    });
+    let mut wrong_keys = old_test_limits();
+    let btc = wrong_keys.as_object_mut().expect("limits").remove("BTC");
+    wrong_keys["DOGE"] = btc.expect("BTC limits");
+    let mut inconsistent = journal_body(
+        launch,
+        false,
+        "BTC/bitcoin-regtest",
+        &old_pilot_limits(),
+        &old_markets(),
+    );
+    inconsistent["pilot_rules"] = serde_json::json!(false);
+    let mut false_missing = journal_body(
+        launch,
+        false,
+        "BTC/bitcoin-regtest",
+        &missing_key,
+        &old_markets(),
+    );
+    false_missing["pilot_rules"] = serde_json::json!(false);
+    let flag = journal_body(
+        launch,
+        false,
+        "BTC/bitcoin-regtest",
+        &old_test_limits(),
+        &old_markets(),
+    );
+    vec![
+        ("string pilot_rules", {
+            let mut body = flag.clone();
+            body["pilot_rules"] = serde_json::json!("true");
+            body
+        }),
+        ("null pilot_rules", {
+            let mut body = flag.clone();
+            body["pilot_rules"] = serde_json::Value::Null;
+            body
+        }),
+        ("number pilot_rules", {
+            let mut body = flag;
+            body["pilot_rules"] = serde_json::json!(1);
+            body
+        }),
+        ("false pilot_rules with deposit_day", inconsistent),
+        ("false pilot_rules without four limits", false_missing),
+        (
+            "limits with three assets",
+            journal_body(
+                launch,
+                false,
+                "BTC/bitcoin-regtest",
+                &missing_key,
+                &old_markets(),
+            ),
+        ),
+        (
+            "limits with five assets",
+            journal_body(
+                launch,
+                false,
+                "BTC/bitcoin-regtest",
+                &extra_key,
+                &old_markets(),
+            ),
+        ),
+        (
+            "limits with the wrong four assets",
+            journal_body(
+                launch,
+                false,
+                "BTC/bitcoin-regtest",
+                &wrong_keys,
+                &old_markets(),
+            ),
+        ),
+        (
+            "empty limits and markets",
+            journal_body(
+                launch,
+                false,
+                "BTC/bitcoin-regtest",
+                &serde_json::json!({}),
+                &serde_json::json!({}),
+            ),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn a_malformed_journal_answer_is_refused() {
+    let pki = Pki::new();
+    let launch = "ab".repeat(32);
+    let mut runs = Vec::new();
+    for (why, body) in malformed_journal_cases(&launch) {
+        let exchange = Answerer::start(&pki, body.to_string()).await;
+        let journal = pki.client_of(exchange.port).journal(LEASE).await;
+        assert!(
+            matches!(journal, Err(fbx_custody_service::CallError::Decode(_))),
+            "{why}: the answer does not decode: {journal:?}"
+        );
+        let service = Service::new(&pki, exchange.port);
+        let launch = launch.clone();
+        runs.push(tokio::spawn(async move {
+            let Service {
+                dir: _dir,
+                mut settings,
+            } = service;
+            settings.retain(|(k, _)| k != "FBX_CUSTODY_JOURNAL");
+            settings.push(("FBX_CUSTODY_JOURNAL".to_owned(), launch));
+            let (exit, stderr) = Service::run_for(&settings, Duration::from_secs(30)).await;
+            (why, exit, stderr)
+        }));
+    }
+    for run in runs {
+        let (why, exit, stderr) = run.await.expect("a run");
+        assert_eq!(exit, Some(2), "{why}: the refusal exits 2: {stderr}");
+        assert!(
+            stderr.starts_with(
+                "fbx-custody-service: FBX_CUSTODY_JOURNAL: the answer does not decode: "
+            ),
+            "{why}: the refusal names the journal answer that does not decode: {stderr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_old_test_rules_journal_answer_without_the_flag_still_starts() {
+    let pki = Pki::new();
+    let server = Server::start_with_rails(&pki, &[REGTEST]).await;
+    let journal = journal_of(&pki, &server).await;
+    assert!(!journal.mainnet, "a test-rules journal is not mainnet");
+    let raw = pki.read(server.custody_port, "/internal/v1/journal").await;
+    let limits = raw["limits"].as_object().expect("limits");
+    let mut assets: Vec<&str> = limits.keys().map(String::as_str).collect();
+    assets.sort_unstable();
+    assert_eq!(
+        assets,
+        ["BTC", "ETH", "TRX", "USDT"],
+        "the old test-rules answer names the four test assets: {raw}"
+    );
+    assert!(
+        limits.values().all(|asset| asset
+            .get("deposit_day")
+            .is_none_or(serde_json::Value::is_null)),
+        "the old test-rules answer names no deposit_day: {raw}"
+    );
+    let rewriter = Rewriter::start(&pki, server.custody_port).await;
+    rewriter.rewrite("/internal/v1/journal", |body| {
+        if let Some(object) = body.as_object_mut() {
+            object.remove("pilot_rules");
+        }
+    });
+    let chain = chain::Chain::bare();
+    let mut service = Service::new(&pki, rewriter.port);
+    service.set("FBX_CUSTODY_JOURNAL", &journal.launch);
+    service.node(&chain);
+    let mut running = Service::spawn(&service.settings);
+    let said = running.until("lease held", Duration::from_mins(1)).await;
+    assert_eq!(
+        said,
+        ["lease held"],
+        "the old test-rules answer without the flag still starts"
+    );
+}
+
+#[tokio::test]
+async fn an_explicit_test_rules_journal_answer_with_the_flag_false_still_starts() {
+    let pki = Pki::new();
+    let launch = "ab".repeat(32);
+    for (case, limits, markets) in [
+        ("four-asset limits", old_test_limits(), old_markets()),
+        (
+            "null limits and markets",
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+        ),
+    ] {
+        let mut answer = journal_body(&launch, false, "BTC/bitcoin-regtest", &limits, &markets);
+        answer["pilot_rules"] = serde_json::json!(false);
+        let exchange = Answerer::start(&pki, answer.to_string()).await;
+        let (node_port, connections) = counted_node().await;
+        let mut service = Service::new(&pki, exchange.port);
+        service.set("FBX_CUSTODY_JOURNAL", &launch);
+        service.set(
+            "FBX_BITCOIN_RPC_URL",
+            &format!("http://127.0.0.1:{node_port}"),
+        );
+        let mut running = Service::spawn(&service.settings);
+        let exit = poll(
+            &format!("{case}: the service exits or reaches the node"),
+            Duration::from_secs(30),
+            || {
+                let exit = running.child.try_wait().expect("the service's state");
+                let reached = connections.load(std::sync::atomic::Ordering::SeqCst) > 0;
+                async move { (exit.is_some() || reached).then_some(exit) }
+            },
+        )
+        .await;
+        if exit.is_none() {
+            running.child.kill().await.expect("the service stops");
+        }
+        let mut stderr = String::new();
+        running
+            .stderr
+            .read_to_string(&mut stderr)
+            .await
+            .expect("stderr");
+        assert_eq!(exit, None, "{case}: the service stays up: {stderr}");
+        assert!(
+            !stderr.contains("FBX_CUSTODY_JOURNAL") && !stderr.contains("does not decode"),
+            "{case}: the explicit test-rules flag is accepted: {stderr}"
+        );
+        assert!(
+            connections.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "{case}: the service passes the journal check and reaches the node"
+        );
+    }
+}
+
+#[tokio::test]
+async fn another_journals_launch_hash_is_refused() {
+    let pki = Pki::new();
+    let server = Server::start(&pki).await;
+    let client = pki.client_of(server.custody_port);
+    let launch = poll("the journal", Duration::from_secs(30), || async {
+        client.journal(LEASE).await.ok()
+    })
+    .await
+    .launch;
+    let other = if launch == "ab".repeat(32) {
+        "cd".repeat(32)
+    } else {
+        "ab".repeat(32)
+    };
+    let mut service = Service::new(&pki, server.custody_port);
+    service.set("FBX_CUSTODY_JOURNAL", &other);
+    let (exit, stderr) = Service::run_for(&service.settings, Duration::from_secs(30)).await;
+    assert_eq!(exit, Some(2), "{stderr}");
+    assert!(
+        stderr.contains("FBX_CUSTODY_JOURNAL") && stderr.contains(&launch),
+        "{stderr}"
+    );
+    service.set("FBX_CUSTODY_JOURNAL", &launch);
+    let (exit, stderr) = Service::run_for(&service.settings, Duration::from_secs(30)).await;
+    assert!(
+        !stderr.contains("FBX_CUSTODY_JOURNAL"),
+        "the journal's own launch hash passes: {stderr}"
+    );
+    assert_eq!(
+        (exit, stderr.trim_end()),
+        (
+            Some(2),
+            "fbx-custody-service: FBX_CUSTODY_RAILS: \"BTC/bitcoin-regtest\" is not one of the journal's rails"
+        ),
+        "the pinned exchange's journal has no rails, so the next check refuses the rail"
+    );
+}
+
+#[tokio::test]
+async fn an_exchange_from_another_ca_is_refused() {
+    let pki = Pki::new();
+    let server = Server::start(&pki).await;
+    let other = Authority::new();
+    let wrong = pki.client_trusting(server.custody_port, &other.pem);
+    let holder = Holder::random();
+    let refused = wrong
+        .lease(holder, LEASE)
+        .await
+        .expect_err("a client that trusts another CA is not answered");
+    assert!(
+        matches!(&refused, fbx_custody_service::CallError::Unreachable(why) if why.contains("certificate")),
+        "{refused:?}"
+    );
+    let right = pki.client_of(server.custody_port);
+    let taken = poll("a lease", Duration::from_secs(30), || async {
+        right.lease(Holder::random(), LEASE).await.ok()
+    })
+    .await;
+    assert!(
+        taken.token >= 1,
+        "the lease was still free: the first client was never spoken to"
+    );
+}
+
+#[tokio::test]
+async fn a_late_lease_answer_is_dropped() {
+    let pki = Pki::new();
+    let server = Server::start(&pki).await;
+    let proxy = Proxy::start(server.custody_port).await;
+    let client = pki.client_of(proxy.port);
+    poll("the journal", Duration::from_secs(30), || async {
+        client.journal(LEASE).await.ok()
+    })
+    .await;
+    let clock = TestClock::default();
+    let mut lease = Lease::new(Holder::random(), clock.clone());
+    proxy.hold();
+    let sent = client.clone();
+    let renewal = tokio::spawn(async move {
+        let renewal = lease.renew(&sent).await;
+        (lease, renewal)
+    });
+    poll("the held lease answer", Duration::from_secs(30), || async {
+        (proxy.held_bytes() > 0).then_some(())
+    })
+    .await;
+    clock.advance(LEASE);
+    proxy.release();
+    let (mut lease, renewal) = renewal.await.expect("the renewal");
+    assert_eq!(renewal, Renewal::Late);
+    assert_eq!(lease.holding(), None, "a late answer holds nothing");
+    let renewal = lease.renew(&client).await;
+    assert!(
+        matches!(renewal, Renewal::Taken { .. }),
+        "an answer in time is taken: {renewal:?}"
+    );
+    let held = lease.holding().expect("held after an answer in time");
+    assert_eq!(held.deadline, LEASE.saturating_add(LEASE));
+}
+
+#[tokio::test]
+async fn a_renewal_answered_after_a_drop_holds_nothing() {
+    let pki = Pki::new();
+    let server = Server::start(&pki).await;
+    let proxy = Proxy::start(server.custody_port).await;
+    let client = pki.client_of(proxy.port);
+    poll("the journal", Duration::from_secs(30), || async {
+        client.journal(LEASE).await.ok()
+    })
+    .await;
+    let mut lease = Lease::new(Holder::random(), SystemClock::new());
+    let Renewal::Taken { token, .. } = lease.renew(&client).await else {
+        panic!("the free lease is taken");
+    };
+    let mut pass = lease.clone();
+    let held = proxy.held_bytes();
+    proxy.hold();
+    let sent = client.clone();
+    let renewal = tokio::spawn(async move {
+        let renewal = lease.renew(&sent).await;
+        (lease, renewal)
+    });
+    poll(
+        "the held renewal answer",
+        Duration::from_secs(30),
+        || async { (proxy.held_bytes() > held).then_some(()) },
+    )
+    .await;
+    pass.drop_lease();
+    proxy.release();
+    let (mut lease, renewal) = renewal.await.expect("the renewal");
+    assert!(
+        !matches!(renewal, Renewal::Taken { .. }),
+        "an answer that arrives after the lease was dropped is not taken: {renewal:?}"
+    );
+    assert_eq!(
+        lease.holding(),
+        None,
+        "an answer that arrives after the lease was dropped holds nothing"
+    );
+    assert_eq!(pass.holding(), None, "the pass sees nothing held either");
+    let renewal = lease.renew(&client).await;
+    assert_eq!(
+        renewal,
+        Renewal::Taken { token, new: true },
+        "the next renewal is taken again, under the same token"
+    );
+    assert!(pass.holding().is_some());
+}
+
+/// An answer of the exchange to `lease`, and the way to send one on in its place.
+type Answer = (
+    serde_json::Value,
+    std::sync::mpsc::Sender<serde_json::Value>,
+);
+
+/// A lease on a clock of its own, each of whose answers waits for the test, and what went wrong.
+struct Epochs {
+    rewriter: Rewriter,
+    client: Exchange,
+    coming: tokio::sync::mpsc::UnboundedReceiver<Answer>,
+    holder: Holder,
+    clock: TestClock,
+    lease: Lease<TestClock>,
+    wrong: Vec<String>,
+}
+
+impl Epochs {
+    /// The first epoch, from 0 s to 30 s, of a new lease on a new clock.
+    async fn first(&mut self) -> Epoch {
+        self.clock = TestClock::default();
+        self.lease = Lease::new(self.holder, self.clock.clone());
+        self.take().await
+    }
+
+    async fn take(&mut self) -> Epoch {
+        let (mut lease, client) = (self.lease.clone(), self.client.clone());
+        self.passed(lease.take(&client)).await.expect("taken")
+    }
+
+    /// The next answer, which a request not sent within 10 s never gives.
+    async fn answer(&mut self) -> Answer {
+        let answer = tokio::time::timeout(Duration::from_secs(10), self.coming.recv()).await;
+        let answer = answer.expect("a lease request within 10 s");
+        answer.expect("an answer")
+    }
+
+    async fn passed<T>(&mut self, call: impl Future<Output = T>) -> T {
+        let pass = async {
+            let (answer, back) = self.answer().await;
+            back.send(answer).expect("the answer goes on");
+        };
+        tokio::join!(call, pass).0
+    }
+
+    /// A renewal of `epoch`, sent 10 s from now, and its answer, held.
+    async fn sent(&mut self, epoch: &Epoch) -> (tokio::task::JoinHandle<String>, Answer) {
+        self.clock.advance(Duration::from_secs(10));
+        let (mut lease, client, epoch) = (self.lease.clone(), self.client.clone(), epoch.clone());
+        let renewal = tokio::spawn(async move {
+            let renewed = lease.renew_epoch(&client, &epoch).await;
+            format!("{renewed:?}")
+        });
+        (renewal, self.answer().await)
+    }
+
+    /// Notes `case` as wrong unless `epoch` is not held, its renewal is refused with no request
+    /// sent, and the deadlines any clone could ever read, in seconds and 0 for none, are `read`.
+    async fn over(&mut self, case: &str, epoch: &Epoch, read: &[u64]) {
+        let held = self.lease.holds(epoch);
+        let mut lease = self.lease.clone();
+        let asked = tokio::select! {
+            biased;
+            renewed = lease.renew_epoch(&self.client, epoch) => format!("{renewed:?}"),
+            _ = self.coming.recv() => "a request was sent".to_owned(),
+        };
+        let deadline = |held: &Option<Held>| held.map_or(0, |held| held.deadline.as_secs());
+        let history: Vec<u64> = self.lease.history().iter().map(deadline).collect();
+        if held || asked != "Err(Over)" || history != read {
+            self.wrong.push(format!(
+                "{case}: the epoch is held: {held}; renewed again: {asked}; read: {history:?}"
+            ));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_renewal_cannot_republish_a_dead_epoch() {
+    let pki = Pki::new();
+    let server = Server::start(&pki).await;
+    journal_of(&pki, &server).await;
+    let rewriter = Rewriter::start(&pki, server.custody_port).await;
+    let (came, coming) = tokio::sync::mpsc::unbounded_channel::<Answer>();
+    rewriter.rewrite("/internal/v1/lease", move |answer| {
+        let (back, sent_on) = std::sync::mpsc::channel();
+        if came.send((answer.clone(), back)).is_ok() {
+            *answer = tokio::task::block_in_place(|| sent_on.recv()).unwrap_or_default();
+        }
+    });
+    let (holder, clock) = (Holder::random(), TestClock::default());
+    let mut on = Epochs {
+        client: pki.client_of(rewriter.port),
+        rewriter,
+        coming,
+        holder,
+        clock: clock.clone(),
+        lease: Lease::new(holder, clock),
+        wrong: Vec::new(),
+    };
+    for (case, seconds, change, ends) in [
+        ("a: 1 s past deadline", 21, None, "Err(PreviousDeadline)"),
+        ("b: at the deadline", 20, None, "Err(PreviousDeadline)"),
+        ("c: dropped on its way", 1, None, "Err(Superseded)"),
+        ("e: another token", 1, Some(("token", 77)), "Err(Token(77))"),
+        ("past its own", 2, Some(("lease_ms", 1_000)), "Err(Late)"),
+        ("unusable", 1, Some(("lease_ms", -1)), "Err(Failed(Decode("),
+    ] {
+        let epoch = on.first().await;
+        let (renewal, (mut answer, back)) = on.sent(&epoch).await;
+        on.clock.advance(Duration::from_secs(seconds));
+        if case.starts_with("c:") {
+            on.lease.drop_lease();
+        }
+        if let Some((key, value)) = change {
+            answer[key] = serde_json::json!(value);
+        }
+        back.send(answer).expect("the answer goes on");
+        let renewed = renewal.await.expect("the renewal");
+        if !renewed.starts_with(ends) {
+            on.wrong.push(format!("{case}: the renewal: {renewed}"));
+        }
+        on.over(case, &epoch, &[0, 30, 0]).await;
+    }
+
+    let epoch = on.first().await;
+    let (stale, (answer, back)) = on.sent(&epoch).await;
+    on.lease.drop_lease();
+    let second = on.take().await;
+    assert_eq!(second.token(), epoch.token(), "the same token again");
+    back.send(answer).expect("the answer goes on");
+    let stale = stale.await.expect("the renewal");
+    let held = on.lease.holds(&second);
+    if stale != "Err(Superseded)" || !held {
+        on.wrong.push(format!("d: {stale}, epoch 2 held: {held}"));
+    }
+    on.over("d: in the next epoch", &epoch, &[0, 30, 0, 40])
+        .await;
+
+    let epoch = on.first().await;
+    on.clock.advance(LEASE);
+    on.over("f: at its deadline", &epoch, &[0, 30, 0]).await;
+
+    let epoch = on.first().await;
+    on.clock.advance(LEASE);
+    let (mut hot, client, token) = (on.lease.clone(), on.client.clone(), epoch.token());
+    assert_eq!(
+        on.passed(hot.renew(&client)).await,
+        Renewal::Taken { token, new: false },
+        "control: the hot service's renewal takes a lapsed lease again"
+    );
+    on.over("lapsed, taken again", &epoch, &[0, 30, 60]).await;
+
+    let epoch = on.first().await;
+    let (renewal, (answer, back)) = on.sent(&epoch).await;
+    on.clock.advance(Duration::from_secs(19));
+    back.send(answer).expect("the answer goes on");
+    let renewed = renewal.await.expect("the renewal");
+    assert!(
+        renewed.starts_with("Ok(") && on.lease.holds(&epoch),
+        "control: an answer 1 s before the old deadline renews the epoch: {renewed}"
+    );
+    assert!(on.wrong.is_empty(), "{}", on.wrong.join("\n"));
+}
+
+/// A clock whose reading fails, so that a lock held at that moment stays marked poisoned.
+#[derive(Debug, Clone)]
+struct Broken;
+
+impl Clock for Broken {
+    fn now(&self) -> Duration {
+        panic!("the clock is read")
+    }
+
+    fn until(&self, _at: Duration) -> impl Future<Output = ()> + Send + use<> {
+        std::future::pending()
+    }
+}
+
+#[test]
+fn the_lease_reads_its_clock_under_its_lock() {
+    let reads: [fn(&Lease<Broken>) -> bool; 3] = [
+        |lease| lease.holding().is_some(),
+        |lease| lease.left().is_some(),
+        |lease| lease.bound().is_zero(),
+    ];
+    let locked = reads.map(|read| {
+        let lease = Lease::new(Holder::random(), Broken);
+        let read = std::panic::AssertUnwindSafe(|| read(&lease));
+        let _failed = std::panic::catch_unwind(read);
+        format!("{lease:?}").contains("poisoned: true")
+    });
+    assert_eq!(locked, [true; 3], "holding, left and bound");
+}
+
+/// An exchange, and leases of it on clocks of their own, each answer waiting for the test.
+async fn epochs() -> (Pki, Server, Epochs) {
+    let pki = Pki::new();
+    let server = Server::start(&pki).await;
+    journal_of(&pki, &server).await;
+    let rewriter = Rewriter::start(&pki, server.custody_port).await;
+    let (came, coming) = tokio::sync::mpsc::unbounded_channel::<Answer>();
+    rewriter.rewrite("/internal/v1/lease", move |answer| {
+        let (back, sent_on) = std::sync::mpsc::channel();
+        if came.send((answer.clone(), back)).is_ok() {
+            *answer = tokio::task::block_in_place(|| sent_on.recv()).unwrap_or_default();
+        }
+    });
+    let (holder, clock) = (Holder::random(), TestClock::default());
+    let on = Epochs {
+        client: pki.client_of(rewriter.port),
+        rewriter,
+        coming,
+        holder,
+        clock: clock.clone(),
+        lease: Lease::new(holder, clock),
+        wrong: Vec::new(),
+    };
+    (pki, server, on)
+}
+
+impl Epochs {
+    /// A take by a clone, and its answer, held.
+    async fn taking(&mut self) -> (tokio::task::JoinHandle<Result<Epoch, NotHeld>>, Answer) {
+        let (mut lease, client) = (self.lease.clone(), self.client.clone());
+        let taking = tokio::spawn(async move { lease.take(&client).await });
+        (taking, self.answer().await)
+    }
+
+    /// Notes `case` as wrong unless a take answered after a clone took `epoch` gave no epoch and
+    /// left the clone's in place.
+    fn kept(&mut self, case: &str, epoch: &Epoch, late: &Result<Epoch, NotHeld>) {
+        let held = self.lease.holds(epoch);
+        if *late != Err(NotHeld::Superseded) || !held {
+            self.wrong.push(format!(
+                "{case}: the late take: {late:?}; {epoch:?} still held: {held}"
+            ));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_epoch_has_one_owner() {
+    let (_pki, _server, mut on) = epochs().await;
+    let epoch = on.first().await;
+    let mut other = on.lease.clone();
+    let asked = tokio::select! {
+        biased;
+        taken = other.take(&on.client) => format!("{taken:?}"),
+        _ = on.coming.recv() => "a request was sent".to_owned(),
+    };
+    if asked != "Err(AlreadyHeld)" || !on.lease.holds(&epoch) {
+        on.wrong.push(format!("a take of a live lease: {asked}"));
+    }
+
+    on.clock.advance(LEASE);
+    let again = on.take().await;
+    assert!(
+        again != epoch && !on.lease.holds(&epoch) && on.lease.holds(&again),
+        "control: a lapsed lease taken again is a new epoch: {epoch:?}, {again:?}"
+    );
+
+    on.lease.drop_lease();
+    let (first, (first_answer, first_back)) = on.taking().await;
+    let (second, (second_answer, second_back)) = on.taking().await;
+    first_back.send(first_answer).expect("the answer goes on");
+    let first = first.await.expect("the first take").expect("taken");
+    second_back.send(second_answer).expect("the answer goes on");
+    let second = second.await.expect("the second take");
+    on.kept("two takes on their way", &first, &second);
+
+    on.lease.drop_lease();
+    let (late, (answer, back)) = on.taking().await;
+    on.lease.drop_lease();
+    let retaken = on.take().await;
+    back.send(answer).expect("the answer goes on");
+    let late = late.await.expect("the late take");
+    on.kept("dropped and taken again meanwhile", &retaken, &late);
+
+    let client = on.client.clone();
+    let mut stranger = Lease::new(Holder::random(), on.clock.clone());
+    let standby = on.passed(stranger.take(&client)).await;
+    assert_eq!(standby, Err(NotHeld::Standby), "control: another holder");
+    for (case, seconds, change, ends) in [
+        ("only dropped", 0, None, "Err(Superseded)"),
+        ("at its deadline", 30, None, "Err(Late)"),
+        ("unusable", 0, Some(-1), "Err(Failed(Decode("),
+    ] {
+        on.lease = Lease::new(on.holder, on.clock.clone());
+        let (taking, (mut answer, back)) = on.taking().await;
+        on.clock.advance(Duration::from_secs(seconds));
+        if case == "only dropped" {
+            on.lease.drop_lease();
+        }
+        if let Some(lease_ms) = change {
+            answer["lease_ms"] = serde_json::json!(lease_ms);
+        }
+        back.send(answer).expect("the answer goes on");
+        let taken = format!("{:?}", taking.await.expect("the take"));
+        assert!(
+            taken.starts_with(ends) && on.lease.history().iter().all(Option::is_none),
+            "control: {case}: {taken}, {:?}",
+            on.lease.history()
+        );
+    }
+    assert!(on.wrong.is_empty(), "{}", on.wrong.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_epoch_of_another_lease_is_refused() {
+    let (_pki, _server, mut on) = epochs().await;
+    let (one, two) = (on.first().await, on.first().await);
+    assert_eq!(one.token(), two.token(), "one holder keeps its token");
+    on.over("the first lease's epoch on the second", &one, &[0, 30])
+        .await;
+    assert!(on.wrong.is_empty(), "{}", on.wrong.join("\n"));
+    assert!(on.lease.holds(&two), "control: its own epoch is held");
+    assert_ne!(one, two, "epochs of two leases are never equal");
+}
+
+/// A clock standing at zero until it breaks; its reading then fails, so that a lock held at that
+/// moment stays marked poisoned.
+#[derive(Debug, Clone, Default)]
+struct Breaks(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Breaks {
+    fn set(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Clock for Breaks {
+    fn now(&self) -> Duration {
+        let broken = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(!broken, "the clock is read");
+        Duration::ZERO
+    }
+
+    fn until(&self, _at: Duration) -> impl Future<Output = ()> + Send + use<> {
+        std::future::pending()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_epoch_reads_its_clock_under_the_lock() {
+    let (_pki, _server, mut on) = epochs().await;
+    let mut outside = Vec::new();
+    for (call, answered) in [
+        ("take", false),
+        ("take", true),
+        ("holds", false),
+        ("renew_epoch", false),
+        ("renew_epoch", true),
+    ] {
+        let clock = Breaks::default();
+        let lease = Lease::new(on.holder, clock.clone());
+        let (mut caller, client) = (lease.clone(), on.client.clone());
+        let epoch = if call == "take" {
+            None
+        } else {
+            Some(on.passed(caller.take(&client)).await.expect("taken"))
+        };
+        if !answered {
+            clock.set();
+        }
+        let ended = tokio::spawn(async move {
+            match epoch {
+                None => caller.take(&client).await.is_ok(),
+                Some(epoch) if call == "holds" => caller.holds(&epoch),
+                Some(epoch) => caller.renew_epoch(&client, &epoch).await.is_ok(),
+            }
+        });
+        if answered {
+            let (answer, back) = on.answer().await;
+            clock.set();
+            back.send(answer).expect("the answer goes on");
+        }
+        let failed = ended.await.is_err();
+        if !failed || !format!("{lease:?}").contains("poisoned: true") {
+            outside.push(format!("{call}, answered: {answered}, read: {failed}"));
+        }
+    }
+    assert!(
+        outside.is_empty(),
+        "the clock is read outside the lease's lock: {outside:?}"
+    );
+}
+
+/// How often the lease's lock was taken, as its `Debug` shows the count without taking it.
+fn locks<C: std::fmt::Debug>(lease: &Lease<C>) -> u64 {
+    let shown = format!("{lease:?}");
+    let count = shown.split_once("locks: ").expect("a test build counts").1;
+    let digits = count.split(|c: char| !c.is_ascii_digit()).next();
+    digits.and_then(|n| n.parse().ok()).expect("a count")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_publishes_and_numbers_its_epoch_in_one_step() {
+    let (_pki, _server, mut on) = epochs().await;
+    let before = locks(&on.lease);
+    on.take().await;
+    let taken = locks(&on.lease).saturating_sub(before);
+    assert_eq!(
+        taken, 2,
+        "once before its request, once for all it does after"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handle_ends_only_the_epoch_it_was_given() {
+    let (_pki, _server, mut on) = epochs().await;
+    let first = on.first().await;
+    let handle = on.lease.handle();
+    assert_eq!(handle.epoch().as_ref(), Some(&first), "it reads the epoch");
+    on.clock.advance(LEASE);
+    assert!(!handle.holds(&first) && handle.epoch().is_none(), "lapsed");
+    let second = on.take().await;
+    let ended = handle.end(&first);
+    assert!(
+        !ended && handle.holds(&second) && handle.epoch().as_ref() == Some(&second),
+        "a stale owner's cleanup leaves the next epoch: {:?}",
+        on.lease.history()
+    );
+    assert!(handle.end(&second), "its own epoch it ends");
+    assert!(!on.lease.holds(&second) && handle.epoch().is_none());
+    assert!(!handle.end(&second), "and only once");
+}
+
+const RAIL: &str = "BTC/bitcoin-regtest";
+const OTHER: &str = "BTC/bitcoin";
+
+/// A pass over `rail` from 0 s that ended with `end`, its gate having answered `backup`.
+fn pass(rail: &str, end: End, backup: Option<Verdict>) -> Vec<Report> {
+    vec![Report {
+        rail: rail.to_owned(),
+        started: Duration::ZERO,
+        end,
+        pages: Vec::new(),
+        pending: Vec::new(),
+        standing: BTreeMap::new(),
+        backup,
+    }]
+}
+
+/// A clean pass over [`RAIL`] that started at `started`.
+fn pass_from(started: Duration, backup: Option<Verdict>) -> Vec<Report> {
+    let mut reports = pass(RAIL, End::Clean, backup);
+    reports[0].started = started;
+    reports
+}
+
+/// A reconciliation from 0 s that ended with `end`.
+fn reconciliation(end: End) -> Vec<Reconciliation> {
+    vec![Reconciliation {
+        asset: "BTC".to_owned(),
+        started: Duration::ZERO,
+        end,
+        reading: None,
+        difference: None,
+        pages: Vec::new(),
+    }]
+}
+
+fn reconciliation_from(started: Duration, end: End) -> Vec<Reconciliation> {
+    let mut reconciled = reconciliation(end);
+    reconciled[0].started = started;
+    reconciled
+}
+
+/// Every way a pass or a reconciliation ends that is not complete.
+fn incomplete() -> [End; 8] {
+    [
+        End::NotHolding,
+        End::LeaseLost,
+        End::NewGeneration,
+        End::TipMoved(Step::Deposits),
+        End::Stopped(Point::Planned),
+        End::OverBound,
+        End::ShortLease { call: "broadcast" },
+        End::Failed {
+            step: Step::Reads,
+            detail: String::new(),
+        },
+    ]
+}
+
+/// The progress of a monitor over `rails`, new at 0 s on a clock of its own.
+fn progress(rails: &[&str]) -> (TestClock, Progress<TestClock>) {
+    let clock = TestClock::default();
+    let lease = Lease::new(Holder::random(), clock.clone());
+    let rails: Vec<String> = rails.iter().map(|&rail| rail.to_owned()).collect();
+    (clock, Progress::new(&lease, &rails).expect("a rail"))
+}
+
+#[test]
+fn only_a_complete_round_is_progress() {
+    let mut wrong = Vec::new();
+    let lease = Lease::new(Holder::random(), TestClock::default());
+    if Progress::new(&lease, &[]).is_ok() {
+        wrong.push("a monitor of no rail is taken".to_owned());
+    }
+    let ends = incomplete().map(|end| (end, None)).into_iter();
+    let renewed = (End::Clean, Some(Verdict::NewGeneration));
+    for (end, backup) in ends.chain([renewed]) {
+        let case = format!("{end:?}, {backup:?}");
+        let (_, on) = progress(&[RAIL]);
+        on.passes(&pass(RAIL, End::Clean, None));
+        on.passes(&pass(RAIL, end.clone(), backup.clone()));
+        on.reconciled(&reconciliation(End::Clean));
+        if on.deadline() != START_BOUND {
+            wrong.push(format!("the pass, {case}: due at {:?}", on.deadline()));
+        }
+        let (_, on) = progress(&[RAIL]);
+        on.reconciled(&reconciliation(End::Clean));
+        on.reconciled(&reconciliation(end));
+        on.passes(&pass(RAIL, End::Clean, None));
+        if backup.is_none() && on.deadline() != START_BOUND {
+            wrong.push(format!("reconciled, {case}: due at {:?}", on.deadline()));
+        }
+    }
+    let (_, on) = progress(&[RAIL, OTHER]);
+    for _ in 0..3 {
+        on.passes(&[]);
+        on.passes(&pass(RAIL, End::Clean, None));
+        on.passes(&pass("ETH/ethereum", End::Clean, None));
+        on.reconciled(&reconciliation(End::Clean));
+    }
+    if on.deadline() != START_BOUND {
+        wrong.push(format!("a rail left out: due at {:?}", on.deadline()));
+    }
+    on.passes(&pass(OTHER, End::Clean, Some(Verdict::NoVerifiedRun)));
+    assert_eq!(on.deadline(), PROGRESS_BOUND, "control: the rail left out");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_round_is_due_from_its_oldest_check_and_a_passed_deadline_stands() {
+    let (clock, on) = progress(&[RAIL]);
+    assert_eq!(on.snapshot().backup, Backup::Unknown, "no pass yet");
+    on.passes(&pass(RAIL, End::Clean, Some(Verdict::Outside)));
+    clock.advance(Duration::from_secs(40));
+    on.reconciled(&reconciliation(End::Clean));
+    let due = (on.deadline(), on.snapshot().backup);
+    let behind = (PROGRESS_BOUND, Backup::Behind);
+    assert_eq!(due, behind, "a backup behind is progress, and is told");
+    clock.advance(Duration::from_mins(1));
+    on.reconciled(&reconciliation_from(clock.now(), End::Clean));
+    let oldest = Duration::from_secs(90);
+    on.passes(&pass_from(oldest, Some(Verdict::Inside)));
+    let next = oldest.saturating_add(PROGRESS_BOUND);
+    let due = (on.deadline(), on.snapshot().backup);
+    assert_eq!(due, (next, Backup::Inside), "due from its oldest start");
+    clock.advance(next.saturating_sub(clock.now()));
+    on.passes(&pass_from(clock.now(), None));
+    on.reconciled(&reconciliation_from(clock.now(), End::Clean));
+    assert_eq!(on.deadline(), next, "a round at the deadline is too late");
+}
+
+#[test]
+fn a_check_is_as_old_as_its_reads() {
+    let [early, late, ahead] = [1, 149, 1_000].map(Duration::from_secs);
+    let due = [(early, late), (late, early), (ahead, ahead)].map(|(passed, reconciled)| {
+        let (clock, on) = progress(&[RAIL]);
+        on.passes(&pass(RAIL, End::Clean, None));
+        on.reconciled(&reconciliation(End::Clean));
+        clock.advance(late);
+        on.reconciled(&reconciliation_from(reconciled, End::Clean));
+        on.passes(&pass_from(passed, None));
+        on.deadline().saturating_sub(PROGRESS_BOUND)
+    });
+    assert_eq!(
+        due,
+        [early, early, late],
+        "a pass, then a reconciliation, from 1 s and stuck to 149 s; a start still to come"
+    );
+}
+
+#[test]
+fn a_missing_backup_keeps_the_watcher_and_closes_signing() {
+    let mut wrong = Vec::new();
+    for (answered, told) in [
+        (Some(Verdict::NoVerifiedRun), Backup::Missing),
+        (Some(Verdict::Outside), Backup::Behind),
+        (None, Backup::Unknown),
+        (Some(Verdict::Inside), Backup::Inside),
+    ] {
+        let (clock, on) = progress(&[RAIL, OTHER]);
+        let backup = || on.snapshot().backup;
+        on.passes(&pass(OTHER, End::Clean, Some(Verdict::Inside)));
+        let one_rail = backup();
+        on.passes(&pass(RAIL, End::Clean, answered.clone()));
+        on.reconciled(&reconciliation(End::Clean));
+        let found = (on.deadline(), backup());
+        on.passes(&pass(RAIL, End::OverBound, Some(Verdict::Inside)));
+        let cut_short = backup();
+        on.passes(&pass(RAIL, End::Clean, Some(Verdict::Inside)));
+        clock.advance(PROGRESS_BOUND);
+        let unknown = [one_rail, cut_short, backup()];
+        if found != (PROGRESS_BOUND, told) || unknown != [Backup::Unknown; 3] {
+            wrong.push(format!(
+                "{answered:?}: {found:?}; one rail of two, cut short, over: {unknown:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_snapshot_names_each_check_missing_and_what_stands_against_it() {
+    let (_, on) = progress(&[RAIL, OTHER]);
+    let rail = |rail: &str| Check::Rail(rail.to_owned());
+    let asset = Check::Reconciliation("BTC".to_owned());
+    let missing = [rail(RAIL), rail(OTHER), asset.clone()].map(|check| (check, None));
+    let mut whole = Snapshot {
+        deadline: START_BOUND,
+        last_round: None,
+        missing: missing.into(),
+        refused: BTreeMap::new(),
+        backup: Backup::Unknown,
+        differences: BTreeMap::new(),
+    };
+    assert_eq!(on.snapshot(), whole, "nothing reported yet");
+    let mut refused = pass(RAIL, End::Clean, None);
+    let reason = "another account's".to_owned();
+    refused[0].standing.insert(Step::Addresses, reason.clone());
+    on.passes(&refused);
+    let moved = End::TipMoved(Step::Deposits);
+    on.passes(&pass(RAIL, moved.clone(), None));
+    on.passes(&pass(OTHER, End::Clean, Some(Verdict::Inside)));
+    let mut answered = reconciliation(End::Clean);
+    answered[0].difference = Some(-5);
+    on.reconciled(&answered);
+    on.reconciled(&reconciliation(End::OverBound));
+    let stands = Snapshot {
+        missing: [(rail(RAIL), Some(moved)), (asset, Some(End::OverBound))].into(),
+        refused: [((RAIL.to_owned(), Step::Addresses), reason)].into(),
+        differences: [("BTC".to_owned(), -5)].into(),
+        ..whole.clone()
+    };
+    assert_eq!(on.snapshot(), stands, "each kept past an incomplete check");
+    on.passes(&pass(RAIL, End::Clean, Some(Verdict::Outside)));
+    answered[0].difference = Some(0);
+    on.reconciled(&answered);
+    (whole.deadline, whole.backup) = (PROGRESS_BOUND, Backup::Behind);
+    whole.last_round = Some(Duration::ZERO);
+    assert_eq!(on.snapshot(), whole, "a complete round clears them");
+}
+
+/// Runs the monitor's loop on `clock` until its second reconciliation from now is reported, the
+/// first one skipped, and gives the time then left to the deadline.
+///
+/// `last` is when the one before started. Each pass is as long as [`PASS_BOUND`] lets it be, but
+/// for those before a look at the reconciliation 1 ns too early, which makes the next look latest.
+fn left_after_a_skip(clock: &TestClock, on: &Progress<TestClock>, mut last: Duration) -> Duration {
+    let nearly = RECONCILE_EVERY.saturating_sub(Duration::from_nanos(1));
+    let mut ends = [End::OverBound, End::Clean].into_iter();
+    loop {
+        let started = clock.now();
+        let early = last.saturating_add(nearly).saturating_sub(started);
+        clock.advance(if early.is_zero() {
+            PASS_BOUND
+        } else if early > PASS_BOUND {
+            Duration::ZERO
+        } else {
+            early
+        });
+        on.passes(&pass_from(started, None));
+        let now = clock.now();
+        if now.saturating_sub(last) >= RECONCILE_EVERY {
+            last = now;
+            clock.advance(RECONCILE_BOUND);
+            let end = ends.next().expect("two reconciliations");
+            let left = on.deadline().saturating_sub(clock.now());
+            on.reconciled(&reconciliation_from(last, end.clone()));
+            if end == End::Clean {
+                return left;
+            }
+        }
+        clock.advance(TICK);
+    }
+}
+
+#[test]
+fn the_bounds_outlast_one_skipped_reconciliation_in_the_worst_phase() {
+    let (clock, on) = progress(&[RAIL]);
+    clock.advance(PASS_BOUND);
+    on.passes(&pass(RAIL, End::Clean, None));
+    let last = clock.now();
+    clock.advance(RECONCILE_BOUND);
+    on.reconciled(&reconciliation_from(last, End::Clean));
+    clock.advance(TICK);
+    let after_a_round = left_after_a_skip(&clock, &on, last);
+    let (clock, on) = progress(&[RAIL]);
+    let at_once = left_after_a_skip(&clock, &on, Duration::ZERO);
+    let (clock, on) = progress(&[RAIL]);
+    let taken = FIRST_CALL_BOUND.saturating_mul(2).saturating_add(TICK);
+    clock.advance(taken.saturating_add(TICK));
+    let taken_late = left_after_a_skip(&clock, &on, Duration::ZERO);
+    let left = [after_a_round, at_once, taken_late].map(|left| left.as_secs() / TICK.as_secs());
+    assert_eq!(left, [1, 2, 1], "ticks left at the worst, the first unused");
+}
+
+#[test]
+fn a_new_run_ignores_the_old_runs_reports() {
+    let (clock, on) = progress(&[RAIL]);
+    let old = on.clone();
+    let mut different = reconciliation(End::Clean);
+    different[0].difference = Some(7);
+    old.reconciled(&different);
+    clock.advance(Duration::from_mins(1));
+    on.begin().expect("no epoch is held");
+    let (began, empty) = (clock.now(), on.snapshot());
+    let mut wrong = Vec::new();
+    let new = (began.saturating_add(START_BOUND), 2, 0);
+    if (empty.deadline, empty.missing.len(), empty.differences.len()) != new {
+        wrong.push(format!("not an empty round with a new bound: {empty:?}"));
+    }
+    clock.advance(TICK);
+    for started in [began.saturating_sub(Duration::from_nanos(1)), began] {
+        different[0].started = started;
+        old.reconciled(&different);
+        old.passes(&pass_from(started, Some(Verdict::Inside)));
+        old.reconciled(&reconciliation_from(started, End::OverBound));
+        if on.snapshot() != empty {
+            let now = on.snapshot();
+            wrong.push(format!("from {started:?}, begun at {began:?}: {now:?}"));
+        }
+    }
+    let next = began.saturating_add(Duration::from_nanos(1));
+    old.reconciled(&reconciliation_from(next, End::Clean));
+    on.passes(&pass_from(next, None));
+    if on.deadline() != next.saturating_add(PROGRESS_BOUND) {
+        wrong.push(format!("its own round: due at {:?}", on.deadline()));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_run_begins_only_once_the_epoch_before_is_over() {
+    let (_pki, _server, mut on) = epochs().await;
+    let client = on.client.clone();
+    for dropped in [true, false] {
+        let epoch = on.first().await;
+        let progress = Progress::new(&on.lease, &[RAIL.to_owned()]).expect("a rail");
+        let (mut lease, sent, old) = (on.lease.clone(), client.clone(), progress.clone());
+        let held = epoch.clone();
+        let renewal = tokio::spawn(async move { lease.renew_while(&sent, &held, &old).await });
+        let (answer, back) = on.answer().await;
+        on.clock.advance(TICK);
+        let early = progress.begin();
+        if early != Err(NotHeld::AlreadyHeld) || progress.deadline() != START_BOUND {
+            on.wrong.push(format!("begun while held: {early:?}"));
+        }
+        if dropped {
+            on.lease.drop_epoch(&epoch);
+        } else {
+            on.clock.advance(START_BOUND);
+        }
+        progress.begin().expect("no epoch is held");
+        back.send(answer).expect("the answer goes on");
+        let late = renewal.await.expect("the renewal");
+        if late.is_ok() || on.lease.holding().is_some() {
+            on.wrong.push(format!("the old epoch renewed: {late:?}"));
+        }
+        let next = on.take().await;
+        let mut lease = on.lease.clone();
+        let renewed = on
+            .passed(lease.renew_while(&client, &next, &progress))
+            .await;
+        if renewed.is_err() {
+            on.wrong.push(format!("the new run's epoch: {renewed:?}"));
+        }
+    }
+    assert!(on.wrong.is_empty(), "{}", on.wrong.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_renewal_is_published_after_the_progress_deadline() {
+    let (_pki, _server, mut on) = epochs().await;
+    let client = on.client.clone();
+    for (case, whole, due) in [
+        ("a complete round, then none", true, 245),
+        ("none", false, 220),
+    ] {
+        let epoch = on.first().await;
+        let progress = Progress::new(&on.lease, &[RAIL.to_owned()]).expect("a rail");
+        progress.passes(&pass(RAIL, End::Clean, None));
+        if whole {
+            progress.reconciled(&reconciliation(End::Clean));
+        }
+        let mut lease = on.lease.clone();
+        on.clock.advance(Duration::from_secs(due % 10));
+        for _ in 1..due / 10 - 1 {
+            on.clock.advance(Duration::from_secs(10));
+            progress.passes(&pass(RAIL, End::Clean, None));
+            let renewed = on.passed(lease.renew_while(&client, &epoch, &progress));
+            renewed.await.expect("renewed before the deadline");
+        }
+        on.clock.advance(Duration::from_secs(10));
+        let (mut last, sent, held) = (lease.clone(), client.clone(), epoch.clone());
+        let renewal = tokio::spawn(async move { last.renew_while(&sent, &held, &progress).await });
+        let (answer, back) = on.answer().await;
+        on.clock.advance(Duration::from_secs(10));
+        assert!(lease.holds(&epoch), "control: the lease itself runs on");
+        back.send(answer).expect("the answer goes on");
+        let renewed = renewal.await.expect("the renewal");
+        if renewed != Err(NotHeld::NoProgress) {
+            on.wrong.push(format!("{case}: the renewal: {renewed:?}"));
+        }
+        let mut read = vec![0, 30];
+        read.extend((due % 10 + 40..=due + 10).step_by(10));
+        read.push(0);
+        on.over(case, &epoch, &read).await;
+    }
+
+    let epoch = on.first().await;
+    let progress = Progress::new(&on.lease, &[RAIL.to_owned()]).expect("a rail");
+    let mut lease = on.lease.clone();
+    for _ in 0..10 {
+        on.clock.advance(Duration::from_secs(20));
+        let renewed = on.passed(lease.renew_while(&client, &epoch, &progress));
+        renewed.await.expect("renewed before the deadline");
+    }
+    on.clock.advance(Duration::from_secs(20));
+    let asked = tokio::select! {
+        biased;
+        renewed = lease.renew_while(&client, &epoch, &progress) => format!("{renewed:?}"),
+        _ = on.coming.recv() => "a request was sent".to_owned(),
+    };
+    if asked != "Err(NoProgress)" || lease.holds(&epoch) {
+        on.wrong
+            .push(format!("at the deadline before a request: {asked}"));
+    }
+    assert!(on.wrong.is_empty(), "{}", on.wrong.join("\n"));
+}
+
+/// What `reader` is told once `when` holds of it, which must be within 10 s.
+async fn told<C: Clock>(reader: &mut Reader<C>, when: impl Fn(&Told) -> bool) -> Told {
+    let seen = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut told = reader.told();
+        while !when(&told) {
+            told = reader.changed().await;
+        }
+        told
+    });
+    seen.await.expect("the supervisor tells it within 10 s")
+}
+
+/// The epoch a supervisor holds, taken within 10 s.
+async fn held<C: Clock>(reader: &mut Reader<C>) -> Epoch {
+    let told = told(reader, |told| matches!(told.state, State::Held(_))).await;
+    let State::Held(epoch) = told.state else {
+        panic!("held: {told:?}")
+    };
+    epoch
+}
+
+/// Ends once `lease` is held to `deadline`, which must be within 10 s.
+async fn published(lease: &Lease<TestClock>, deadline: Duration) {
+    let there = tokio::time::timeout(Duration::from_secs(10), async {
+        while lease.holding().map(|held| held.deadline) != Some(deadline) {
+            tokio::task::yield_now().await;
+        }
+    });
+    there.await.expect("the deadline is published within 10 s");
+}
+
+/// Every deadline any part could have read of `lease` so far, in order; `None` is not held.
+fn deadlines<C: Clock>(lease: &Lease<C>) -> Vec<Option<Duration>> {
+    let history = lease.history().into_iter();
+    history.map(|held| held.map(|held| held.deadline)).collect()
+}
+
+const A_NANOSECOND: Duration = Duration::from_nanos(1);
+
+impl Epochs {
+    /// A supervisor of the lease, whose monitor over [`RAIL`] has reported a pass from now.
+    fn supervised(
+        &self,
+    ) -> (
+        Supervisor<TestClock>,
+        Reader<TestClock>,
+        Progress<TestClock>,
+    ) {
+        let rails = [RAIL.to_owned()];
+        let supervisor = Supervisor::start(&self.client, &self.lease, &rails);
+        let supervisor = supervisor.expect("a supervisor");
+        let (reader, monitor) = (supervisor.reader(), supervisor.progress().clone());
+        monitor.passes(&pass_from(self.clock.now(), None));
+        (supervisor, reader, monitor)
+    }
+
+    /// Passes the next answer on, and gives the epoch the supervisor takes by it.
+    async fn taken(&mut self, reader: &mut Reader<TestClock>) -> Epoch {
+        self.passed(held(reader)).await
+    }
+
+    /// The next renewal, due now, answered and published.
+    async fn renewed(&mut self) {
+        self.clock.advance(RENEW_EVERY);
+        let (lease, deadline) = (self.lease.clone(), self.clock.now().saturating_add(LEASE));
+        self.passed(published(&lease, deadline)).await;
+    }
+
+    /// Sends a request of the test's own, which must be the next one the exchange sees.
+    async fn nobody_asked(&mut self) {
+        let mut own = Lease::new(self.holder, self.clock.clone());
+        let client = self.client.clone();
+        let taken = self.passed(own.take(&client)).await;
+        taken.expect("no request came before the test's own");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocked_device_cannot_keep_a_dead_monitor_alive() {
+    let (_pki, _server, mut on) = epochs().await;
+    for case in [
+        "b: the monitor stops",
+        "c: and a renewal is on its way",
+        "e: and its output is blocked",
+        "f: it completes part of each round",
+    ] {
+        let [on_its_way, output, part] = ["c:", "e:", "f:"].map(|name| case.starts_with(name));
+        on.clock = TestClock::default();
+        on.lease = Lease::new(on.holder, on.clock.clone());
+        let (supervisor, mut reader, monitor) = on.supervised();
+        let epoch = on.taken(&mut reader).await;
+        let (lease, handle, given) = (on.lease.clone(), reader.handle().clone(), epoch.clone());
+        let (blocks, blocked) = std::sync::mpsc::channel();
+        let (unblock, forever) = std::sync::mpsc::channel::<()>();
+        let device = std::thread::spawn(move || {
+            let block = |_line: &'static str| {
+                blocks.send(()).expect("the test waits for the device");
+                let _ended = forever.recv();
+            };
+            let (token, new) = (given.token(), true);
+            if output {
+                lease.say(&Renewal::Taken { token, new }, block);
+            } else {
+                block("the device");
+            }
+            handle.holds(&given)
+        });
+        let blocked = blocked.recv_timeout(Duration::from_secs(10));
+        blocked.expect("the device blocks");
+        for _ in 0..23 {
+            on.renewed().await;
+            monitor.passes(&pass_from(on.clock.now(), None));
+            monitor.reconciled(&reconciliation_from(on.clock.now(), End::Clean));
+        }
+        let kept = on.clock.now() > START_BOUND && on.lease.holds(&epoch);
+        assert!(kept, "a: {case}: the epoch lasts while rounds are complete");
+        let due = on.clock.now().saturating_add(PROGRESS_BOUND);
+        for _ in 0..23 {
+            on.renewed().await;
+            if part {
+                monitor.passes(&pass_from(on.clock.now(), None));
+                monitor.reconciled(&reconciliation_from(on.clock.now(), End::OverBound));
+            }
+        }
+        let late = if on_its_way {
+            on.clock.advance(RENEW_EVERY);
+            Some(on.answer().await)
+        } else {
+            on.renewed().await;
+            None
+        };
+        let left = due.saturating_sub(on.clock.now());
+        on.clock.advance(left.saturating_sub(A_NANOSECOND));
+        assert!(on.lease.holds(&epoch), "{case}: held up to the deadline");
+        on.clock.advance(A_NANOSECOND);
+        let over = told(&mut reader, |told| told.ended == 1).await;
+        let last = over.last.expect("an end");
+        let asset = Check::Reconciliation("BTC".to_owned());
+        let mut missing = BTreeMap::from([(asset, part.then_some(End::OverBound))]);
+        if !part {
+            missing.insert(Check::Rail(RAIL.to_owned()), None);
+        }
+        let stood = last.stood.expect("a snapshot").missing;
+        let expected = (State::Over, Why::Lost(NotHeld::NoProgress), missing);
+        assert_eq!((over.state, last.why, stood), expected, "{case}");
+        let handles = [reader.handle(), supervisor.reader().handle()].map(|h| h.holds(&epoch));
+        assert_eq!(handles, [false; 2], "{case}: every handle");
+        let renewals = if on_its_way { 46 } else { 47 };
+        if let Some((answer, back)) = late {
+            back.send(answer).expect("the answer goes on");
+        }
+        on.clock.advance(BACK_OFF[0].saturating_add(A_NANOSECOND));
+        monitor.passes(&pass_from(on.clock.now(), None));
+        let next = on.taken(&mut reader).await;
+        drop(supervisor);
+        let stopped = told(&mut reader, |told| told.state == State::Stopped).await;
+        let why = stopped.last.map(|last| last.why);
+        let released = why == Some(Why::Released) && !on.lease.holds(&next);
+        assert!(released, "{case}: a dropped supervisor ends its epoch");
+        let mut read = vec![None];
+        let run = (0..=renewals).map(|n| RENEW_EVERY.saturating_mul(n).saturating_add(LEASE));
+        read.extend(run.map(Some));
+        read.extend([None, Some(on.clock.now().saturating_add(LEASE)), None]);
+        assert_eq!(
+            deadlines(&on.lease),
+            read,
+            "{case}: every deadline published"
+        );
+        drop(unblock);
+        let device = device.join().expect("the device");
+        assert!(
+            !device,
+            "{case}: the device, back late, finds its epoch over"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocked_runtime_cannot_keep_a_dead_monitor_alive() {
+    let pki = Pki::new();
+    let server = Server::start(&pki).await;
+    journal_of(&pki, &server).await;
+    let proxy = Proxy::start(server.custody_port).await;
+    let clock = TestClock::default();
+    let lease = Lease::new(Holder::random(), clock.clone());
+    let (client, its) = (pki.client_of(proxy.port), lease.clone());
+    let (up, started) = tokio::sync::oneshot::channel();
+    let (unblock, blocked) = std::sync::mpsc::channel::<()>();
+    let monitor = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        runtime.expect("a runtime").block_on(async move {
+            for _ in 0..2 {
+                client.journal(LEASE).await.expect("the journal");
+                for _ in 0..200 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            let supervisor = Supervisor::start(&client, &its, &[RAIL.to_owned()]);
+            up.send(supervisor.expect("a supervisor"))
+                .expect("the test waits");
+            let _ended = blocked.recv();
+        });
+    });
+    let started = tokio::time::timeout(Duration::from_secs(10), started).await;
+    let supervisor = started.expect("started within 10 s").expect("started");
+    assert_eq!(
+        proxy.connections(),
+        1,
+        "control: the monitor's client keeps its connection"
+    );
+    let mut reader = supervisor.reader();
+    supervisor.progress().passes(&pass_from(clock.now(), None));
+    let epoch = held(&mut reader).await;
+    let mut read = vec![None, Some(LEASE)];
+    for _ in 0..21 {
+        clock.advance(RENEW_EVERY);
+        let deadline = clock.now().saturating_add(LEASE);
+        published(&lease, deadline).await;
+        read.push(Some(deadline));
+    }
+    assert!(lease.holds(&epoch), "renewed with the runtime blocked");
+    clock.advance(START_BOUND.saturating_sub(clock.now()));
+    let over = told(&mut reader, |told| told.ended == 1).await;
+    let why = over.last.map(|last| last.why);
+    assert_eq!(why, Some(Why::Lost(NotHeld::NoProgress)));
+    read.push(None);
+    assert_eq!(deadlines(&lease), read, "d: every deadline published");
+    assert!(proxy.connections() > 1, "it has a connection of its own");
+    drop(unblock);
+    monitor.join().expect("the monitor");
+}
+
+/// A clock that, once dead, unwinds the supervisor's thread at each reading there. It calls no
+/// panic hook, so nothing is printed.
+#[derive(Debug, Clone, Default)]
+struct Dies {
+    time: TestClock,
+    dead: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Clock for Dies {
+    fn now(&self) -> Duration {
+        let there = std::thread::current().name() == Some("custody-lease");
+        if there && self.dead.load(std::sync::atomic::Ordering::SeqCst) {
+            std::panic::resume_unwind(Box::new("the clock is dead"));
+        }
+        self.time.now()
+    }
+
+    fn until(&self, at: Duration) -> impl Future<Output = ()> + Send + use<> {
+        self.time.until(at)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dead_supervisor_ends_its_epoch() {
+    let (_pki, _server, mut on) = epochs().await;
+    let clock = Dies::default();
+    let lease = Lease::new(on.holder, clock.clone());
+    let supervisor = Supervisor::start(&on.client, &lease, &[RAIL.to_owned()]);
+    let supervisor = supervisor.expect("a supervisor");
+    let mut reader = supervisor.reader();
+    let idle = reader.told();
+    supervisor
+        .progress()
+        .passes(&pass_from(Duration::ZERO, None));
+    let epoch = on.passed(held(&mut reader)).await;
+    clock.time.advance(RENEW_EVERY);
+    let (answer, back) = on.answer().await;
+    clock.dead.store(true, std::sync::atomic::Ordering::SeqCst);
+    back.send(answer).expect("the answer goes on");
+    let stopped = told(&mut reader, |told| told.state == State::Stopped).await;
+    let why = stopped.last.map(|last| last.why);
+    assert_eq!(why, Some(Why::Died), "g: the thread panicked");
+    assert!(!reader.handle().holds(&epoch), "g: the epoch is over");
+    let ended = (clock.time.now(), deadlines(&lease));
+    let guard = (RENEW_EVERY, vec![None, Some(LEASE), None]);
+    assert_eq!(ended, guard, "g: ended, 20 s before it would lapse");
+    let again = tokio::select! {
+        biased;
+        told = reader.changed() => Some(told),
+        () = std::future::ready(()) => None,
+    };
+    assert_eq!(
+        again, None,
+        "nothing is told after the stop: no caller spins"
+    );
+    assert_eq!(idle, Told::default(), "idle until the monitor reports");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exchange_restart_ends_a_run_and_the_next_starts_by_itself() {
+    let pki = Pki::new();
+    let mut server = Server::start(&pki).await;
+    journal_of(&pki, &server).await;
+    let proxy = Proxy::start(server.custody_port).await;
+    let clock = TestClock::default();
+    let lease = Lease::new(Holder::random(), clock.clone());
+    let client = pki.client_of(proxy.port);
+    let supervisor = Supervisor::start(&client, &lease, &[RAIL.to_owned()]);
+    let supervisor = supervisor.expect("a supervisor");
+    let (mut reader, monitor) = (supervisor.reader(), supervisor.progress());
+    monitor.passes(&pass_from(clock.now(), None));
+    let first = held(&mut reader).await;
+    server.stop().await;
+    clock.advance(RENEW_EVERY);
+    let over = told(&mut reader, |told| told.ended == 1).await;
+    let why = over.last.expect("an end").why;
+    let failed = matches!(why, Why::Lost(NotHeld::Failed(_)));
+    assert!(failed && !lease.holds(&first), "the exchange went: {why:?}");
+    clock.advance(BACK_OFF[0].saturating_add(A_NANOSECOND));
+    monitor.passes(&pass_from(clock.now(), None));
+    let over = told(&mut reader, |told| told.ended == 2).await;
+    let why = over.last.expect("an end").why;
+    let failed = matches!(why, Why::NotTaken(NotHeld::Failed(_)));
+    assert!(failed, "still away: {why:?}");
+    server.restart().await;
+    journal_of(&pki, &server).await;
+    proxy.aim(server.custody_port);
+    clock.advance(BACK_OFF[1].saturating_add(A_NANOSECOND));
+    monitor.passes(&pass_from(clock.now(), None));
+    let second = held(&mut reader).await;
+    assert!(second != first && !lease.holds(&first), "a new epoch");
+    let taken = clock.now();
+    assert_eq!(monitor.deadline(), taken.saturating_add(START_BOUND));
+    let again = Some(taken.saturating_add(LEASE));
+    assert_eq!(deadlines(&lease), [None, Some(LEASE), None, again]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dead_monitor_gets_no_second_run() {
+    let (_pki, _server, mut on) = epochs().await;
+    let (_supervisor, mut reader, monitor) = on.supervised();
+    let epoch = on.taken(&mut reader).await;
+    assert!(reader.handle().end(&epoch), "another part ends the epoch");
+    let state = reader.told().state;
+    assert!(!matches!(state, State::Held(_)), "told at once: {state:?}");
+    let over = told(&mut reader, |told| told.ended == 1).await;
+    let why = over.last.as_ref().map(|last| last.why.clone());
+    assert_eq!(why, Some(Why::Lost(NotHeld::Over)), "with the clock still");
+    for _ in 0..60 {
+        on.clock.advance(Duration::from_mins(1));
+        monitor.passes(&[]);
+        monitor.passes(&pass_from(BACK_OFF[0], None));
+        monitor.reconciled(&reconciliation_from(on.clock.now(), End::Clean));
+        tokio::task::yield_now().await;
+    }
+    on.nobody_asked().await;
+    assert_eq!(reader.told(), over, "nothing is told for an hour");
+    monitor.passes(&pass_from(on.clock.now(), None));
+    on.taken(&mut reader).await;
+    let again = Some(on.clock.now().saturating_add(LEASE));
+    assert_eq!(deadlines(&on.lease), [None, Some(LEASE), None, again]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_waits_longer_after_each_run_without_a_round() {
+    let (_pki, _server, mut on) = epochs().await;
+    let (_supervisor, mut reader, monitor) = on.supervised();
+    let (mut read, mut ended) = (vec![None], 0);
+    for (step, whole) in [
+        (0, false),
+        (1, false),
+        (2, false),
+        (3, false),
+        (4, false),
+        (4, false),
+        (0, true),
+        (1, false),
+    ] {
+        let epoch = on.taken(&mut reader).await;
+        read.extend([Some(on.clock.now().saturating_add(LEASE)), None]);
+        on.clock.advance(A_NANOSECOND);
+        monitor.passes(&pass_from(on.clock.now(), None));
+        if whole {
+            monitor.reconciled(&reconciliation_from(on.clock.now(), End::Clean));
+        }
+        assert!(reader.handle().end(&epoch), "the run ends");
+        ended += 1;
+        told(&mut reader, |told| told.ended == ended).await;
+        on.clock.advance(BACK_OFF[step]);
+        monitor.passes(&pass_from(on.clock.now(), None));
+        on.nobody_asked().await;
+        on.clock.advance(A_NANOSECOND);
+        monitor.passes(&pass_from(on.clock.now(), None));
+    }
+    on.taken(&mut reader).await;
+    read.push(Some(on.clock.now().saturating_add(LEASE)));
+    assert_eq!(deadlines(&on.lease), read, "each run begins only then");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_standby_keeps_its_whole_start_bound() {
+    let (_pki, _server, mut on) = epochs().await;
+    on.rewriter.answer_status("/internal/v1/lease", 409);
+    let (_supervisor, mut reader, monitor) = on.supervised();
+    for _ in 0..50 {
+        let (_, back) = on.answer().await;
+        back.send(serde_json::json!({ "code": "held" }))
+            .expect("the answer goes on");
+        let standby = told(&mut reader, |told| told.state == State::Standby).await;
+        assert_eq!(standby.ended, 0, "another holder's lease ends no run");
+        on.clock.advance(TICK.saturating_add(A_NANOSECOND));
+        monitor.passes(&pass_from(on.clock.now(), None));
+    }
+    on.rewriter.answer_as_is();
+    on.taken(&mut reader).await;
+    let now = on.clock.now();
+    assert!(now > START_BOUND, "control: it waited longer than that");
+    assert_eq!(monitor.deadline(), now.saturating_add(START_BOUND));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_supervisor_stops_at_an_epoch_it_did_not_take() {
+    let (_pki, _server, mut on) = epochs().await;
+    let other = on.first().await;
+    let (_supervisor, mut reader, _monitor) = on.supervised();
+    let stopped = told(&mut reader, |told| told.state == State::Stopped).await;
+    let why = stopped.last.map(|last| last.why);
+    assert_eq!(why, Some(Why::NotTaken(NotHeld::AlreadyHeld)));
+    assert!(on.lease.holds(&other), "the other part's epoch goes on");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_leases_progress_renews_nothing() {
+    let (_pki, _server, mut on) = epochs().await;
+    let epoch = on.first().await;
+    let other = Lease::new(on.holder, on.clock.clone());
+    let progress = Progress::new(&other, &[RAIL.to_owned()]).expect("a rail");
+    let (mut lease, client) = (on.lease.clone(), on.client.clone());
+    let asked = tokio::select! {
+        biased;
+        renewed = lease.renew_while(&client, &epoch, &progress) => format!("{renewed:?}"),
+        _ = on.coming.recv() => "a request was sent".to_owned(),
+    };
+    assert_eq!(asked, "Err(NoProgress)");
+    assert!(!on.lease.holds(&epoch), "and the epoch ends");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocked_output_does_not_stop_a_drop_or_a_check() {
+    let (_pki, _server, mut on) = epochs().await;
+    for timer in [false, true] {
+        let epoch = on.first().await;
+        let renewal = Renewal::Taken {
+            token: epoch.token(),
+            new: true,
+        };
+        let (lease, mut pass, client) = (on.lease.clone(), on.lease.clone(), on.client.clone());
+        if timer {
+            lease.say(&renewal, |_line| ());
+            for _ in 0..2 {
+                on.clock.advance(Duration::from_secs(25));
+                on.passed(pass.renew_epoch(&client, &epoch))
+                    .await
+                    .expect("renewed");
+            }
+        }
+        let (writing, written) = std::sync::mpsc::channel();
+        let (unblock, blocked) = std::sync::mpsc::channel::<()>();
+        let out = move |line| {
+            writing.send(line).expect("the test waits for the line");
+            let _ended = blocked.recv();
+        };
+        let output = std::thread::spawn(move || {
+            if timer {
+                lease.say_held(out);
+            } else {
+                lease.say(&renewal, out);
+            }
+        });
+        assert_eq!(written.recv(), Ok("lease held"));
+        let blocked_now = format!("{pass:?}");
+        if blocked_now.contains("LeaseState {") {
+            let held = pass.holds(&epoch);
+            pass.drop_lease();
+            if !held || pass.holds(&epoch) || blocked_now.contains("LeaseLines {") {
+                on.wrong.push(format!(
+                    "timer {timer}: held before the drop: {held}; {blocked_now}; after: {pass:?}"
+                ));
+            }
+        } else {
+            on.wrong.push(format!(
+                "timer {timer}: the lease's lock is held while its line is written"
+            ));
+        }
+        drop(unblock);
+        output.join().expect("the line is written");
+    }
+    assert!(on.wrong.is_empty(), "{}", on.wrong.join("\n"));
+}
+
+#[tokio::test]
+async fn second_service_is_fenced() {
+    let pki = Pki::new();
+    let server = Server::start(&pki).await;
+    let client = pki.client_of(server.custody_port);
+    let mut first = Lease::new(Holder::random(), SystemClock::new());
+    let mut second = Lease::new(Holder::random(), SystemClock::new());
+    let Renewal::Taken { token: taken, .. } = first.renew(&client).await else {
+        panic!("the first service takes the free lease");
+    };
+    assert_eq!(second.renew(&client).await, Renewal::Standby);
+    assert_eq!(second.holding(), None);
+    let mut renewals = 0;
+    let takeover = loop {
+        if let Renewal::Taken { token, .. } = second.renew(&client).await {
+            break token;
+        }
+        renewals += 1;
+        assert!(renewals < 90, "the second never took over");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    assert_ne!(takeover, taken, "a takeover gives a new token");
+    assert_eq!(
+        first.holding(),
+        None,
+        "the first, woken, holds nothing past its deadline"
+    );
+    assert_eq!(first.renew(&client).await, Renewal::Standby);
+    assert_eq!(first.holding(), None);
+}
+
+#[tokio::test]
+async fn the_gate_passes_only_a_record_inside_the_verified_run() {
+    let pki = Pki::new();
+    let server = Server::start(&pki).await;
+    let client = pki.client_of(server.custody_port);
+    let mut gate = Gate::new();
+    let run = poll("a verified run", Duration::from_secs(30), || async {
+        client.verified_run(LEASE).await.ok()
+    })
+    .await;
+    let early = Gate::learned(
+        Position {
+            generation: run.generation,
+            seq: 1,
+        },
+        gate.noted(),
+    );
+    assert_eq!(
+        gate.check(&client, &early, LEASE).await.expect("a check"),
+        Verdict::NewGeneration,
+        "the first check notes the generation and ends the pass"
+    );
+    assert_eq!(gate.noted(), Some(run.generation));
+    assert_eq!(
+        gate.check(&client, &early, LEASE).await.expect("a check"),
+        Verdict::Outside,
+        "a position learned before the generation was noted never passes"
+    );
+    let at = Gate::learned(
+        Position {
+            generation: run.generation,
+            seq: run.seq,
+        },
+        gate.noted(),
+    );
+    assert_eq!(
+        gate.check(&client, &at, LEASE).await.expect("a check"),
+        Verdict::Inside
+    );
+    let past = Gate::learned(
+        Position {
+            generation: run.generation,
+            seq: u64::MAX,
+        },
+        gate.noted(),
+    );
+    assert_eq!(
+        gate.check(&client, &past, LEASE).await.expect("a check"),
+        Verdict::Outside
+    );
+    let other = Gate::learned(
+        Position {
+            generation: run.generation,
+            seq: 1,
+        },
+        Some(Generation(run.generation.0 ^ 1)),
+    );
+    assert_eq!(
+        gate.check(&client, &other, LEASE).await.expect("a check"),
+        Verdict::Outside,
+        "a position tagged with another generation never passes"
+    );
+}
+
+#[tokio::test]
+async fn a_redirect_to_plain_http_is_not_followed() {
+    let pki = Pki::new();
+    for status in [307, 308] {
+        let redirector = Redirector::start(&pki, status).await;
+        let client = pki.client_of(redirector.port);
+        let answer = client.lease(Holder::random(), LEASE).await;
+        assert!(
+            matches!(
+                &answer,
+                Err(fbx_custody_service::CallError::Answer { status: got, code: None, .. }) if *got == status
+            ),
+            "a {status} is an answer, not a hop: {answer:?}"
+        );
+        assert_eq!(
+            redirector.plain_connections(),
+            0,
+            "the plain listener behind a {status} is never reached"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_failed_renewal_drops_the_lease() {
+    let pki = Pki::new();
+    let server = Server::start(&pki).await;
+    let client = pki.client_of(server.custody_port);
+    let mut lease = Lease::new(Holder::random(), SystemClock::new());
+    poll("the journal", Duration::from_secs(30), || async {
+        client.journal(LEASE).await.ok()
+    })
+    .await;
+    let Renewal::Taken { .. } = lease.renew(&client).await else {
+        panic!("the free lease is taken");
+    };
+    assert!(lease.holding().is_some());
+    let nowhere = pki.client_of(1);
+    let renewal = lease.renew(&nowhere).await;
+    assert!(
+        matches!(
+            renewal,
+            Renewal::Failed(fbx_custody_service::CallError::Unreachable(_))
+        ),
+        "{renewal:?}"
+    );
+    assert_eq!(
+        lease.holding(),
+        None,
+        "a renewal with no answer leaves nothing held, long before the deadline"
+    );
+}
+
+#[tokio::test]
+async fn a_rails_journal_answer_parses_and_another_rail_is_refused() {
+    let pki = Pki::new();
+    let plain = Server::start(&pki).await;
+    let journal = journal_of(&pki, &plain).await;
+    assert_eq!(
+        (journal.rails.len(), journal.limits, journal.markets),
+        (0, None, None),
+        "a journal launched with no terms has no rails, limits or markets"
+    );
+    drop(plain);
+    let server = Server::start_with_rails(&pki, &[REGTEST]).await;
+    let journal = journal_of(&pki, &server).await;
+    assert!(
+        !journal.mainnet,
+        "a journal FBX_LAUNCH_TERMS launches is a test journal"
+    );
+    assert_eq!(
+        journal.rails,
+        [JournalRail {
+            rail: "BTC/bitcoin-regtest".to_owned(),
+            minimum: "10000".to_owned(),
+            token: None,
+        }]
+    );
+    assert_eq!(
+        (journal.limits, journal.markets),
+        (Some(certification_limits()), Some(certification_markets())),
+        "terms with no limits launch with certification's, and the answer gives them"
+    );
+    for rails in [
+        "BTC/bitcoin-testnet4",
+        "BTC/bitcoin-regtest,BTC/bitcoin-testnet4",
+    ] {
+        let mut service = Service::new(&pki, server.custody_port);
+        service.set("FBX_CUSTODY_JOURNAL", &journal.launch);
+        service.set("FBX_CUSTODY_RAILS", rails);
+        let (exit, stderr) = Service::run_for(&service.settings, Duration::from_secs(30)).await;
+        assert_eq!(
+            (exit, stderr.trim_end()),
+            (
+                Some(2),
+                "fbx-custody-service: FBX_CUSTODY_RAILS: \"BTC/bitcoin-testnet4\" is not one of the journal's rails"
+            ),
+            "FBX_CUSTODY_RAILS={rails} against a regtest-rail journal"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_matching_launch_hash_reaches_the_lease_loop() {
+    let pki = Pki::new();
+    let server = Server::start_with_rails(&pki, &[REGTEST]).await;
+    let launch = journal_of(&pki, &server).await.launch;
+    let chain = chain::Chain::bare();
+    let mut service = Service::new(&pki, server.custody_port);
+    service.set("FBX_CUSTODY_JOURNAL", &launch);
+    service.node(&chain);
+    let mut running = Service::spawn(&service.settings);
+    let said = running.until("lease held", Duration::from_mins(1)).await;
+    assert_eq!(
+        said,
+        ["lease held"],
+        "the journal's own launch hash and one of its rails reach the lease loop, which takes the free lease"
+    );
+}
+
+#[tokio::test]
+async fn a_lost_exchange_makes_the_binary_say_lease_lost() {
+    let pki = Pki::new();
+    let mut server = Server::start_with_rails(&pki, &[REGTEST]).await;
+    let launch = journal_of(&pki, &server).await.launch;
+    let chain = chain::Chain::bare();
+    let mut service = Service::new(&pki, server.custody_port);
+    service.set("FBX_CUSTODY_JOURNAL", &launch);
+    service.node(&chain);
+    let mut running = Service::spawn(&service.settings);
+    assert_eq!(
+        running.until("lease held", Duration::from_mins(1)).await,
+        ["lease held"]
+    );
+    server.child.kill().await.expect("the exchange stops");
+    let said = running.until("lease lost", TICK.saturating_mul(3)).await;
+    assert_eq!(
+        said,
+        ["lease lost"],
+        "the first renewal that reaches no exchange drops the lease"
+    );
+    let after = running.during(TICK.saturating_mul(3)).await;
+    assert!(
+        !after.iter().any(|line| line == "lease held"),
+        "with no exchange the binary never says it holds the lease again: {after:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_journal_answer_without_both_limits_and_markets_is_refused() {
+    let pki = Pki::new();
+    let single = serde_json::json!({"BTC": {"ceiling": "2100000000000000", "day": "5000000", "exchange_day": null, "net": null}});
+    let limits = old_test_limits();
+    let markets = serde_json::json!({"BTC-USDT": {"max_lots": 10_000, "max_open": 200, "max_price": 10_000_000_000_u64, "max_value": "1000000000000", "min_price": 1}});
+    let null = serde_json::Value::Null;
+    let answer = |limits: Option<&serde_json::Value>, markets: Option<&serde_json::Value>| {
+        let mut body = serde_json::json!({
+            "launch": "ab".repeat(32),
+            "mainnet": false,
+            "rails": [{"minimum": "10000", "rail": "BTC/bitcoin-regtest", "token": null}],
+        });
+        if let Some(limits) = limits {
+            body["limits"] = limits.clone();
+        }
+        if let Some(markets) = markets {
+            body["markets"] = markets.clone();
+        }
+        body.to_string()
+    };
+    for (limits, markets, why) in [
+        (Some(&null), Some(&null), "both null"),
+        (Some(&limits), Some(&markets), "both given"),
+    ] {
+        let server = Answerer::start(&pki, answer(limits, markets)).await;
+        let journal = pki.client_of(server.port).journal(LEASE).await;
+        assert!(journal.is_ok(), "{why} decodes: {journal:?}");
+    }
+    let refused = [
+        (None, Some(&null), "limits missing"),
+        (Some(&null), None, "markets missing"),
+        (None, None, "both missing"),
+        (Some(&limits), Some(&null), "only limits given"),
+        (Some(&null), Some(&markets), "only markets given"),
+        (None, Some(&markets), "limits missing, markets given"),
+        (Some(&limits), None, "limits given, markets missing"),
+        (Some(&single), Some(&markets), "one asset given"),
+    ];
+    let mut runs = Vec::new();
+    for (limits, markets, why) in refused {
+        let server = Answerer::start(&pki, answer(limits, markets)).await;
+        let journal = pki.client_of(server.port).journal(LEASE).await;
+        assert!(
+            matches!(journal, Err(fbx_custody_service::CallError::Decode(_))),
+            "{why}: the answer does not decode: {journal:?}"
+        );
+        let service = Service::new(&pki, server.port);
+        runs.push(tokio::spawn(async move {
+            let Service {
+                dir: _dir,
+                settings,
+            } = service;
+            let (exit, stderr) = Service::run_for(&settings, Duration::from_secs(30)).await;
+            (why, exit, stderr)
+        }));
+    }
+    for run in runs {
+        let (why, exit, stderr) = run.await.expect("a run");
+        assert_eq!(exit, Some(2), "{why}: the refusal exits 2: {stderr}");
+        assert!(
+            stderr.starts_with(
+                "fbx-custody-service: FBX_CUSTODY_JOURNAL: the answer does not decode: "
+            ),
+            "{why}: the refusal names the journal answer that does not decode: {stderr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_pilot_flag_is_refused_on_a_mainnet_journal() {
+    let pki = Pki::new();
+    let body = serde_json::json!({
+        "launch": "ab".repeat(32),
+        "mainnet": true,
+        "rails": [{"minimum": "10000", "rail": "BTC/bitcoin", "token": null}],
+        "limits": null,
+        "markets": null,
+    });
+    let exchange = Answerer::start(&pki, body.to_string()).await;
+    let node = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let node_port = node.local_addr().expect("an address").port();
+    let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = std::sync::Arc::clone(&connections);
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((stream, _)) = node.accept().await {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            open.push(stream);
+        }
+    });
+    let mut service = Service::new(&pki, exchange.port);
+    let passphrase = owner_file(
+        service.dir.path(),
+        "passphrase",
+        "the operator's passphrase\n",
+    );
+    service.set("FBX_CUSTODY_RAILS", "BTC/bitcoin");
+    service.set(
+        "FBX_BITCOIN_RPC_URL",
+        &format!("http://127.0.0.1:{node_port}"),
+    );
+    service.set("FBX_BITCOIN_PILOT", "1");
+    service.set(
+        "FBX_BITCOIN_PASSPHRASE_FILE",
+        &passphrase.display().to_string(),
+    );
+    service.set(
+        "FBX_CUSTODY_EXPLORERS",
+        "https://one.example,https://two.example",
+    );
+    service.set(
+        "FBX_CUSTODY_PRICES",
+        "https://three.example,https://four.example",
+    );
+    service.set("FBX_CUSTODY_WATCH_BLOCKS", "144");
+    let (exit, stderr) = Service::run_for(&service.settings, Duration::from_secs(30)).await;
+    assert_eq!(exit, Some(2), "{stderr}");
+    assert!(
+        stderr.starts_with("fbx-custody-service: FBX_BITCOIN_PILOT: ")
+            && stderr.contains("mainnet"),
+        "the refusal names the flag and the mainnet journal: {stderr}"
+    );
+    assert_eq!(
+        connections.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the node is never reached"
+    );
+    let requests = exchange.requests();
+    assert!(
+        !requests.is_empty()
+            && requests
+                .iter()
+                .all(|r| r.starts_with("GET /internal/v1/journal")),
+        "the exchange is asked for the journal only, never the lease: {requests:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_odd_exchange_reason_is_withheld() {
+    let pki = Pki::new();
+    let real = "an address another account or the house holds on the network";
+    let edge = format!("a{}", " .:_-9z".repeat(17));
+    assert_eq!(edge.chars().count(), 120);
+    let shown = [real.to_owned(), edge];
+    let hex = format!("bad transaction {}", "02000000000101".repeat(10));
+    let withheld = [
+        hex,
+        "token sk_live_AbC/dEf+GhI=".to_owned(),
+        "a".repeat(121),
+        "refused\nsecret on the next line".to_owned(),
+    ];
+    for (reason, keep) in shown
+        .iter()
+        .map(|r| (r, true))
+        .chain(withheld.iter().map(|r| (r, false)))
+    {
+        let body = serde_json::json!({"code": "refused", "reason": reason}).to_string();
+        let server = Answerer::start_with_status(&pki, "409 Conflict", body).await;
+        let error = pki
+            .client_of(server.port)
+            .lease(Holder::random(), LEASE)
+            .await
+            .expect_err("a 409");
+        let text = error.to_string();
+        let debug = format!("{error:?}");
+        if keep {
+            assert_eq!(
+                text,
+                format!("the exchange answered 409 refused: {reason}"),
+                "a reason in the shape shows"
+            );
+        } else {
+            assert_eq!(
+                text, "the exchange answered 409 refused: reason withheld",
+                "{reason:?} is withheld"
+            );
+            assert!(
+                !debug.contains(reason.as_str()) && !debug.contains("sk_live"),
+                "{reason:?} is not in the debug form either: {debug}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn held_lease_lines_are_never_a_minute_apart() {
+    let pki = Pki::new();
+    let server = Server::start(&pki).await;
+    journal_of(&pki, &server).await;
+    let client = pki.client_of(server.custody_port);
+    let clock = TestClock::default();
+    let mut lease = Lease::new(Holder::random(), clock.clone());
+    let mut said = Vec::new();
+    for step in 0..=36_u64 {
+        let at = clock.now().as_secs();
+        if step % 5 == 0 {
+            let renewal = lease.renew(&client).await;
+            assert!(
+                matches!(renewal, Renewal::Taken { .. }),
+                "held at {at}: {renewal:?}"
+            );
+            lease.say(&renewal, |line| said.push((at, line)));
+        }
+        lease.say_held(|line| said.push((at, line)));
+        clock.advance(TICK);
+    }
+    assert_eq!(
+        said,
+        [
+            (0, "lease held"),
+            (45, "lease held"),
+            (90, "lease held"),
+            (135, "lease held"),
+            (180, "lease held")
+        ],
+        "renewals 25 s apart: the timer says lease held 45 s after the last line, at no other time"
+    );
+    assert!(
+        said.windows(2).all(|w| w[1].0 - w[0].0 <= 60),
+        "two lines are never more than 60 s apart: {said:?}"
+    );
+    let other_clock = TestClock::default();
+    let mut other = Lease::new(Holder::random(), other_clock.clone());
+    let mut other_said = Vec::new();
+    for _ in 0..=24 {
+        let at = other_clock.now().as_secs();
+        let renewal = other.renew(&client).await;
+        assert_eq!(renewal, Renewal::Standby);
+        other.say(&renewal, |line| other_said.push((at, line)));
+        other.say_held(|line| other_said.push((at, line)));
+        other_clock.advance(TICK);
+        assert!(matches!(lease.renew(&client).await, Renewal::Taken { .. }));
+        clock.advance(TICK);
+    }
+    assert_eq!(
+        other_said,
+        [(0, "lease standby")],
+        "standing by is said once, on the change"
+    );
+}
+
+#[tokio::test]
+async fn a_dropped_lease_says_no_held_line() {
+    let pki = Pki::new();
+    let server = Server::start(&pki).await;
+    journal_of(&pki, &server).await;
+    let client = pki.client_of(server.custody_port);
+    let clock = TestClock::default();
+    let mut lease = Lease::new(Holder::random(), clock.clone());
+    let mut said = Vec::new();
+    let renewal = lease.renew(&client).await;
+    assert!(matches!(renewal, Renewal::Taken { .. }), "{renewal:?}");
+    lease.clone().drop_lease();
+    lease.say(&renewal, |line| said.push(line));
+    clock.advance(HELD_LINE_EVERY);
+    lease.say_held(|line| said.push(line));
+    assert_eq!(
+        said,
+        Vec::<&str>::new(),
+        "a lease dropped after its renewal answered says no lease held, from the renewal or the timer"
+    );
+    let renewal = lease.renew(&client).await;
+    assert!(matches!(renewal, Renewal::Taken { .. }), "{renewal:?}");
+    lease.say(&renewal, |line| said.push(line));
+    assert_eq!(said, ["lease held"], "taken again, it is said");
+    clock.advance(LEASE);
+    clock.advance(HELD_LINE_EVERY);
+    lease.say_held(|line| said.push(line));
+    assert_eq!(
+        said,
+        ["lease held"],
+        "a lease past its deadline on the service's clock says no lease held"
+    );
+}
+
+#[tokio::test]
+async fn the_binary_says_lease_held_each_minute() {
+    let pki = Pki::new();
+    let server = Server::start_with_rails(&pki, &[REGTEST]).await;
+    let launch = journal_of(&pki, &server).await.launch;
+    let chain = chain::Chain::bare();
+    let mut service = Service::new(&pki, server.custody_port);
+    service.set("FBX_CUSTODY_JOURNAL", &launch);
+    service.node(&chain);
+    let mut running = Service::spawn(&service.settings);
+    assert_eq!(
+        running.until("lease held", Duration::from_mins(1)).await,
+        ["lease held"]
+    );
+    let first = std::time::Instant::now();
+    let said = running.until("lease held", Duration::from_mins(1)).await;
+    assert_eq!(
+        said,
+        ["lease held"],
+        "the next line is lease held again, within 60 s"
+    );
+    assert!(
+        first.elapsed() >= Duration::from_secs(40),
+        "not before 45 s of its clock: {:?}",
+        first.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn an_https_node_url_is_refused() {
+    let pki = Pki::new();
+    let mut service = Service::new(&pki, 1);
+    service.set("FBX_BITCOIN_RPC_URL", "https://127.0.0.1:18443");
+    let (exit, stderr) = Service::run_for(&service.settings, Duration::from_secs(10)).await;
+    assert_eq!(exit, Some(2), "an https node URL: {stderr}");
+    assert!(
+        stderr.contains("FBX_BITCOIN_RPC_URL: must be an http URL"),
+        "{stderr}"
+    );
+}

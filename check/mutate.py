@@ -60,6 +60,10 @@ for case, before in CASES.items():
     MUTANTS[f"stand-in-{case}"] = only
     MUTANTS[f"ends-at-next-renewal-{case}"] = MUTANTS["ends-at-next-renewal"] + only
 
+MUTANTS["draft"] = []
+MUTANTS["draft-no-back-off"] = [(SUP, "saturating_add(BACK_OFF[step])", "saturating_add(BACK_OFF[step] * 0)")]
+MUTANTS["draft-no-report"] = [(SUP, "            if shown.wait_for(|started| *started > after).await.is_err() {", "            if let Some(after) = after {\n                reach(&self.lease, after).await;\n            }\n            if shown.wait_for(|started| started.is_some()).await.is_err() {")]
+
 for name, old, new in MUTANTS[sys.argv[1]]:
     path = SRC / name
     text = path.read_text()
