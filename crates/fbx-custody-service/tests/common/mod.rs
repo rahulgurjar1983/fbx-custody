@@ -4,7 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use fbx_custody_service::{Exchange, Holder};
@@ -888,6 +888,7 @@ where
 /// the server sends back wait in the proxy until the test releases them.
 pub struct Proxy {
     pub port: u16,
+    target: Arc<AtomicU16>,
     hold: tokio::sync::watch::Sender<bool>,
     held: Arc<AtomicUsize>,
     sent: Arc<AtomicUsize>,
@@ -899,6 +900,8 @@ impl Proxy {
             .await
             .expect("a port");
         let port = listener.local_addr().expect("an address").port();
+        let target = Arc::new(AtomicU16::new(target));
+        let aimed = Arc::clone(&target);
         let (hold, watch) = tokio::sync::watch::channel(false);
         let bytes_held = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&bytes_held);
@@ -906,7 +909,8 @@ impl Proxy {
         let sending = Arc::clone(&bytes_sent);
         tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
-                let Ok(server) = tokio::net::TcpStream::connect(("127.0.0.1", target)).await else {
+                let target = ("127.0.0.1", aimed.load(Ordering::SeqCst));
+                let Ok(server) = tokio::net::TcpStream::connect(target).await else {
                     continue;
                 };
                 let (mut client_read, mut client_write) = client.into_split();
@@ -949,10 +953,16 @@ impl Proxy {
         });
         Self {
             port,
+            target,
             hold,
             held: bytes_held,
             sent: bytes_sent,
         }
+    }
+
+    /// Sends each connection it takes from now on to `target`.
+    pub fn aim(&self, target: u16) {
+        self.target.store(target, Ordering::SeqCst);
     }
 
     /// The bytes clients have sent through the proxy to the server so far.
@@ -1039,7 +1049,7 @@ impl Redirector {
     }
 }
 
-/// A TLS server the client trusts that answers every request with one fixed status and JSON body.
+/// A TLS server the client trusts that answers every request itself, with a status and JSON.
 pub struct Answerer {
     pub port: u16,
     seen: Arc<std::sync::Mutex<Vec<String>>>,
@@ -1051,6 +1061,14 @@ impl Answerer {
     }
 
     pub async fn start_with_status(pki: &Pki, status: &'static str, body: String) -> Self {
+        Self::answering(pki, move |_request| (status, body.clone())).await
+    }
+
+    /// Answers each request with what `answer` gives of its body.
+    pub async fn answering(
+        pki: &Pki,
+        answer: impl Fn(&[u8]) -> (&'static str, String) + Send + Sync + 'static,
+    ) -> Self {
         let (cert, key) = pki.server.der();
         let config = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
@@ -1065,32 +1083,24 @@ impl Answerer {
             .await
             .expect("a port");
         let port = listener.local_addr().expect("an address").port();
-        let body = Arc::new(body);
+        let answer = Arc::new(answer);
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let kept = Arc::clone(&seen);
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let acceptor = acceptor.clone();
-                let body = Arc::clone(&body);
+                let answer = Arc::clone(&answer);
                 let kept = Arc::clone(&kept);
                 tokio::spawn(async move {
                     let Ok(mut tls) = acceptor.accept(stream).await else {
                         return;
                     };
-                    let mut request = Vec::new();
-                    let mut buffer = [0u8; 4096];
-                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
-                        match tls.read(&mut buffer).await {
-                            Ok(0) | Err(_) => return,
-                            Ok(n) => request.extend_from_slice(&buffer[..n]),
-                        }
-                    }
-                    let line = String::from_utf8_lossy(&request)
-                        .split("\r\n")
-                        .next()
-                        .unwrap_or_default()
-                        .to_owned();
+                    let Some(request) = request_of(&mut tls).await else {
+                        return;
+                    };
+                    let line = format!("{} {}", request.method, request.target);
                     kept.lock().expect("the requests").push(line);
+                    let (status, body) = answer(&request.body);
                     let answer = format!(
                         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -1103,10 +1113,44 @@ impl Answerer {
         Self { port, seen }
     }
 
-    /// The request line of every request it answered, in order.
+    /// The method and target of every request it answered, in order.
     pub fn requests(&self) -> Vec<String> {
         self.seen.lock().expect("the requests").clone()
     }
+}
+
+/// Each request for the lease that a [`lender`] saw: when, whose, and whether it gave the lease.
+pub type Asked = Arc<std::sync::Mutex<Vec<(Duration, String, bool)>>>;
+
+/// An exchange with a lease alone, which it keeps by holder as the writer does: for 30 s of `now`
+/// after each grant it gives another holder 409 `held`.
+pub async fn lender(
+    pki: &Pki,
+    now: impl Fn() -> Duration + Send + Sync + 'static,
+) -> (Answerer, Asked) {
+    let asked = Asked::default();
+    let kept = Arc::clone(&asked);
+    let lender = Answerer::answering(pki, move |request| {
+        let request: serde_json::Value = serde_json::from_slice(request).expect("JSON");
+        let holder = request["holder"].as_str().expect("a holder").to_owned();
+        let (mut asked, now) = (kept.lock().expect("the record"), now());
+        let last = asked.iter().rev().find(|(_, _, given)| *given);
+        let given = last.is_none_or(|(at, owner, _)| {
+            *owner == holder || now >= at.saturating_add(Duration::from_secs(30))
+        });
+        let token = asked
+            .iter()
+            .filter(|(_, of, given)| *given && *of != holder);
+        let token = token.count() + 1;
+        asked.push((now, holder, given));
+        if given {
+            let lease = serde_json::json!({ "token": token, "lease_ms": 30_000 });
+            ("200 OK", lease.to_string())
+        } else {
+            ("409 Conflict", r#"{"code":"held"}"#.to_owned())
+        }
+    });
+    (lender.await, asked)
 }
 
 /// A pass-through HTTP proxy in front of the exchange's custody listener (spec 3a-3 section 9). It
