@@ -263,6 +263,7 @@ pub struct Service<C, B> {
     refusals: HashMap<(String, Step), String>,
     writes: HashMap<String, BTreeMap<Write, Refusal>>,
     handed: HashMap<(u64, u32), Option<String>>,
+    cancelled: HashMap<u64, String>,
     stop: Option<Point>,
     reconciled_at: Option<Duration>,
     overran: HashSet<String>,
@@ -304,6 +305,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
             refusals: HashMap::new(),
             writes: HashMap::new(),
             handed: HashMap::new(),
+            cancelled: HashMap::new(),
             stop: None,
             reconciled_at: None,
             overran: HashSet::new(),
@@ -368,6 +370,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
                 refusals: &mut self.refusals,
                 writes: self.writes.entry(rail.id.clone()).or_default(),
                 handed: &mut self.handed,
+                cancelled: &mut self.cancelled,
                 left: BTreeSet::new(),
                 again: BTreeSet::new(),
                 tip: String::new(),
@@ -807,6 +810,8 @@ struct Run<'a, C, B, P> {
     /// The attempts whose bytes the node was handed, each with the tip then if the record of it was
     /// refused.
     handed: &'a mut HashMap<(u64, u32), Option<String>>,
+    /// The tip at which each withdrawal's last cancel was signed: no second one at that tip.
+    cancelled: &'a mut HashMap<u64, String>,
     /// The writes refused in this pass, whose withdrawals it leaves.
     left: BTreeSet<Write>,
     /// Those of them that stood refused before it.
@@ -2439,16 +2444,19 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         if split {
             self.gives_up(withdrawal.id, APART, attempt.attempt);
         }
-        self.act(withdrawal, mine, open.last().copied(), live).await
+        self.act(withdrawal, mine, open.last().copied(), split, live)
+            .await
     }
 
-    /// The after-prepared table for the withdrawal's newest attempt, then giving up or patience. When the newest can confirm no more, for `left`, the newest that is live, as for any
+    /// The after-prepared table for the withdrawal's newest attempt, then a dearer cancel, giving up or
+    /// patience. When the newest can confirm no more, for `left`, the newest that is live, as for any
     /// single one, but with no `sent`: 1c takes that for the newest only.
     async fn act(
         &mut self,
         withdrawal: &Withdrawal,
         mine: &[&(u64, &JournaledAttempt, Signed, Status)],
         left: Option<&(u64, &JournaledAttempt, Signed, Status)>,
+        split: bool,
         live: &mut Vec<Outpoint>,
     ) -> Result<(), End> {
         let Some((_, newest, signed, status)) = mine.last().copied() else {
@@ -2473,6 +2481,9 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         if self.leaves(withdrawal.id) {
             return Ok(());
         }
+        if split && self.outbid(withdrawal.id, attempt, signed).await? {
+            return P::give_up(self, withdrawal, mine, live, APART).await;
+        }
         if attempt.kind != AttemptKind::Cancel
             && self
                 .retries
@@ -2490,6 +2501,22 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
             return Ok(());
         }
         self.patience(withdrawal, mine, acting, live).await
+    }
+
+    /// Whether the waiting cancel `signed`, which the node refused at this tip and before, pays too
+    /// little for what the mempool holds over its coins. Not at the tip at which it was signed.
+    async fn outbid(&mut self, id: u64, attempt: &Attempt, signed: &Signed) -> Result<bool, End> {
+        let retry = self.retries.get(&(id, attempt.attempt));
+        if retry.is_none_or(|r| !r.last_refused)
+            || attempt.newest() != Some(Recorded::Refused)
+            || self.cancelled.get(&id) == Some(&self.tip)
+        {
+            return Ok(false);
+        }
+        match self.rail.backend.cancel_needs(&signed.inputs).await {
+            Ok(needs) => Ok(needs.is_some_and(|needs| needs > signed.fee)),
+            Err(e) => Err(self.node_failed(Step::Withdrawals, &e)),
+        }
     }
 
     /// The page that withdrawal `id` is given up for `why` by cancel `n`.
@@ -2573,7 +2600,7 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
             .map(|(_, _, s, _)| s.clone())
             .collect();
         self.stuck.remove(&key);
-        self.signed_and_journaled(withdrawal.id, &planned, &replaces, live)
+        self.signed_and_journaled(withdrawal.id, &planned, &replaces, None, live)
             .await
     }
 }
@@ -3265,7 +3292,7 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
         live: &mut Vec<Outpoint>,
         why: &str,
     ) -> Result<(), End> {
-        if self.fee_cap.is_none() {
+        let Some(cap) = self.fee_cap else {
             return Err(self.refuse(
                 "fee_cap",
                 format!(
@@ -3273,7 +3300,7 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
                     withdrawal.id
                 ),
             ));
-        }
+        };
         let rail = self.rail;
         let backend = &rail.backend;
         let house = match backend.house().await {
@@ -3318,7 +3345,6 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
                 format!("withdrawal {}: no attempt to give up", withdrawal.id),
             ));
         };
-        self.gives_up(withdrawal.id, why, next);
         self.room("plan_cancel", RPC_BOUND)?;
         let plan = backend.plan_cancel(&terms, next);
         let planned = match tokio::time::timeout(RPC_BOUND, plan).await {
@@ -3336,18 +3362,70 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
             Ok(Err(e)) => return Err(self.node_failed(Step::Withdrawals, &e)),
             Err(_elapsed) => return Err(self.abandoned("plan_cancel", RPC_BOUND)),
         };
-        let replaces: Vec<Signed> = open.iter().map(|(_, _, s, _)| s.clone()).collect();
-        self.signed_and_journaled(withdrawal.id, &planned, &replaces, live)
+        let price = self.cancel_price(withdrawal.id, &planned, &open, cap);
+        let Some((fee, replaces)) = price.await? else {
+            return Ok(());
+        };
+        self.gives_up(withdrawal.id, why, next);
+        self.cancelled.insert(withdrawal.id, self.tip.clone());
+        self.signed_and_journaled(withdrawal.id, &planned, &replaces, Some(fee), live)
             .await
     }
 
-    /// Points 1 (done: `planned`) to 5 of a bump or a cancel replacing `replaces`, then the
-    /// after-prepared table at once.
+    /// The fee of the planned cancel, and the attempts of `open` it replaces: all but a cancel the node
+    /// refused. It is the most of what they ask and what the node's mempool asks (6d). Above the cap
+    /// `cap` there is none: a page says so, and the withdrawal waits.
+    async fn cancel_price(
+        &mut self,
+        id: u64,
+        planned: &Terms,
+        open: &[&(u64, &JournaledAttempt, Signed, Status)],
+        cap: Amount,
+    ) -> Result<Option<(Amount, Vec<Signed>)>, End> {
+        let refused = |a: &JournaledAttempt, s: &Status| {
+            let cancel = a.kind == AttemptKind::Cancel && matches!(s, Status::NotSent);
+            cancel && a.newest() == Some(Recorded::Refused)
+        };
+        let held = open.iter().filter(|(_, a, _, s)| !refused(a, s));
+        let replaces: Vec<Signed> = held.map(|(_, _, s, _)| s.clone()).collect();
+        let backend = &self.rail.backend;
+        let priced = async {
+            let coins = planned.reserved.coins()?;
+            let needs = backend.cancel_needs(coins).await?.unwrap_or(Amount::ZERO);
+            Ok::<_, CustodyError>(needs.max(backend.cancel_reserve(coins.len(), &replaces)?))
+        };
+        let fee = self.bounded("cancel_needs", RPC_BOUND, priced).await?;
+        if fee <= cap {
+            return Ok(Some((fee, replaces)));
+        }
+        let stuck = open.last().filter(|(_, a, _, s)| refused(a, s));
+        let (cause, why) = if let Some((_, a, s, _)) = stuck {
+            let retry = self.retries.get(&(id, a.attempt));
+            let blocks = retry.map_or(0, |r| r.refused);
+            let why = format!(
+                "cancel attempt {} {} paying a fee of {} was refused at {blocks} blocks; the node takes one in its place at {fee}, above the cap {cap}, so none is signed (spec 3a-3, cancel_stuck)",
+                a.attempt, s.txid, s.fee
+            );
+            ("cancel_stuck", why)
+        } else {
+            let n = planned.attempt;
+            let why = format!(
+                "no cancel attempt {n} is signed: it needs a fee of {fee}, above the cap {cap}"
+            );
+            ("cancel_blocked", why)
+        };
+        self.page_at_tip(id, cause, why);
+        Ok(None)
+    }
+
+    /// Points 1 (done: `planned`) to 5 of a bump, or of a cancel paying at least `least`, replacing
+    /// `replaces`, then the after-prepared table at once.
     async fn signed_and_journaled(
         &mut self,
         id: u64,
         planned: &Terms,
         replaces: &[Signed],
+        least: Option<Amount>,
         live: &mut Vec<Outpoint>,
     ) -> Result<(), End> {
         let Some(cap) = self.fee_cap else {
@@ -3359,7 +3437,13 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
         self.stop(Point::Planned)?;
         self.one_view(id, planned).await?;
         self.room("sign", SIGN_LEFT)?;
-        let Some(signed) = self.signed_reserving(id, planned, replaces, cap).await? else {
+        let signed = if let Some(least) = least {
+            let backend = &self.rail.backend;
+            let sign = backend.sign_paying(planned, replaces, least, cap);
+            self.bounded("sign", SIGN_BOUND, sign).await?
+        } else if let Some(bump) = self.signed_reserving(id, planned, replaces, cap).await? {
+            bump
+        } else {
             return Ok(());
         };
         self.fenced()?;

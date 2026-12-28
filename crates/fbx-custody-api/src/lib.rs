@@ -640,6 +640,13 @@ pub trait CustodyWrite: Custody {
     /// `replaces` is one the network cannot pay.
     fn cancel_reserve(&self, coins: usize, replaces: &[Signed]) -> Result<Amount, CustodyError>;
 
+    /// The fee at which the node takes a cancel of `coins` in place of all its mempool holds over them,
+    /// descendants included. `None` when it holds nothing there.
+    fn cancel_needs(
+        &self,
+        coins: &[Outpoint],
+    ) -> impl Future<Output = Result<Option<Amount>, CustodyError>> + Send;
+
     /// The block height at which the transaction `txid` entered the node's mempool, or `None`
     /// when it is not there (spec 3a-4, review round 3, K3).
     fn mempool_height(
@@ -732,6 +739,15 @@ pub trait CustodySign: CustodyWrite {
         &self,
         terms: &Terms,
         replaces: &[Signed],
+        fee_cap: Amount,
+    ) -> impl Future<Output = Result<Signed, CustodyError>> + Send;
+
+    /// [`Self::sign`] for a cancel, at a fee of at least `least`.
+    fn sign_paying(
+        &self,
+        terms: &Terms,
+        replaces: &[Signed],
+        least: Amount,
         fee_cap: Amount,
     ) -> impl Future<Output = Result<Signed, CustodyError>> + Send;
 
