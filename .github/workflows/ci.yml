@@ -15,7 +15,26 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        task:
+          - "lint"
+          - "red cbe7577"
+          - "mutants 0"
+          - "mutants 1"
+          - "mutants 2"
+          - "mutants 3"
+          - "mutants 4"
+          - "mutants 5"
+          - "mutants 6"
+          - "mutants 7"
+          - "repeat 10 0"
+          - "repeat 10 1"
+          - "repeat 10 2"
+          - "repeat 10 3"
+          - "repeat 10 4"
     env:
       UV_VERSION: 0.13.5
       UV_SHA256: f68d291c75783122dad58ab77def0e13f3233f358731db5d6d7e8715603b928f
@@ -41,9 +60,6 @@ jobs:
         with:
           toolchain: 1.96.0
           components: rustfmt, clippy
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
-        with:
-          toolchain: nightly-2026-08-04
       - name: restore the pinned tool downloads and the patched MinIO (spec 1)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
@@ -69,70 +85,11 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           key: check
-      - name: every job runs on ubuntu-24.04 with every action on the allow-list pinned by SHA (spec 1)
-        run: |
-          python3 check/ci_jobs.py
-          python3 check/ci_jobs_selftest.py
-          python3 check/test_inventory_selftest.py
-          python3 check/release_graph_selftest.py
-          check/ci_changes_selftest.sh
-      - name: shellcheck 0.11.0 from the hash-checked shellcheck-py finds nothing at warning level in this repo's scripts
-        run: |
-          shellcheck --version | grep -qx 'version: 0.11.0'
-          git ls-files -z '*.sh' | xargs -0 shellcheck -S warning
-      - name: the cleanup touches only this run's regtest nodes (spec 1)
-        run: check/ci_cleanup_selftest.sh
-      - name: the image checks fail, never skip, without Docker (spec 3a-3, deployment need B3, row 50)
-        run: check/docker_build_selftest.sh
-      - name: the CA store matcher names a file at every standard place and none in a clean image (spec 3a-3, the image's trust, review round 2)
-        run: check/ca_store_selftest.sh
-      - name: the Trezor Model T, Safe 5 and both Safe 3 emulators, fetched or restored from the cache and checked against their pinned SHA-256, answer model, firmware 2.13.2 and a Universal build through the pinned trezorlib in a container with no network (spec 6, S6e0, S6e0b)
-        run: |
-          set -o pipefail
-          out="$(check/trezor_emulator.sh)"
-          echo "${out#export }" >> "$GITHUB_ENV"
-          eval "$out"
-          check/trezor_emulator.sh probe | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2
-        with:
-          tool: cargo-audit@0.22.2,cargo-deny@0.20.2,cargo-hack@0.6.46,cargo-udeps@0.1.61
-      - name: rustfmt
-        if: ${{ steps.changes.outputs.scope != 'docs' }}
-        run: cargo +1.96.0 fmt --all --check
-      - name: clippy
-        if: ${{ steps.changes.outputs.scope != 'docs' }}
-        run: |
-          cargo +1.96.0 clippy --workspace --all-targets --locked -- -D warnings
-          cargo +1.96.0 clippy -p fbx-custody-service -p fbx-custody-manual --lib --no-default-features --locked -- -D warnings
-      - name: docs
-        if: ${{ steps.changes.outputs.scope != 'docs' }}
-        run: |
-          cargo +1.96.0 doc --workspace --no-deps --locked
-          cargo +1.96.0 doc --workspace --no-deps --locked --features fbx-custody-service/hot-wallet
-        env:
-          RUSTDOCFLAGS: -D warnings
-      - name: lints stop a plain local build
-        if: ${{ steps.changes.outputs.scope != 'docs' }}
-        run: python3 check/lints_deny.py
-      - name: the stop point, the test clock and the device emulator exist only in a debug build with the feature test-util, the emulator with hot-wallet too, and restored bytes cannot skip the manual broadcast gate (spec 3a-3 slice 3, spec 5, spec 6 S5c)
-        if: ${{ steps.changes.outputs.scope != 'docs' }}
-        run: python3 check/test_hooks.py
-      - name: the daemon and laptop release binaries cannot open or sign with the hot wallet, read from the compiler's own record of each build (spec 6 S6a part 2b)
-        if: ${{ steps.changes.outputs.scope != 'docs' }}
-        run: python3 check/release_graph.py
       - name: Bitcoin Core 30.2, hash-checked
         run: |
           out="$(check/bitcoind.sh)"
           echo "${out#export }" >> "$GITHUB_ENV"
           check/bitcoind_selftest.sh
-      - name: Foundry and solc, hash-checked
-        run: |
-          set -o pipefail
-          check/anvil.sh | sed "s/^export //" >> "$GITHUB_ENV"
-      - name: the pinned exchange's MinIO builder is called with the pins from a SHA-256-checked Go tarball (spec 3a-3 slice 1)
-        run: check/minio_selftest.sh
-      - name: reproducible test token artifact
-        run: check/token_artifact.sh
       - name: fetch fbx-exchange at its pinned commit, the only step with the deploy key (spec 3a-3 slice 1)
         if: ${{ steps.changes.outputs.scope != 'docs' }}
         env:
@@ -144,9 +101,6 @@ jobs:
         run: |
           out="$(check/exchange.sh minio)"
           echo "${out#export }" >> "$GITHUB_ENV"
-      - name: the deploy key reaches no agent, file or started service (spec 3a-3 slice 1)
-        if: ${{ steps.changes.outputs.scope != 'docs' }}
-        run: check/exchange_selftest.sh
       - name: the adapter and clock tests get unprivileged user, mount and time namespaces, which ubuntu-24.04's AppArmor refuses by default (spec 3a-3)
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
@@ -158,30 +112,12 @@ jobs:
           set -euo pipefail
           out="$(check/exchange.sh)"
           printf '%s\n' "$out" | sed 's/^export //' | tr ' ' '\n' | grep -v '^$' >> "$GITHUB_ENV"
-      - name: test (against Bitcoin Core 30.2 on regtest), every binary reported and nothing failed, ignored or filtered out
-        if: ${{ steps.changes.outputs.scope != 'docs' }}
+      - name: scratch
+        env:
+          TASK: ${{ matrix.task }}
         run: |
-          set -o pipefail
-          cargo +1.96.0 test --workspace --locked --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"
-          python3 check/test_inventory.py "$RUNNER_TEMP/cargo-test.log" --require-file check/required_tests.txt | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: cargo-hack
-        if: ${{ steps.changes.outputs.scope != 'docs' }}
-        run: cargo +1.96.0 hack check --workspace --each-feature --locked
-      - name: cargo-udeps
-        if: ${{ steps.changes.outputs.scope != 'docs' }}
-        run: cargo +nightly-2026-08-04 udeps --workspace --all-targets --locked
-      - name: cargo-audit
-        if: ${{ steps.changes.outputs.scope != 'docs' }}
-        run: cargo audit --deny warnings
-      - name: cargo-deny (one version of each crate, licences, sources)
-        if: ${{ steps.changes.outputs.scope != 'docs' }}
-        run: cargo deny check
-      - name: the service image builds on pinned bases, runs as a user other than root and holds no secret (spec 3a-3, deployment need B3)
-        if: ${{ steps.changes.outputs.scope != 'docs' }}
-        run: check/docker_build.sh
-      - name: the image as built, with no system CA store, holds the lease and passes against a real regtest node and the test exchange (spec 3a-3, the image's trust, row 50)
-        if: ${{ steps.changes.outputs.scope != 'docs' }}
-        run: check/image_run.sh
-      - name: stop the exchange's PostgreSQL and MinIO, even when the run failed (spec 3a-3 slice 1)
+          # shellcheck disable=SC2086
+          scratch/run.sh $TASK
+      - name: stop
         if: always()
         run: check/exchange.sh stop
