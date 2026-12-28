@@ -86,6 +86,18 @@ struct Retry {
     last_refused: bool,
 }
 
+/// One withdrawal write the exchange refused: its step, the withdrawal, the call and the reason.
+type Write = (Step, u64, &'static str, String);
+
+/// What the service remembers of a refused [`Write`], in memory only.
+#[derive(Debug, Default)]
+struct Refusal {
+    /// The tip it last paged at.
+    paged: Option<String>,
+    /// Whether the last run of its step that got so far was refused it.
+    stands: bool,
+}
+
 /// A page: one line on standard error for a person (spec 3a-3 section 3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Page {
@@ -155,7 +167,8 @@ pub enum Point {
 /// How a rail's pass ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum End {
-    /// No step ended it early. A step refused twice the same way paged ([`Report::standing`]).
+    /// No step ended it early. A step or a withdrawal's write may have been refused: one refused
+    /// twice the same way is in [`Report::standing`].
     Clean,
     /// No lease was held, or the token changed: no fenced call was made from then on.
     NotHolding,
@@ -197,7 +210,8 @@ pub struct Report {
     pub pages: Vec<Page>,
     /// The deposits it sent as `pending`, own change left out.
     pub pending: Vec<Pending>,
-    /// The steps refused for the same reason as in their run before, which each paged, with it.
+    /// The steps refused for the same reason as in their run before, with it; and each write
+    /// refused so, with its withdrawal and reason, under its step in the order of their ids.
     pub standing: BTreeMap<Step, String>,
     /// The worst the verified-run gate answered in the pass: `None` when it was not asked.
     pub backup: Option<Verdict>,
@@ -243,6 +257,7 @@ pub struct Service<C, B> {
     retries: HashMap<(u64, u32), Retry>,
     stuck: HashMap<(u64, u32), u64>,
     refusals: HashMap<(String, Step), String>,
+    writes: HashMap<String, BTreeMap<Write, Refusal>>,
     stop: Option<Point>,
     reconciled_at: Option<Duration>,
     overran: HashSet<String>,
@@ -282,6 +297,7 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
             retries: HashMap::new(),
             stuck: HashMap::new(),
             refusals: HashMap::new(),
+            writes: HashMap::new(),
             stop: None,
             reconciled_at: None,
             overran: HashSet::new(),
@@ -344,6 +360,10 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
                 retries: &mut self.retries,
                 stuck: &mut self.stuck,
                 refusals: &mut self.refusals,
+                writes: self.writes.entry(rail.id.clone()).or_default(),
+                left: BTreeSet::new(),
+                again: BTreeSet::new(),
+                tip: String::new(),
                 refused: HashSet::new(),
                 standing: BTreeMap::new(),
                 started,
@@ -772,6 +792,14 @@ struct Run<'a, C, B, P> {
     retries: &'a mut HashMap<(u64, u32), Retry>,
     stuck: &'a mut HashMap<(u64, u32), u64>,
     refusals: &'a mut HashMap<(String, Step), String>,
+    /// The rail's refused writes, until `watch` has their withdrawal no more.
+    writes: &'a mut BTreeMap<Write, Refusal>,
+    /// The writes refused in this pass, whose withdrawals it leaves.
+    left: BTreeSet<Write>,
+    /// Those of them that stood refused before it.
+    again: BTreeSet<Write>,
+    /// The tip the step in hand reads from.
+    tip: String,
     refused: HashSet<Step>,
     standing: BTreeMap<Step, String>,
     started: Duration,
@@ -953,6 +981,13 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
             Ok(()) => End::Clean,
             Err(end) => end,
         };
+        for (step, id, write, reason) in &self.again {
+            let why = format!("withdrawal {id}: {write}: {reason}");
+            self.standing
+                .entry(*step)
+                .and_modify(|all| *all = format!("{all}; {why}"))
+                .or_insert(why);
+        }
         Report {
             rail: self.rail.id.clone(),
             started: self.started,
@@ -1023,6 +1058,50 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         let detail = format!("{step:?}: {error}");
         self.page(cause, detail.clone());
         End::Failed { step, detail }
+    }
+
+    /// A 409 `refused` on `write` of withdrawal `id` changed nothing there. This pass leaves the
+    /// withdrawal, writes nothing else to get past it and goes on; the next reads `watch` afresh
+    /// and decides. It pages when the refusal is new, then once at each new tip. Any other error
+    /// ends the pass: after no answer the write may be in the journal, and after 409 `lease`
+    /// another holder may be writing.
+    fn write_refused(
+        &mut self,
+        step: Step,
+        id: u64,
+        write: &'static str,
+        error: &CallError,
+    ) -> Result<(), End> {
+        if !error.is(409, "refused") {
+            return Err(self.exchange_failed(step, error));
+        }
+        let reason = error.why().unwrap_or("refused").to_owned();
+        let refused = (step, id, write, reason);
+        let kept = self.writes.entry(refused.clone()).or_default();
+        if std::mem::replace(&mut kept.stands, true) {
+            self.again.insert(refused.clone());
+        }
+        let paged = kept.paged.replace(self.tip.clone());
+        if paged.as_ref() != Some(&self.tip) {
+            self.page(
+                "refused",
+                format!("withdrawal {id}: {write}: {error}; it waits for the next pass"),
+            );
+        }
+        self.left.insert(refused);
+        Ok(())
+    }
+
+    /// Whether a refused write made this pass leave withdrawal `id`.
+    fn leaves(&self, id: u64) -> bool {
+        self.left.iter().any(|(_, left, _, _)| *left == id)
+    }
+
+    /// `step` ran to its end: a write it was not refused stands refused no more.
+    fn writes_settled(&mut self, step: Step) {
+        for (write, kept) in self.writes.iter_mut().filter(|(w, _)| w.0 == step) {
+            kept.stands = self.left.contains(write);
+        }
     }
 
     fn node_failed(&mut self, step: Step, error: &CustodyError) -> End {
@@ -1106,15 +1185,19 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
             .iter()
             .flat_map(|w| w.attempts.iter().map(|a| a.txid.clone()))
             .collect();
+        self.writes
+            .retain(|(_, id, _, _), _| watch.withdrawals.iter().any(|w| w.id == *id));
         self.removals(&watch.dispositions).await?;
         self.settled(Step::Removals);
         self.reversals(&watch).await?;
+        self.writes_settled(Step::Removals);
         self.addresses().await?;
         self.settled(Step::Addresses);
         self.deposits(cursor).await?;
         self.settled(Step::Deposits);
         self.withdrawals(&listed).await?;
         self.paid_twice(&watch).await?;
+        self.writes_settled(Step::Withdrawals);
         self.pending().await
     }
 
@@ -1393,6 +1476,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
             Ok(tip) => tip,
             Err(e) => return Err(self.node_failed(Step::Withdrawals, &e)),
         };
+        self.tip.clone_from(&pinned.block.hash);
         let mut journaled = Vec::new();
         for withdrawal in listed {
             for attempt in &withdrawal.attempts {
@@ -2218,6 +2302,9 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         let sending = withdrawal.state == WithdrawalState::Sending;
         self.settle(withdrawal.id, attempt, signed, status.clone(), sending)
             .await?;
+        if self.leaves(withdrawal.id) {
+            return Ok(());
+        }
         if attempt.kind != AttemptKind::Cancel
             && self
                 .retries
@@ -2376,7 +2463,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
             .await
         {
             Ok(_) => Ok(()),
-            Err(e) => Err(self.exchange_failed(Step::Withdrawals, &e)),
+            Err(e) => self.write_refused(Step::Withdrawals, id, "failed", &e),
         }
     }
 
@@ -2563,20 +2650,22 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
                 }
             }
             let after = backend.tip().await?;
-            Ok::<_, CustodyError>((before == after, gone, revived))
+            Ok::<_, CustodyError>((before == after, after, gone, revived))
         };
-        let (still, gone, revived) = match reads.await {
+        let (still, tip, gone, revived) = match reads.await {
             Ok(read) => read,
             Err(e) => return Err(self.node_failed(Step::Removals, &e)),
         };
         if !still {
             return Err(End::TipMoved(Step::Removals));
         }
+        self.tip = tip.block.hash;
         self.reverse(&outcomes, &gone, revived).await
     }
 
     /// The writes of [`Self::reversals`]: every paid-twice reversal, then every reopening, then
-    /// every failure reversal; each pages.
+    /// every failure reversal; each pages. After a refused one its withdrawal gets no other, and
+    /// no paid-twice record, in this pass.
     async fn reverse(
         &mut self,
         outcomes: &[(u64, &crate::Outcome)],
@@ -2612,13 +2701,23 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
                 .map(|(id, occurrence)| (id, Reversal::Failure { occurrence }, None)),
         );
         for (id, reversal, block) in all {
+            if self.leaves(id) {
+                continue;
+            }
             let fenced = self.fenced()?;
             if let Err(e) = self
                 .exchange
                 .reversed(fenced, id, reversal, self.lease.bound())
                 .await
             {
-                return Err(self.exchange_failed(Step::Removals, &e));
+                let write = match reversal {
+                    Reversal::PaidTwice { .. } => "paid_twice_reversed",
+                    Reversal::Reopened { .. } => "reopened",
+                    Reversal::Failure { .. } => "failure_reversed",
+                };
+                self.write_refused(Step::Removals, id, write, &e)?;
+                self.reversed.insert(id);
+                continue;
             }
             self.reversed.insert(id);
             self.page(
@@ -2634,9 +2733,9 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
 
     /// Paid twice (6d): for each withdrawal of `watch` with a live completion, every other send or
     /// bump that is `Final` and has no live paid-twice record is journaled `paid_twice`, with
-    /// the amount its own bytes pay, and pages. A withdrawal reversed in this pass waits for the
-    /// next, which reads `watch` again. An unknown state is never written (plan 1zo, "The rule",
-    /// 3).
+    /// the amount its own bytes pay, and pages. A withdrawal reversed in this pass, or whose
+    /// reversal was refused, waits for the next, which reads `watch` again. An unknown state is
+    /// never written (plan 1zo, "The rule", 3).
     async fn paid_twice(&mut self, watch: &Watch) -> Result<(), End> {
         for watched in &watch.withdrawals {
             if matches!(watched.state, WithdrawalState::Unknown(_)) {
@@ -2677,6 +2776,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
                 }
             }
             self.unmoved(&pinned).await?;
+            self.tip = pinned.block.hash;
             for (attempt, signed, block, network_fee) in twice {
                 let amount = match self.rail.backend.payment(&signed) {
                     Ok((_, amount)) => amount,
@@ -2694,7 +2794,8 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
                     .paid_twice(fenced, watched.id, &landing, amount, self.lease.bound())
                     .await
                 {
-                    return Err(self.exchange_failed(Step::Withdrawals, &e));
+                    self.write_refused(Step::Withdrawals, watched.id, "paid_twice", &e)?;
+                    break;
                 }
                 self.page(
                     "paid_twice",
@@ -3093,7 +3194,8 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
     }
 
     /// Point 5, `prepared` for attempt `attempt`, then the after-prepared table for the journal's
-    /// attempt at once. Its coins join `live` before any other withdrawal is planned.
+    /// attempt at once. Its coins join `live` before any other withdrawal is planned. After a
+    /// refusal the signed bytes are dropped, never broadcast, and their coins join `live` too.
     async fn journal(
         &mut self,
         id: u64,
@@ -3115,7 +3217,10 @@ impl<C: Clock, B: CustodySign + Sync> Run<'_, C, B, Hot> {
             .await
         {
             Ok(prepared) => prepared,
-            Err(e) => return Err(self.exchange_failed(Step::Withdrawals, &e)),
+            Err(e) => {
+                live.extend(signed.inputs.iter().cloned());
+                return self.write_refused(Step::Withdrawals, id, "prepared", &e);
+            }
         };
         self.prepared.insert((id, signed.attempt), prepared);
         self.stop(Point::Prepared)?;
@@ -3174,7 +3279,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
                 if attempt.newest() != Some(Recorded::Broadcast) {
                     self.broadcast(attempt).await?;
                 }
-                if sent {
+                if sent && !self.leaves(id) {
                     self.sent(id, attempt, signed).await?;
                 }
                 Ok(())
@@ -3227,7 +3332,8 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
 
     /// Points 6 to 8: the journal's bytes, restored from `attempt`'s row, once their `prepared`
     /// record is inside the verified run; then `watch`, and a `broadcast` record only when the
-    /// result differs from the newest.
+    /// result differs from the newest. A refused repeat of `prepared` broadcasts nothing; a refused
+    /// `broadcast` record still ends the pass, as the bytes are out (spec 6 slice 3b-5b).
     async fn broadcast(&mut self, attempt: &JournaledAttempt) -> Result<Option<Broadcast>, End> {
         let id = attempt.withdrawal();
         let restored = self.restored(attempt)?;
@@ -3248,7 +3354,10 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
                 .await
             {
                 Ok(posted) => posted,
-                Err(e) => return Err(self.exchange_failed(Step::Withdrawals, &e)),
+                Err(e) => {
+                    self.write_refused(Step::Withdrawals, id, "prepared", &e)?;
+                    return Ok(None);
+                }
             };
             let read_back = posted.read_back(self.exchange, &restored);
             self.prepared.insert((id, attempt.attempt), posted);
@@ -3339,7 +3448,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
             .await
         {
             Ok(_) => self.stop(Point::Sent),
-            Err(e) => Err(self.exchange_failed(Step::Withdrawals, &e)),
+            Err(e) => self.write_refused(Step::Withdrawals, id, "sent", &e),
         }
     }
 
@@ -3370,7 +3479,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
             .await
         {
             Ok(_) => self.stop(Point::Completed),
-            Err(e) => Err(self.exchange_failed(Step::Withdrawals, &e)),
+            Err(e) => self.write_refused(Step::Withdrawals, id, "completed", &e),
         }
     }
 }
