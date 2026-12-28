@@ -16,10 +16,12 @@ use fbx_custody_api::{
     Identity, Outpoint, Pending, Reserved, Signed, Status, Terms, Tip,
 };
 
+#[cfg(feature = "hot-wallet")]
+use crate::Renewal;
 use crate::{
     Attempt, CallError, Clock, Dispatch, Disposition, Evidence, Exchange, Fenced, Gate,
-    JournaledAttempt, Landing, Lease, Posted, Proven, Reading, Recorded, Renewal, Restored,
-    Reversal, Sealed, Standing, Verdict, Watch, Watched, Withdrawal, WithdrawalState, dispatch,
+    JournaledAttempt, Landing, Lease, Posted, Proven, Reading, Recorded, Restored, Reversal,
+    Sealed, Standing, Verdict, Watch, Watched, Withdrawal, WithdrawalState, dispatch,
 };
 
 /// Confirmations that make a block final (spec 3, "Finality").
@@ -301,7 +303,8 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
         &self.lease
     }
 
-    /// One renewal of the lease.
+    /// One renewal of the lease. A build without `hot-wallet` renews an epoch, not through this.
+    #[cfg(feature = "hot-wallet")]
     pub async fn renew(&mut self) -> Renewal {
         self.lease.renew(&self.exchange).await
     }
