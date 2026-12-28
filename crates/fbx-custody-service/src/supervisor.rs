@@ -74,6 +74,8 @@ pub enum State {
 pub struct Ended {
     /// Why it did.
     pub why: Why,
+    /// What had ended the epoch by itself, if `why` is that the monitor was late.
+    pub also: Option<NotHeld>,
     /// Where the run stood just after, with the checks it missed; `None` if the thread died.
     pub stood: Option<Snapshot>,
 }
@@ -192,6 +194,7 @@ impl<C: Clock + Clone + 'static> Supervisor<C> {
             runtime: Some(runtime.map_err(|e| refused(e.to_string()))?),
             ended: Ended {
                 why: Why::Died,
+                also: None,
                 stood: None,
             },
         };
@@ -269,7 +272,11 @@ impl<C: Clock + Clone> Run<C> {
         });
         self.end();
         let stood = Some(self.progress.snapshot());
-        self.ended = Ended { why, stood };
+        self.ended = Ended {
+            why,
+            also: None,
+            stood,
+        };
     }
 
     /// One run after another, each once a pass is reported that started after the last end and the
@@ -304,6 +311,7 @@ impl<C: Clock + Clone> Run<C> {
             let since = self.lease.now().saturating_add(pause);
             let last = Ended {
                 why,
+                also: None,
                 stood: Some(stood),
             };
             self.told.send_modify(|told| {
