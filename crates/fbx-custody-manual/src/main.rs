@@ -13,6 +13,10 @@ use fbx_custody_service::{EXIT_REFUSED, Exchange, Listener};
 /// The exit code of a session that lost its lease or met a new generation: start it again.
 const EXIT_ENDED: u8 = 3;
 
+/// The exit code of a session that handed the node nothing and recorded a payment the network had
+/// already: its text says to whom, and what comes next.
+const EXIT_RECORDED: u8 = 4;
+
 #[tokio::main]
 async fn main() -> ExitCode {
     if let Err(refused) = fbx_custody_service::no_core_dumps() {
@@ -175,7 +179,8 @@ fn end(ended: &Ended) -> ExitCode {
     eprintln!("fbx-custody-manual: {ended}");
     match ended {
         Ended::Refused(_) => ExitCode::from(EXIT_REFUSED),
-        Ended::Broadcast { .. } | Ended::Recorded(_) => ExitCode::SUCCESS,
+        Ended::Broadcast { .. } => ExitCode::SUCCESS,
+        Ended::Recorded(_) => ExitCode::from(EXIT_RECORDED),
         Ended::LeaseLost(_) | Ended::NewGeneration => ExitCode::from(EXIT_ENDED),
     }
 }

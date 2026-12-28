@@ -2330,7 +2330,7 @@ impl Stop {
 }
 
 const ONCE_ACTIVE: &str = "; it can go out once that wallet is active";
-const REMOVED: &str = "; only a cancel closes this withdrawal unpaid, and nothing makes that cancel yet: until then all the coins its attempt spends stay locked, not only its amount; adding the wallet again makes it payable once the wallet is active";
+const REMOVED: &str = "; only a cancel closes this withdrawal unpaid, and nothing makes that cancel yet: until then all the coins its attempt spends stay locked, not only its amount; adding the wallet again makes it payable once the wallet is active; never add a lost or stolen wallet again";
 
 impl RailState {
     /// What stops a first broadcast that pays `to`: any pause, and a destination that is not an

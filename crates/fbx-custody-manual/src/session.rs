@@ -172,8 +172,8 @@ pub enum Ended {
         /// Its transaction id.
         txid: String,
     },
-    /// The node had the attempt's bytes though no first broadcast of it may start now: what the
-    /// exchange takes of it is journaled and this session handed the node nothing, as the text says.
+    /// The node had the attempt's bytes though no first broadcast of it may start now: its `sent` is
+    /// journaled and this session handed the node nothing, as the text says.
     Recorded(String),
     /// A renewal was refused, failed, came late or answered another token: every signature not
     /// yet journaled was dropped, and nothing more is posted or broadcast.
@@ -440,6 +440,14 @@ fn stopped(rail: &str, state: &RailState, standing: &str) -> Ended {
         "{rail} is paused ({}) or closing ({}): {standing}",
         state.paused.join(", "),
         state.closing
+    ))
+}
+
+/// The refusal when the node does not say where the attempt `signed` stands: its bytes may be out.
+fn silent(id: u64, signed: &Signed) -> Ended {
+    let (n, txid) = (signed.attempt, &signed.txid);
+    Ended::Refused(format!(
+        "withdrawal {id}: attempt {n} may be on the network: look up {txid}; the node did not say, and this session handed it nothing; run the same command again once it answers"
     ))
 }
 
@@ -734,8 +742,8 @@ where
     /// posting the journal's bytes again, which the writer answers with the existing record.
     ///
     /// When `state` stops a first broadcast and the node has the bytes, they are recorded at once
-    /// ([`Self::record`]). Else a paused rail is refused with `standing`; a closing one lets a
-    /// prepared withdrawal go out (spec 3a-3, 6h).
+    /// ([`Self::record`]). Else a paused rail is refused with `standing`, or with [`silent`] when the
+    /// node did not say; a closing one lets a prepared withdrawal go out (spec 3a-3, 6h).
     async fn resume(
         &mut self,
         withdrawal: &Withdrawal,
@@ -750,8 +758,12 @@ where
         {
             let signed = restored.signed();
             let status = unless_lost(&mut self.seen, self.session.node.status(signed)).await?;
-            if status.is_ok_and(|status| node_has(&status)) {
-                return self.record(id, signed, state, &stop).await;
+            match status {
+                Ok(status) if node_has(&status) => {
+                    return self.record(id, signed, state, &stop).await;
+                }
+                Err(_e) if !state.paused.is_empty() => return Err(silent(id, signed)),
+                _ => {}
             }
         }
         if !state.paused.is_empty() {
@@ -855,12 +867,7 @@ where
             return Ok(());
         };
         let status = unless_lost(&mut self.seen, session.node.status(signed)).await?;
-        let status = status.map_err(|_e| {
-            let txid = &signed.txid;
-            Ended::Refused(format!(
-                "withdrawal {id}: attempt {n} may be on the network: look up {txid}; the node did not say, and this session handed it nothing; run the same command again once it answers"
-            ))
-        })?;
+        let status = status.map_err(|_e| silent(id, signed))?;
         if node_has(&status) {
             return Err(self.record(id, signed, &state, &stop).await?);
         }
@@ -877,8 +884,10 @@ where
     }
 
     /// Records the attempt `signed`, which the node has though `stop` in `state` starts no first
-    /// broadcast of it: `broadcast`, which the writer refuses on a paused rail and takes after a
-    /// removal, and `sent`, which it takes in both. The node is handed nothing.
+    /// broadcast of it, as `sent` alone. The writer refuses its `broadcast` on a paused rail. After a
+    /// removal it would take one, but an attempt with that result is no first broadcast to the custody
+    /// service, which would send it again, to that wallet, if the node lost it. The node is handed
+    /// nothing.
     async fn record(
         &self,
         id: u64,
@@ -886,19 +895,8 @@ where
         state: &RailState,
         stop: &Stop,
     ) -> Result<Ended, Ended> {
+        let (n, txid) = (signed.attempt, &signed.txid);
         let exchange = &self.session.exchange;
-        let (n, txid, paused) = (signed.attempt, &signed.txid, !state.paused.is_empty());
-        let on = Broadcast::Broadcast;
-        if !paused {
-            exchange
-                .broadcast(self.fenced()?, id, n, &on, self.bound())
-                .await
-                .map_err(|e| {
-                    let out = not_recorded(n, &on);
-                    let what = format!("withdrawal {id}: {out}: look up {txid}; broadcast");
-                    refused(&what, &e)
-                })?;
-        }
         exchange
             .sent(self.fenced()?, id, n, txid, self.bound())
             .await
@@ -908,17 +906,16 @@ where
                 );
                 refused(&what, &e)
             })?;
-        let taken = if paused { "sent" } else { "broadcast and sent" };
         let mut text = format!(
-            "withdrawal {id}: attempt {n} is on the network: look up {txid}; it is recorded as {taken}, and this session handed the node nothing"
+            "withdrawal {id}: attempt {n} is on the network: look up {txid}; it is recorded as sent, and this session handed the node nothing"
         );
-        if paused {
+        if !state.paused.is_empty() {
             text.push_str("; the rail is paused, so the exchange takes no broadcast record of it");
         }
         if stop.cause != "paused" {
             text.push_str("; its destination is no active owner wallet now, and nothing here takes the payment back");
         }
-        text.push_str("; run nothing again: the custody service completes the withdrawal once this payment is final");
+        text.push_str("; run nothing again: once the custody service runs on this journal, it completes the withdrawal when this payment is final");
         Ok(Ended::Recorded(text))
     }
 
