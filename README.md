@@ -283,14 +283,26 @@ renewals. The release graph check refuses a package that is neither ours nor fro
 ## The lease needs a working monitor (spec 6 slice S6a part 3b-2a)
 
 `Progress` expects one pass per configured rail and each asset's reconciliation. Only a round with
-all of them complete moves its deadline, to 150 s after the oldest; a new one has 120 s. A pass that
-failed, stopped early or found no verified run is not complete; a backup that is only behind is told
+all of them complete moves its deadline, which counts from the start of its oldest check. A pass
+that failed or stopped early is not complete; a backup that is missing or only behind is told
 apart. `Lease::renew_while` publishes nothing once that deadline has passed, and ends the epoch. A
 `Handle` reads the lease and ends only the epoch it was given. No binary uses these yet, and nothing
-ends an epoch by itself between renewals: that is part 3b-2b.
+ends an epoch by itself between renewals: that is part 3b-4.
 
 - Verify: `eval "$(check/exchange.sh)"`, then `cargo test -p fbx-custody-service --locked --test
   service -- progress round handle one_step`: `PASS`; then `check/exchange.sh stop`.
+
+## A check is as old as its reads, and a run can begin anew (spec 6 slice S6a part 3b-3)
+
+The two bounds are sums over the service's own constants and outlast one skipped reconciliation, if
+no pass takes longer than `PASS_BOUND`: part 3b-4 must see to that. A missing backup keeps the watcher
+alive and closes signing. One snapshot names each missing check, standing refusal and difference,
+and never says that anything may be signed. A run begins anew only once no epoch is held, and ignores
+older checks. A keyless service has no `Lease::renew`.
+
+- Verify: `python3 check/test_hooks.py`: `PASS`. Then `eval "$(check/exchange.sh)"` and `cargo test
+  -p fbx-custody-service --locked --test service -- a_check a_missing a_snapshot a_new_run
+  the_bounds`: `PASS`; then `check/exchange.sh stop`.
 
 ## The token's own decode (spec 6 slice S5c part 2e-2b)
 

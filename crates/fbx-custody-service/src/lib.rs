@@ -2785,7 +2785,9 @@ impl<C: Clock> Lease<C> {
 
     /// Sends `POST lease {holder}` and keeps the answer only if it arrived before
     /// `t0 + lease_ms`, `t0` being the clock's time before the request was sent, and no drop of
-    /// the lease came while it was on its way.
+    /// the lease came while it was on its way. It takes a lost lease again and asks for no
+    /// progress, so only a hot build has it.
+    #[cfg(feature = "hot-wallet")]
     pub async fn renew(&mut self, exchange: &Exchange) -> Renewal {
         let t0 = self.clock.now();
         let bound = self.bound();
@@ -2971,7 +2973,8 @@ impl<C: Clock> Lease<C> {
 pub struct Handle<C>(Lease<C>);
 
 impl<C: Clock> Handle<C> {
-    /// The epoch held now.
+    /// The epoch held now, whoever took it. Read it when the work under it starts, and keep it:
+    /// [`Handle::end`] with one read at clean-up time ends whichever epoch is current then.
     pub fn epoch(&self) -> Option<Epoch> {
         self.0.read(|state, now| {
             state.live(now).map(|held| Epoch {
