@@ -432,11 +432,13 @@ The destination half is built for a first broadcast: in the manual adapter by sp
 the service by slice 3b-5e. Slice 6 owes it for a repeat. A removed wallet stays in `wallets` as
 `removed`, so being listed is not enough: the address the bytes pay must be there as `active`, letter
 for letter, since the writer keeps one spelling. The bytes stay, one page a tip names the withdrawal,
-and the pass goes on. Bytes that the node has by another way still get their `sent` and completion.
+and the pass goes on. Bytes that the node has by another way still get their `sent` and completion,
+and then the page names no cancel.
 
 A test journal has no owner wallets, so there an empty `wallets` stops nothing. The service takes a
 journal for a test one only when two answers of the pass agree: no withdrawal in `watch` has the field
-`authorizations`, and `wallets` is empty. A pilot journal gives neither. The writer names
+`authorizations`, and `wallets` is empty. A pilot journal that has a withdrawal gives neither. Before
+its first one it may give both, and then there are no bytes to send. The writer names
 `authorizations`, if only as `[]`, on every withdrawal of a pilot journal and of no other. And it takes
 a user's withdrawal request only to an `active` owner wallet, which no later record deletes. So if one
 of the two answers is wrong or cut short, the other still stops the payment. An answer with no `wallets`
