@@ -29,6 +29,7 @@ use fbx_custody_service::{
     Attempt, Dispatch, Evidence, Exchange, Fenced, Holder, Lease, Proven, Recorded, Renewal,
     SystemClock, TICK, TestClock, Verdict, WithdrawalState, dispatch,
 };
+use pilot::Contradiction::{PaidSendNamed, StrangersSpend, UnsentNamedElsewhere};
 use serde_json::{Value, json};
 
 const RAIL: &str = "BTC/bitcoin-regtest";
@@ -5727,6 +5728,17 @@ fn told(reports: &[Report], cause: &str) -> Vec<String> {
     all.map(|p| p.detail).collect()
 }
 
+/// The page of `send` on a paused rail: handed over by this service, or else the node `has` it or
+/// not.
+fn waits(send: &pilot::Prepared, has: Option<&str>) -> String {
+    let (id, txid) = (send.id, &send.txid);
+    let known = has.map_or_else(
+        || format!("was handed to the node and no broadcast is recorded: look up {txid}"),
+        |has| format!("may be on the network: look up {txid}; the node {has} it now"),
+    );
+    format!("withdrawal {id}: attempt 1 {known}; the rail is paused (operator), nothing goes out")
+}
+
 /// The results journaled for attempt 1 of withdrawal `id`, and whether it has its `sent`.
 async fn first_attempt(world: &pilot::PilotWorld, id: u64) -> (Vec<String>, bool) {
     let attempt = &world.watched_as(id).await["attempts"][0];
@@ -5761,14 +5773,10 @@ fn hold_gate(rewriter: &Rewriter) -> tokio::sync::mpsc::UnboundedReceiver<Sender
 /// it goes out.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_paused_rail_gets_no_first_broadcast() {
-    let (unsent, spent) = (
-        pilot::Contradiction::UnsentNamedElsewhere,
-        pilot::Contradiction::StrangersSpend,
-    );
     let made: [(_, &[&str]); 3] = [
-        (unsent, &[]),
-        (spent, &[]),
-        (unsent, &["broadcast", "unknown"]),
+        (UnsentNamedElsewhere, &[]),
+        (StrangersSpend, &[]),
+        (UnsentNamedElsewhere, &["broadcast", "unknown"]),
     ];
     let (world, sends) = pilot::PilotWorld::of_sends(&made).await;
     let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
@@ -5788,10 +5796,7 @@ async fn a_paused_rail_gets_no_first_broadcast() {
     assert_eq!(handed(0), 0, "no first broadcast after a pause was read");
     assert_eq!(handed(1), 0, "nor a dead attempt's");
     assert_eq!(handed(2), 1, "one the network had goes out");
-    let waits = [0, 1].map(|n| {
-        let id = sends[n].id;
-        format!("withdrawal {id}: attempt 1 is not broadcast: the rail is paused (operator)")
-    });
+    let waits = [0, 1].map(|n| waits(&sends[n], Some("does not have")));
     assert_eq!(told(&reports, "paused"), waits);
     reports.extend(ticks(&mut service, 2).await);
     assert_eq!(told(&reports, "paused"), waits, "once at a tip");
@@ -5822,10 +5827,7 @@ async fn a_paused_rail_gets_no_first_broadcast() {
 /// new service, which remembers nothing of it, gives the attempt its `sent` alone.
 #[tokio::test]
 async fn a_refused_broadcast_leaves_the_other_withdrawals() {
-    let made: [(_, &[&str]); 2] = [
-        (pilot::Contradiction::UnsentNamedElsewhere, &[]),
-        (pilot::Contradiction::PaidSendNamed, &["broadcast"]),
-    ];
+    let made: [(_, &[&str]); 2] = [(UnsentNamedElsewhere, &[]), (PaidSendNamed, &["broadcast"])];
     let (world, sends) = pilot::PilotWorld::of_sends(&made).await;
     let (one, two) = (sends[0].id, sends[1].id);
     assert!(one < two, "the refused one is served first");
@@ -5863,18 +5865,65 @@ async fn a_refused_broadcast_leaves_the_other_withdrawals() {
     later.extend(ticks(&mut service, 3).await);
     none_failed(&later);
     assert_eq!(refused(&later), Vec::<String>::new(), "paged once");
+    let paused = [waits(&sends[0], Some("has")), waits(&sends[0], None)];
+    assert_eq!(told(&later, "paused"), paused, "never `not broadcast`");
     let recorded = (vec!["broadcast".to_owned()], true);
     assert_eq!(first_attempt(&world, one).await, recorded);
     assert_eq!(handed(), 2, "once more to be recorded");
 }
 
+/// The node takes the bytes and the record's answer is a 503, as the pause is journaled: the page
+/// says that they were handed over, and a new service's that they may be out. Then the pause meets
+/// bytes the node refuses.
+#[tokio::test]
+async fn a_pause_page_says_what_is_known_of_the_bytes() {
+    let made: [(_, &[&str]); 2] = [(UnsentNamedElsewhere, &[]), (StrangersSpend, &[])];
+    let (world, sends) = pilot::PilotWorld::of_sends(&made).await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let send = "sendrawtransaction";
+    let rewriter = Rewriter::start(&world.pki, world.server.custody_port).await;
+    rewriter.answer_status("/internal/v1/broadcast", 503);
+    let backend = BitcoinNode::connect(world.chain.rpc_at(&node.url, &world.chain.wallet_name));
+    let client = world.pki.client_of(rewriter.port);
+    let mut service = World::custodian(client, world.holder, backend.await.expect("a backend"));
+    world.chain.mine_empty(1);
+    assert_eq!(service.tick().await[0].end, End::NewGeneration);
+    node.hold(send);
+    let (lost, ()) = tokio::join!(service.tick(), async {
+        node.reached(send, NodeStep::Arrived, 1).await;
+        world.pause().await;
+        node.release(send);
+    });
+    assert!(matches!(lost[0].end, End::Failed { .. }), "{lost:?}");
+    let dead = waits(&sends[1], Some("does not have"));
+    let told_by = told(&ticks(&mut service, 2).await, "paused");
+    assert_eq!(told_by, [waits(&sends[0], None), dead.clone()]);
+    let mut again = world.service_through(&node.url, FEE_CAP).await;
+    let told_by = told(&ticks(&mut again, 3).await, "paused");
+    assert_eq!(told_by, [waits(&sends[0], Some("has")), dead]);
+
+    world.resume().await;
+    node.hold(send);
+    let (reports, ()) = tokio::join!(again.tick(), async {
+        node.reached(send, NodeStep::Arrived, 2).await;
+        node.let_through(send);
+        node.reached(send, NodeStep::Arrived, 3).await;
+        world.pause().await;
+        node.release(send);
+    });
+    let page = refused(&reports);
+    let out = "; attempt 1's bytes went to the node, its answer not recorded: Refused {";
+    assert!(page.len() == 1 && page[0].contains(out), "{page:?}");
+}
+
 /// An answer with no `paused` ends the pass; one that comes with 9 s of lease left starts no
-/// broadcast.
+/// broadcast. An attempt this service prepared and never handed over is known not to be broadcast,
+/// until the node has it.
 #[tokio::test]
 async fn a_pause_read_that_fails_or_is_late_starts_no_broadcast() {
     let world = World::new().await;
     let holder = Holder::random();
-    let (id, _, _user, attempt) = prepared_and_stopped(&world, holder, 1).await;
+    let (id, to, user, attempt) = prepared_and_stopped(&world, holder, 2).await;
     let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
     let rewriter = Rewriter::start(&world.pki, world.server.custody_port).await;
     let clock = TestClock::default();
@@ -5883,6 +5932,7 @@ async fn a_pause_read_that_fails_or_is_late_starts_no_broadcast() {
     rewriter.rewrite(RAIL_STATE, move |body| match set.load(Ordering::SeqCst) {
         1 => *body = json!({"closing": false, "funding_stop": false, "house": null}),
         2 => moved.advance(TO_9_S_LEFT),
+        3 => body["paused"] = json!([{"cause": "operator"}]),
         _ => {}
     });
     let backend = BitcoinNode::connect(world.chain.rpc_at(&node.url, &world.chain.wallet_name));
@@ -5910,6 +5960,21 @@ async fn a_pause_read_that_fails_or_is_late_starts_no_broadcast() {
     })
     .await;
     assert_eq!(broadcasts_of(&node, tx), 1);
+
+    fault.store(3, Ordering::SeqCst);
+    let two = user.withdraw_with(&to, AMOUNT, 2).await;
+    let mut page = Vec::new();
+    timed_until(&mut service, "the pause", async |reports| {
+        page = told(reports, "paused");
+        !page.is_empty()
+    })
+    .await;
+    let known = "is not broadcast; the rail is paused (operator), nothing goes out";
+    assert_eq!(page, [format!("withdrawal {two}: attempt 1 {known}")]);
+    let bytes = world.attempts(two).await[0]["tx"].clone();
+    world.chain.send_raw(bytes.as_str().expect("bytes"));
+    let page = told(&service.tick().await, "paused");
+    assert!(page.len() == 1 && page[0].contains("the node has it now"));
 }
 
 #[tokio::test]

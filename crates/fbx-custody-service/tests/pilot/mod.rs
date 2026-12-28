@@ -324,6 +324,7 @@ pub struct Ambiguous {
 pub struct Prepared {
     pub id: u64,
     pub tx: String,
+    pub txid: String,
 }
 
 fn account_id() -> AccountId {
@@ -530,12 +531,12 @@ async fn chained(chain: &Chain, backend: &BitcoinNode, how: Contradiction) -> Ch
     }
 }
 
-/// The journal up to the account's credited deposits, one for each of `made`: launched 24 hours and 56 minutes ago, the
+/// The journal up to the account's credited deposits: launched 24 hours and 56 minutes ago, the
 /// account enrolled and the owner wallets added then (active 24 hours and a minute later, the
 /// writer's inventory delay with a minute's margin, before the authorization 40 minutes ago),
 /// the BTC house address and
-/// the account's seat address signed by both operators, the deposits credited and the deposit
-/// cursor after them.
+/// the account's seat address signed by both operators, each of `made`'s deposits credited and
+/// the deposit cursor after them.
 fn funded(made: &[Chained]) -> Fixture {
     let c = made.last().expect("a deposit");
     let launched = time_ago(Duration::from_mins(24 * 60 + 56));
@@ -558,13 +559,8 @@ fn funded(made: &[Chained]) -> Fixture {
         &launched,
     );
     for c in made {
-        fixture.push_signed(
-            None,
-            "owner_wallet_added",
-            json!({"active_at": active, "address": c.owner, "evidence": EVIDENCE, "nonce": nonce(), "rail": RAIL}),
-            None,
-            &launched,
-        );
+        let body = json!({"active_at": active, "address": c.owner, "evidence": EVIDENCE, "nonce": nonce(), "rail": RAIL});
+        fixture.push_signed(None, "owner_wallet_added", body, None, &launched);
     }
     fixture.push_signed(
         Some(ACCOUNT),
@@ -574,30 +570,33 @@ fn funded(made: &[Chained]) -> Fixture {
         &asked,
     );
     for (n, c) in (1..).zip(made) {
-        fixture.push(
-            Some(ACCOUNT),
-            "deposit_credited",
-            &json!({
-                "block": {"hash": c.deposit_block.0, "height": c.deposit_block.1},
-                "identity": {
-                    "amount": DEPOSIT.to_string(), "k": c.deposit_vout, "network": "bitcoin-regtest",
-                    "to": c.seat, "token": null, "txid": c.deposit,
-                },
-                "occurrence": 1,
-                "origin": [c.owner],
-                "rail": RAIL,
-            }),
-            &asked,
-        );
-        balance(&mut fixture, n, 0, &asked);
+        credited(&mut fixture, c, n);
     }
+    let position = json!({"hash": c.cursor.0, "height": c.cursor.1});
+    let body = json!({"feed": "deposits", "position": position, "rail": RAIL});
+    fixture.push(None, "custody_cursor", &body, &asked);
+    fixture
+}
+
+/// `c`'s deposit credited, the account's `n`th.
+fn credited(fixture: &mut Fixture, c: &Chained, n: u64) {
+    let asked = time_ago(Duration::from_mins(50));
     fixture.push(
-        None,
-        "custody_cursor",
-        &json!({"feed": "deposits", "position": {"hash": c.cursor.0, "height": c.cursor.1}, "rail": RAIL}),
+        Some(ACCOUNT),
+        "deposit_credited",
+        &json!({
+            "block": {"hash": c.deposit_block.0, "height": c.deposit_block.1},
+            "identity": {
+                "amount": DEPOSIT.to_string(), "k": c.deposit_vout, "network": "bitcoin-regtest",
+                "to": c.seat, "token": null, "txid": c.deposit,
+            },
+            "occurrence": 1,
+            "origin": [c.owner],
+            "rail": RAIL,
+        }),
         &asked,
     );
-    fixture
+    balance(fixture, n, 0, &asked);
 }
 
 /// The account's balance at `time` after `deposits` credits, `held` withdrawals of it open.
@@ -630,6 +629,7 @@ fn asked(fixture: &mut Fixture, c: &Chained, n: u64, deposits: u64) -> u64 {
 
 /// `c`'s send authorized as attempt 1 of withdrawal `id` under [`FENCE`].
 fn authorized(fixture: &mut Fixture, c: &Chained, id: u64) {
+    let authorized = time_ago(Duration::from_mins(40));
     fixture.push(
         Some(ACCOUNT),
         "attempt_authorized",
@@ -637,37 +637,32 @@ fn authorized(fixture: &mut Fixture, c: &Chained, id: u64) {
             "amount": AMOUNT.to_string(), "attempt": 1, "destination": c.owner, "fence": FENCE,
             "id": id, "inputs_or_nonce": [{"txid": c.deposit, "vout": c.deposit_vout}], "kind": "send",
         }),
-        &time_ago(Duration::from_mins(40)),
+        &authorized,
     );
 }
 
 /// `c`'s send prepared as attempt 1 of withdrawal `id` under [`FENCE`].
 fn prepared(fixture: &mut Fixture, c: &Chained, id: u64) {
-    fixture.push(
-        Some(ACCOUNT),
-        "withdrawal_prepared",
-        &json!({
-            "attempt": 1, "change": 1, "expiry": null, "fence": FENCE, "id": id, "kind": "send",
-            "network_fee": FEE.to_string(), "tx": c.send_hex, "txid": c.send_txid,
-        }),
-        &time_ago(Duration::from_mins(40)),
-    );
+    let body = json!({
+        "attempt": 1, "change": 1, "expiry": null, "fence": FENCE, "id": id, "kind": "send",
+        "network_fee": FEE.to_string(), "tx": c.send_hex, "txid": c.send_txid,
+    });
+    let at = time_ago(Duration::from_mins(40));
+    fixture.push(Some(ACCOUNT), "withdrawal_prepared", &body, &at);
 }
 
 /// The network's answer `result` to attempt 1 of withdrawal `id`.
 fn answered(fixture: &mut Fixture, id: u64, result: &str) {
-    fixture.push(
-        Some(ACCOUNT),
-        "withdrawal_broadcast",
-        &json!({"attempt": 1, "id": id, "reason": null, "result": result}),
-        &time_ago(Duration::from_mins(39)),
-    );
+    let body = json!({"attempt": 1, "id": id, "reason": null, "result": result});
+    let at = time_ago(Duration::from_mins(39));
+    fixture.push(Some(ACCOUNT), "withdrawal_broadcast", &body, &at);
 }
 
 /// The withdrawal of [`AMOUNT`] to the owner wallet asked, authorized and prepared under
 /// [`FENCE`], sent when `how` sent it, then failed by a report whose spender no attempt of ours
 /// relates to. Gives its id.
 fn withdrawal(fixture: &mut Fixture, c: &Chained, how: Contradiction) -> u64 {
+    let sent = time_ago(Duration::from_mins(39));
     let failed = time_ago(Duration::from_mins(30));
     let id = asked(fixture, c, 1, 1);
     authorized(fixture, c, id);
@@ -685,7 +680,7 @@ fn withdrawal(fixture: &mut Fixture, c: &Chained, how: Contradiction) -> u64 {
             Some(ACCOUNT),
             "withdrawal_sent",
             &json!({"attempt": 1, "id": id, "txid": c.send_txid}),
-            &time_ago(Duration::from_mins(39)),
+            &sent,
         );
     }
     let mut attempts = vec![1];
@@ -764,6 +759,7 @@ async fn prepared_sends(
     let sends = coins.iter().zip(&ids).map(|(c, id)| Prepared {
         id: *id,
         tx: c.send_hex.clone(),
+        txid: c.send_txid.clone(),
     });
     let sends = sends.collect();
     (built(coins.remove(0), fixture, ids[0]), sends)
