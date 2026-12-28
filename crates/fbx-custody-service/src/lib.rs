@@ -2318,7 +2318,7 @@ pub struct Stop {
     pub why: String,
 }
 
-const REMOVED: &str = "was removed, nothing goes out; only a cancel closes this withdrawal unpaid, and nothing makes that cancel yet";
+const REMOVED: &str = "was removed, nothing goes out; only a cancel closes this withdrawal unpaid, and nothing makes that cancel yet: until then all the coins its attempt spends stay locked, not only its amount; adding the wallet again makes it payable once the wallet is active";
 
 impl RailState {
     /// What stops a first broadcast that pays `to`: any pause, and a destination that is not an
