@@ -20,6 +20,7 @@ pub mod progress;
 /// the raw `prepared` serializer and the gate's receipt types, none of which the rest of the crate
 /// can make by hand.
 mod provenance;
+pub mod supervisor;
 
 pub use provenance::{
     Exchange, Gated, JournaledAttempt, Posted, Prepared, Restore, Restored, Sealed,

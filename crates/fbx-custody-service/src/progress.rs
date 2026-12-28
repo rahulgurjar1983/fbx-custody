@@ -76,6 +76,8 @@ pub enum Backup {
 pub struct Snapshot {
     /// When the next complete round is due, on the lease's clock.
     pub deadline: Duration,
+    /// The oldest start in the run's last complete round; `None` before the first.
+    pub last_round: Option<Duration>,
     /// Each check the round in hand still misses, with how it last ended if that was incomplete.
     pub missing: BTreeMap<Check, Option<End>>,
     /// The reason of each standing refusal, until a complete pass of the rail is without it.
@@ -216,6 +218,7 @@ impl<C: Clock> Progress<C> {
         let told = worst.filter(|_| self.lease.now() < round.deadline);
         Snapshot {
             deadline: round.deadline,
+            last_round: None,
             missing: self.expected.iter().filter(missing).map(ended).collect(),
             refused: round.refused.clone(),
             backup: told.unwrap_or(Backup::Unknown),
