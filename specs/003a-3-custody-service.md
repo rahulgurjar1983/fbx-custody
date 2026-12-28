@@ -401,7 +401,7 @@ The points, for a send, a bump or a cancel alike (on a test journal 2 and 3 are 
 | 4 | sign | "One view per act"; `GET rail_state` (fresh flags; on a mainnet journal a `send` or `bump` whose destination is not `active` is not signed: 6e) | `sign(terms, replaces)` inside section 4's window | a second signature over the same terms: the same inputs, so at most one confirms | nothing new is journaled and the bytes are gone. Mainnet journal: as 2, and it signs the journaled terms again. Test journal: as 1, safe because no bytes survived, so other coins cannot pay twice |
 | 5 | journal | `POST prepared` | | answers the first record; `first` false: the journal's bytes are used | `watch` shows the attempt: never signs again; repeats `prepared` with the journaled fields for the position |
 | 6 | wait | `GET verified_run` | | read | as 5 |
-| 7 | broadcast | `GET rail_state`, then `GET verified_run` | `broadcast(the journal's bytes)` | the same bytes answer `Broadcast` (3a-2) | the table below |
+| 7 | broadcast | `GET verified_run`, then `GET rail_state` | `broadcast(the journal's bytes)` | the same bytes answer `Broadcast` (3a-2) | the table below |
 | 8 | record the result | `GET watch`, then `POST broadcast` only when the result in hand differs from the newest journaled | | **writes another record**, so it is never sent without the `watch` read | the table below |
 | 9 | sent | `POST sent`, for the newest prepared attempt with no `sent` (1c) | | answers the first record | `watch` shows no `sent`: calls `sent` |
 | 10 | complete | `POST completed` once `Final` | `status(signed)` each pass | answers the live record | `watch` shows `sent`: `status` again |
@@ -419,6 +419,14 @@ reached over loopback only (section 3), one connection per call, closed at the b
 that lands later than `RPC_BOUND` needs the node itself stalled, which 6g watches. A new holder's
 first act on each rail, before any plan or broadcast, is `status` of every prepared attempt with
 no live `completed` or `failed`, so a late broadcast is seen and journaled, never unknown.
+
+Spec 6 slice 3b-5b builds the pause half. The service reads `rail_state` last before the node call,
+for a first broadcast alone: no cancel, no `broadcast` among the attempt's results. A failed read
+ends the pass. A pause between that read and the node call makes the writer refuse the record. One
+page then says that the bytes are on the network, not recorded. They go no more at that tip or while
+the rail is paused; at the next tip after the resume they go once more and are recorded. The tip is
+in memory only: a restart in that window costs at most one more send of the same bytes, and only if
+the rail is resumed at that same tip.
 
 **After `withdrawal_prepared` is inside the verified run**, each pass runs `status` on the attempt
 and acts by the journal's newest result for it. Two uncertainties are kept apart. *Did the node take
@@ -602,7 +610,7 @@ spec 3's pause.
 | 409 `refused` on `authorize` | drops the terms; `relock` frees the coins | signs |
 | 409 `refused` on `prepared` | discards the signed bytes, pages | broadcasts them |
 | `prepared` answers `first` false | drops its own bytes, takes the journal's from `watch` | broadcasts bytes the journal does not hold |
-| 409 `refused` on `broadcast`, `sent`, `completed`, `reopened`, `paid_twice`, `failed` and the reversals | leaves that withdrawal and goes on with the next; the next pass reads `watch` again and decides from it; pages when the refusal is new, then once at each new tip. A `broadcast` refused still ends the pass (spec 6, slices 3b-5a and 3b-5b) | writes a different record to get past it |
+| 409 `refused` on `broadcast`, `sent`, `completed`, `reopened`, `paid_twice`, `failed` and the reversals | leaves that withdrawal and goes on with the next; the next pass reads `watch` again and decides from it; pages when the refusal is new, then once at each new tip. After a `broadcast` refused, the page says that the bytes are out, and they do not go again at that tip (spec 6, slices 3b-5a and 3b-5b) | writes a different record to get past it |
 | The node is down or over its bound | ends the rail's pass; the lease is kept, other rails run | treats no answer as `NotSent`, `Dead` or not in chain |
 | The node's answer does not decode | the same, and pages | uses part of the answer |
 | The tip moves during a step's reads | discards the step's readings, ends the step | writes from them |
@@ -1762,7 +1770,7 @@ waits for (section 8) and counts as not done until then.
 | 41 | A different hash pauses at once; behind, both explorers down and a stalled tip pause at 10, 30 and 90 minutes of the injected clock, not before; one explorer down changes nothing; a crash loop does not postpone any of them; until the first round is complete nothing is signed, no first broadcast is made, no address is answered and no safety cancel starts | `the_node_rules_pause_the_rail`, `a_crash_loop_does_not_postpone_a_pause`, `nothing_starts_before_the_first_round` | 7, blocked |
 | 42 | Holdings summed over every rail and priced over US$100, a missing source and a rail not run each turn the funding stop on for every rail; under US$90 with every rail priced turns it off; withdrawals run throughout. A source is down when (a) its answer is cached: current `Date`, `Age: 152`; (b) its `Date` is a day old with a trade 10 seconds before it; (c) its newest candle is 301 seconds old; (d) its last trade is 301 seconds old. (e) A high in a candle 59 minutes old counts, one 61 minutes old does not; (f) a last trade above every candle high is the price | `holdings_stop_and_resume_funding`, `a_stale_or_cached_source_is_down`, `the_high_spans_the_last_hour`, `a_last_trade_above_the_highs_is_the_price` | 7, blocked |
 | 43 | Each round calls `rail_pause` for every condition that holds and the writer answers a repeat with the live record; after a resume with the condition still holding, the next round pauses again | `a_pause_is_renewed_after_resume_while_its_cause_holds` | 7, blocked |
-| 44 | A `broadcast` held at the node proxy past a pause lands; the next pass journals it (`sent`), and nothing else is broadcast on the paused rail | `a_broadcast_held_past_a_pause_is_journaled_and_alone` | 6, blocked |
+| 44 | A `broadcast` held at the node proxy past a pause lands; the next pass journals it (`sent`), and nothing else is broadcast on the paused rail | `a_refused_broadcast_leaves_the_other_withdrawals` | built: spec 6 slice 3b-5b |
 | 45 | With 3b's backend in place of the node's: a bump or a cancel reuses a live attempt's nonce, and a `send` at a new nonce is asked for only after a live `not_paid` resolution | `a_new_nonce_waits_for_not_paid` | none here: it runs when 3b's backend and 1m's Rust land |
 | 46 | Every node test runs on a pruned node with `-blockfilterindex` and no `-txindex`. The backend refuses a node without the filter index, and a wallet born before the pruned blocks. Once a block they need is pruned, `origin` and `spenders` are errors naming the call and Core's "Block not available", never an empty answer (pruned while the read waits at the node RPC proxy, after the birth check passed). `origin` refuses a deposit whose block left the chain, also when it leaves while `origin` reads (the node RPC proxy holds `getrawtransaction`) | `a_node_without_a_block_filter_index_is_refused`, `a_wallet_born_before_the_pruned_blocks_is_refused`, `a_pruned_block_is_an_error_for_origin_and_spenders`, `origin_refuses_a_deposit_block_that_left_the_chain` | 5 |
 | 47 | Under `FBX_BITCOIN_PILOT` the binary opens the operator's encrypted wallet, creates none, signs with the passphrase file's text unlocked for one call, and keeps that text out of every output, argv and environment and out of any core dump (not dumpable, core limit 0); a wrong passphrase pages and sends nothing; a bad flag or passphrase file exits 2 naming it, and so does the flag on a mainnet journal, before any node or lease call | `the_pilot_settings_are_refused_naming_them`, `the_pilot_flag_is_refused_on_a_mainnet_journal`, `the_binary_can_dump_no_core`, `the_pilot_flag_signs_with_the_operators_wallet`, `a_wrong_passphrase_pages_and_sends_nothing`, `the_pilot_flag_makes_no_wallet` | deployment needs (B1) |
