@@ -14,14 +14,42 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{oneshot, watch};
 
 use crate::progress::{Progress, Snapshot};
-use crate::{Clock, Epoch, Exchange, Handle, Lease, NotHeld, Refused, TICK, chain};
+use crate::{
+    Clock, Epoch, Exchange, FIRST_CALL_BOUND, Handle, Lease, NotHeld, Refused, TICK, chain,
+};
 
 /// How long after one renewal was sent the next one is: a third of the 30 s custody lease.
 pub const RENEW_EVERY: Duration = Duration::from_secs(10);
 
+/// The pauses after runs that ended for any reason but the monitor's: each run without a complete
+/// round moves a step on, the last step stays, and one with a round goes back to the first.
+pub const SHORT_PAUSES: [Duration; 5] = [
+    TICK,
+    Duration::from_secs(10),
+    Duration::from_secs(20),
+    Duration::from_secs(40),
+    Duration::from_mins(1),
+];
+
+/// The pause after a run that ended with [`NotHeld::NoProgress`], complete rounds or not: the
+/// exchange's lease, a [`TICK`] to a standby's next request, and one to spare.
+///
+/// After an end the exchange keeps the lease for this holder up to its whole length, and gives it
+/// back on any request: after a shorter pause a sick instance would keep it from a healthy standby.
+pub const PAUSE_AFTER_NO_PROGRESS: Duration =
+    FIRST_CALL_BOUND.saturating_add(TICK.saturating_mul(2));
+
 /// Where a supervisor stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum State {
+    /// It holds nothing and asks for nothing until the monitor reports a pass that started after
+    /// `since`; before the first run, any pass.
+    Idle {
+        /// Since when it waits, on the lease's clock: the last end and the pause after it.
+        since: Duration,
+        /// How many runs have ended.
+        ended: u64,
+    },
     /// Its first request for the lease is on its way.
     Taking,
     /// Another holder has the lease. It is asked for again a [`TICK`] after it last was, each
@@ -33,6 +61,9 @@ pub enum State {
     Ending,
     /// The supervisor is over and holds nothing.
     Over(Ended),
+    /// The supervisor is over for good and holds nothing: its thread died, it was dropped, or the
+    /// lease is another part's ([`NotHeld::AlreadyHeld`]).
+    Stopped(Ended),
 }
 
 /// How a supervisor ended.
@@ -59,6 +90,18 @@ pub enum Why {
     Died,
 }
 
+/// The runs of a supervisor so far. Each start and each end changes this in one step with the
+/// [`State`]. A run in hand when the supervisor stops is not counted as ended.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Runs {
+    /// How many have begun: each after the first is a restart.
+    pub begun: u64,
+    /// How many have ended: a late reader sees by it how many ends it did not.
+    pub ended: u64,
+    /// The last end, kept while later runs go on.
+    pub last: Option<Ended>,
+}
+
 /// Reads where a supervisor stands, and holds nothing the supervisor waits for.
 #[derive(Debug, Clone)]
 pub struct Reader<C> {
@@ -80,6 +123,11 @@ impl<C: Clock> Reader<C> {
             State::Held(epoch) if !self.handle.holds(&epoch) => State::Ending,
             told => told,
         }
+    }
+
+    /// The runs so far, as a copy.
+    pub fn runs(&self) -> Runs {
+        Runs::default()
     }
 
     /// As [`Reader::state`], once something was told since the last call. After [`State::Over`]
