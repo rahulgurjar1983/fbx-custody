@@ -2,12 +2,13 @@
 //!
 //! One thread of its own, with a runtime and exchange connections nothing else uses, takes the
 //! lease and renews it only while the monitor completes rounds of its [`Progress`]. It ends the
-//! epoch itself once they are late, tells a [`Reader`] why, and begins another run only when the
-//! monitor has shown that it still runs.
+//! epoch itself once they are late, tells a [`Reader`] why, and asks for the lease again, in
+//! standby or for another run, only when the monitor has shown that it still runs.
 //!
 //! It calls nobody back and prints nothing itself. But Rust's default panic hook writes to
 //! standard error before a panic unwinds: while that write is blocked, a panic here ends the epoch
-//! only by letting it lapse (part 3b-4c). No thread runs while the whole machine is suspended,
+//! only by letting it lapse, and one raised while the lease's lock is held keeps that lock, so that
+//! every reader waits too (part 3b-4c). No thread runs while the whole machine is suspended,
 //! but the clock counts that time, and every deadline is read against it again within a [`TICK`]
 //! of the machine's return; a [`Reader`] reads the lease's own at once.
 
@@ -25,7 +26,8 @@ use crate::{
 pub const RENEW_EVERY: Duration = Duration::from_secs(10);
 
 /// The pauses after runs that ended for any reason but the monitor's: each run without a complete
-/// round moves a step on, the last step stays, and one with a round goes back to the first.
+/// round moves a step on, and the last step stays. A run with a round, or in which the exchange
+/// answered that another holder has the lease, goes back to the first: the exchange was well.
 pub const SHORT_PAUSES: [Duration; 5] = [
     TICK,
     Duration::from_secs(10),
@@ -35,7 +37,7 @@ pub const SHORT_PAUSES: [Duration; 5] = [
 ];
 
 /// The pause after a run that ended with [`NotHeld::NoProgress`], complete rounds or not: the
-/// exchange's lease, a [`TICK`] to a standby's next request, and one to spare.
+/// exchange's lease, a [`TICK`] to a standby's next request, and one for its next pass and calls.
 ///
 /// After an end the exchange keeps the lease for this holder up to its whole length, and gives it
 /// back on any request: after a shorter pause a sick instance would keep it from a healthy standby.
@@ -48,15 +50,16 @@ pub enum State {
     /// It holds nothing and asks for nothing until the monitor reports a pass that started after
     /// `since`; before the first run, any pass.
     Idle {
-        /// Since when it waits, on the lease's clock: the last end and the pause after it.
+        /// On the lease's clock: the last end and the pause after it, or a standby's last request.
         since: Duration,
         /// How many runs have ended.
         ended: u64,
     },
     /// A run has begun: its first request for the lease is on its way.
     Taking,
-    /// Another holder has the lease. It is asked for again a [`TICK`] after it last was, each
-    /// time with a whole start bound.
+    /// Another holder has the lease. It is asked for again a [`TICK`] after it last was, or as
+    /// soon after as a pass is reported that started since, with a whole start bound each time.
+    /// Until such a report the supervisor is [`State::Idle`] in the same run.
     Standby,
     /// The lease was taken as this epoch, which was held when this was read.
     Held(Epoch),
@@ -250,6 +253,13 @@ impl<C: Clock> Run<C> {
         self.told.send_modify(|told| told.state = state);
     }
 
+    fn idle(&self, since: Duration) {
+        self.told.send_modify(|told| {
+            let ended = told.runs.ended;
+            told.state = State::Idle { since, ended };
+        });
+    }
+
     /// Ends the epoch if one was taken. It reads no clock, which may be what panicked.
     fn end(&self) {
         if let State::Held(epoch) = &self.told.borrow().state {
@@ -292,10 +302,17 @@ impl<C: Clock + Clone> Run<C> {
                 told.state = State::Taking;
                 told.runs.begun = told.runs.begun.saturating_add(1);
             });
-            let why = self.last().await;
-            if why == Why::NotTaken(NotHeld::AlreadyHeld) {
-                return why;
-            }
+            let why = match self.last(&mut shown, &mut step).await {
+                why @ (Why::NotTaken(NotHeld::AlreadyHeld) | Why::Released) => return why,
+                why => why,
+            };
+            let late = self.progress.passed(self.lease.now());
+            let (why, also) = match why {
+                Why::Lost(also) if late && also != NotHeld::NoProgress => {
+                    (Why::Lost(NotHeld::NoProgress), Some(also))
+                }
+                why => (why, None),
+            };
             self.end();
             let stood = self.progress.snapshot();
             if stood.last_round.is_some() {
@@ -311,7 +328,7 @@ impl<C: Clock + Clone> Run<C> {
             let since = self.lease.now().saturating_add(pause);
             let last = Ended {
                 why,
-                also: None,
+                also,
                 stood: Some(stood),
             };
             self.told.send_modify(|told| {
@@ -320,17 +337,17 @@ impl<C: Clock + Clone> Run<C> {
                 told.runs.last = Some(last);
             });
             reach(&self.lease, since).await;
-            self.told.send_modify(|told| {
-                let ended = told.runs.ended;
-                told.state = State::Idle { since, ended };
-            });
+            self.idle(since);
             after = Some(since);
         }
     }
 
     /// Takes the lease, waiting while another holder has it, then renews its epoch until that
     /// fails or the epoch must end, which cuts a renewal on its way. Gives why.
-    async fn last(&self) -> Why {
+    ///
+    /// Each request after the first follows a pass in `shown` that started since the one before,
+    /// so that a monitor that has stopped loses its place. Another holder's lease resets `step`.
+    async fn last(&self, shown: &mut watch::Receiver<Option<Duration>>, step: &mut usize) -> Why {
         let mut lease = self.lease.clone();
         let (epoch, mut sent_at) = loop {
             let sent_at = lease.now();
@@ -340,8 +357,17 @@ impl<C: Clock + Clone> Run<C> {
             match lease.take(&self.exchange).await {
                 Ok(epoch) => break (epoch, sent_at),
                 Err(NotHeld::Standby) => {
+                    *step = 0;
                     self.tell(State::Standby);
                     reach(&lease, sent_at.saturating_add(TICK)).await;
+                    if *shown.borrow() <= Some(sent_at) {
+                        self.idle(sent_at);
+                        let newer = shown.wait_for(|started| *started > Some(sent_at));
+                        if newer.await.is_err() {
+                            return Why::Released;
+                        }
+                        self.tell(State::Standby);
+                    }
                 }
                 Err(why) => return Why::NotTaken(why),
             }
@@ -357,13 +383,11 @@ impl<C: Clock + Clone> Run<C> {
                 }
             }
         };
-        let why = tokio::select! {
+        tokio::select! {
             biased;
-            why = due(&self.lease, &self.progress, &epoch) => why,
-            why = renewals => why,
-        };
-        let late = self.progress.passed(self.lease.now());
-        Why::Lost(if late { NotHeld::NoProgress } else { why })
+            why = due(&self.lease, &self.progress, &epoch) => Why::Lost(why),
+            why = renewals => Why::Lost(why),
+        }
     }
 }
 
