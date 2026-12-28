@@ -11,6 +11,7 @@ mod chain;
 
 mod pilot;
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chain::Chain;
@@ -5352,4 +5353,366 @@ async fn an_outcome_pass_holds_a_withdrawal_that_needs_a_signer() {
     outcome_give_up_after_refusals().await;
     outcome_ambiguous_cancel().await;
     outcome_unprepared_ambiguous_cancel().await;
+}
+
+const LISTED: &str = "/internal/v1/withdrawals";
+const WATCH: &str = "/internal/v1/watch";
+
+/// What a faulty report says, by path and withdrawal: its attempts' fees one satoshi too high, its
+/// outcomes of an occurrence there never was, or nothing of it. What the service writes from the
+/// first two the exchange itself refuses.
+#[derive(Default)]
+struct Faults {
+    fees: Vec<(&'static str, u64)>,
+    occurrences: Vec<(&'static str, u64)>,
+    hidden: Vec<(&'static str, u64)>,
+}
+
+/// A service as `holder` whose exchange reports withdrawals with the faults the test sets.
+async fn through_faults(world: &World, holder: Holder) -> (Custodian, Arc<Mutex<Faults>>) {
+    let rewriter = Rewriter::start(&world.pki, world.server.custody_port).await;
+    let faults = Arc::new(Mutex::new(Faults::default()));
+    for path in [LISTED, WATCH] {
+        let faults = Arc::clone(&faults);
+        rewriter.rewrite(path, move |body| {
+            let faults = faults.lock().expect("the faults");
+            let hit = |fault: &[(&str, u64)], w: &Value| {
+                fault.iter().any(|(at, id)| *at == path && w["id"] == *id)
+            };
+            let Some(listed) = body["withdrawals"].as_array_mut() else {
+                return;
+            };
+            listed.retain(|w| !hit(&faults.hidden, w));
+            for w in listed {
+                if hit(&faults.fees, w) {
+                    for attempt in w["attempts"].as_array_mut().expect("attempts") {
+                        let fee = attempt["network_fee"].as_str().expect("a fee");
+                        let fee: u64 = fee.parse().expect("a whole number");
+                        attempt["network_fee"] = json!((fee + 1).to_string());
+                    }
+                }
+                if hit(&faults.occurrences, w) {
+                    for outcome in w["outcomes"].as_array_mut().expect("outcomes") {
+                        outcome["occurrence"] = json!(9);
+                    }
+                }
+            }
+        });
+    }
+    let client = world.pki.client_of(rewriter.port);
+    let service = World::custodian(client, holder, world.chain.backend().await);
+    (service, faults)
+}
+
+/// The details of the `refused` pages.
+fn refused(reports: &[Report]) -> Vec<String> {
+    let all = pages(reports).into_iter().filter(|p| p.cause == "refused");
+    all.map(|p| p.detail).collect()
+}
+
+/// The standing refusals the last pass, which must have ended clean, told of `step` alone.
+fn standing(reports: &[Report], step: Step) -> String {
+    let last = reports.last().expect("a pass");
+    assert_eq!(last.end, End::Clean, "{reports:?}");
+    assert!(last.standing.keys().all(|s| *s == step), "{last:?}");
+    last.standing.get(&step).cloned().unwrap_or_default()
+}
+
+/// Ticks until withdrawal `id` is `state`.
+async fn until_state(world: &World, service: &mut Custodian, id: u64, state: &str) {
+    tick_until(service, state, async || {
+        world.state(id).await.as_deref() == Some(state)
+    })
+    .await;
+}
+
+/// The client withholds every reason with an apostrophe in it.
+const SHORTAGE: &str = "prepared: reason withheld";
+const NO_COMPLETION: &str = "reopened: a reopening of no live completion of the withdrawal";
+const NO_TWICE: &str = "paid_twice_reversed: a reversal of no paid-twice record of the withdrawal";
+const TWICE_FEE: &str = "paid_twice: reason withheld";
+const FAILED_FEE: &str = "failed: reason withheld";
+const PAID_FEE: &str = "completed: reason withheld";
+const NOT_SENDING: &str =
+    "sent: a sent from sending naming the newest prepared attempt not yet sent";
+
+/// The running hot service's own case: a coin left outside the journal, so the exchange takes no
+/// new attempt. The withdrawal before the final one and the one after it are refused, each a page
+/// at each tip and never one a pass, and the final one still completes.
+#[tokio::test]
+async fn a_shortage_refuses_one_send_and_completes_the_other() {
+    let world = World::new().await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut service = world.service_through(Holder::random(), &node).await;
+    let (user, _) = world.funded_coins(&mut service, 4).await;
+    let to = world.chain.miner_address().to_string();
+    let paid = bitcoin::Amount::from_sat(PAID).to_btc();
+    let _: String = world
+        .chain
+        .fbx()
+        .call("sendtoaddress", &[json!(to), json!(paid)])
+        .expect("a coin spent outside the journal");
+    world.chain.settle();
+    world.chain.mine(6);
+    world.server.may_withdraw(&user).await;
+    let one = user.withdraw_with(&to, AMOUNT, 2).await;
+    let made = journal_cells(&world, &mut service, &user, &[(None, Found::Final)]).await;
+    let (_, _, last, signed, _) = &made[0];
+    let three = user.withdraw_with(&to, AMOUNT, 3).await;
+    assert!(one < *last && *last < three, "{one} {last} {three}");
+    world.chain.send_raw(&signed.tx);
+    world.chain.mine(6);
+    let short = service.reconcile().await;
+    assert!(short[0].difference.is_some_and(|d| d < 0), "{short:?}");
+
+    let first = service.tick().await;
+    assert_eq!(standing(&first, Step::Withdrawals), "", "refused once");
+    assert_eq!(world.state(*last).await.as_deref(), Some("completed"));
+    let told = refused(&first);
+    assert_eq!(told.len(), 2, "one page for each: {told:?}");
+    for (page, id) in told.iter().zip([one, three]) {
+        let named = format!("withdrawal {id}: prepared: ");
+        assert!(page.starts_with(&named), "{page}");
+        assert!(world.attempts(id).await.is_empty(), "nothing is journaled");
+    }
+    assert_eq!(node.count("sendrawtransaction", NodeStep::Arrived), 0);
+    assert_eq!(world.chain.locked().len(), 2, "no coin is planned twice");
+
+    let again = service.tick().await;
+    assert_eq!(refused(&again), Vec::<String>::new(), "the same tip");
+    let both = format!("withdrawal {one}: {SHORTAGE}; withdrawal {three}: {SHORTAGE}");
+    assert_eq!(standing(&again, Step::Withdrawals), both);
+    world.chain.mine_empty(1);
+    let next = ticks(&mut service, 2).await;
+    assert_eq!(refused(&next).len(), 2, "once at the new tip: {next:?}");
+    assert_eq!(standing(&next, Step::Withdrawals), both);
+}
+
+#[tokio::test]
+async fn a_refused_reversal_still_credits_deposits() {
+    let world = World::new().await;
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let (id, _, both, first, _, holder) = both_final(&world, &node).await;
+    drop(first);
+    let (mut service, faults) = through_faults(&world, holder).await;
+    let set = |change: fn(&mut Faults, u64)| change(&mut faults.lock().expect("the faults"), id);
+    set(|f, id| f.occurrences.push((WATCH, id)));
+    let credited = world.dispositions().await;
+    let address = credited[0]["identity"]["to"].as_str().expect("an address");
+    let bytes = |a: Value| a["tx"].as_str().expect("bytes").to_owned();
+    let paying: Vec<String> = world.attempts(id).await.into_iter().map(bytes).collect();
+    world.chain.replace(&both);
+    world.chain.mine_with(&paying);
+    world.chain.pay(address, PAID);
+    world.chain.mine(20);
+    let reports = ticks(&mut service, 3).await;
+    none_failed(&reports);
+    assert_eq!(world.dispositions().await.len(), credited.len() + 1);
+    let outcomes = listed_of(&world, id, "outcomes").await;
+    assert!(
+        outcomes.iter().all(|o| o["paid_twice"] == false),
+        "a withdrawal whose reversal was refused is left alone: {outcomes:?}"
+    );
+    assert_eq!(world.state(id).await.as_deref(), Some("completed"));
+    assert_eq!(refused(&reports).len(), 1, "{reports:?}");
+    let stands = standing(&reports, Step::Removals);
+    assert_eq!(stands, format!("withdrawal {id}: {NO_COMPLETION}"));
+
+    set(|f, _| f.occurrences.clear());
+    set(|f, id| f.fees.push((WATCH, id)));
+    let reports = ticks(&mut service, 4).await;
+    none_failed(&reports);
+    assert_eq!(refused(&reports).len(), 1, "{reports:?}");
+    let stands = standing(&reports, Step::Withdrawals);
+    assert_eq!(stands, format!("withdrawal {id}: {TWICE_FEE}"));
+    set(|f, _| f.fees.clear());
+    let mut block = String::new();
+    tick_until(&mut service, "the paid twice", async || {
+        let outcomes = listed_of(&world, id, "outcomes").await;
+        let twice = outcomes.iter().find(|o| o["paid_twice"] == true);
+        block = twice.map_or_else(String::new, |o| {
+            o["block"]["hash"].as_str().expect("a block").to_owned()
+        });
+        !block.is_empty()
+    })
+    .await;
+
+    set(|f, id| f.occurrences.push((WATCH, id)));
+    world.chain.replace(&block);
+    world.chain.mine(30);
+    let reports = ticks(&mut service, 3).await;
+    none_failed(&reports);
+    let stands = standing(&reports, Step::Removals);
+    let first = format!("withdrawal {id}: {NO_TWICE}");
+    assert_eq!(stands, first, "its reopening is not asked for after it");
+}
+
+#[tokio::test]
+async fn a_refused_completion_or_failure_leaves_its_withdrawal() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let (one, first, user) = given_up(&world, holder).await;
+    drop(first);
+    world.chain.mine(6);
+    let (mut service, faults) = through_faults(&world, holder).await;
+    let set = |change: fn(&mut Faults, u64), id| change(&mut faults.lock().expect("f"), id);
+    set(|f, id| f.fees.push((LISTED, id)), one);
+    let reports = ticks(&mut service, 3).await;
+    none_failed(&reports);
+    assert_eq!(refused(&reports).len(), 1, "{reports:?}");
+    let failed = format!("withdrawal {one}: {FAILED_FEE}");
+    assert_eq!(standing(&reports, Step::Withdrawals), failed);
+    assert!(listed_of(&world, one, "failures").await.is_empty());
+
+    set(|f, id| f.hidden.push((LISTED, id)), one);
+    ticks(&mut service, 1).await;
+    set(|f, _| f.hidden.clear(), one);
+    let back = ticks(&mut service, 1).await;
+    assert_eq!(
+        standing(&back, Step::Withdrawals),
+        "",
+        "not the pass before"
+    );
+    assert_eq!(refused(&back).len(), 0, "still the same tip: {back:?}");
+    set(|f, id| f.hidden.push((WATCH, id)), one);
+    let gone = ticks(&mut service, 1).await;
+    assert_eq!(refused(&gone).len(), 1, "forgotten with its withdrawal");
+    set(|f, _| f.hidden.clear(), one);
+
+    world
+        .chain
+        .pay(&user.address().await.expect("an address"), FUNDS);
+    world.chain.mine(6);
+    let to = world.chain.miner_address().to_string();
+    let two = user.withdraw_with(&to, AMOUNT, 2).await;
+    let three = user.withdraw_with(&to, AMOUNT, 3).await;
+    until_sent(&world, &mut service, two, 0).await;
+    until_sent(&world, &mut service, three, 0).await;
+    set(|f, id| f.fees.push((LISTED, id)), two);
+    world.chain.mine(6);
+    let reports = ticks(&mut service, 3).await;
+    none_failed(&reports);
+    assert_eq!(world.state(three).await.as_deref(), Some("completed"));
+    assert!(listed_of(&world, two, "outcomes").await.is_empty());
+    assert_eq!(refused(&reports).len(), 2, "{reports:?}");
+    let both = format!("{failed}; withdrawal {two}: {PAID_FEE}");
+    assert_eq!(standing(&reports, Step::Withdrawals), both);
+    set(|f, _| f.fees.clear(), one);
+    until_state(&world, &mut service, one, "failed").await;
+    until_state(&world, &mut service, two, "completed").await;
+}
+
+/// A send final before its `sent` completes without one; reopened, it is `in_flight`, from which
+/// the exchange takes no `sent` until it is final again.
+#[tokio::test]
+async fn a_refused_sent_leaves_its_withdrawal() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let mut first = World::custodian(world.client(), holder, world.chain.backend().await);
+    let (user, _) = world.funded_coins(&mut first, 2).await;
+    let (one, to) = world.withdraw(&user).await;
+    first.stop_after(Point::Recorded);
+    tick_until_stopped(&mut first, Point::Recorded).await;
+    drop(first);
+    world.chain.mine(6);
+    let mut service = World::custodian(world.client(), holder, world.chain.backend().await);
+    until_state(&world, &mut service, one, "completed").await;
+    let outcomes = listed_of(&world, one, "outcomes").await;
+    let two = user.withdraw_with(&to, AMOUNT, 2).await;
+    let block = outcomes[0]["block"]["hash"].as_str().expect("a block");
+    world.chain.replace(block);
+    world.chain.mine_empty(8);
+    let sent = until_sent(&world, &mut service, two, 0).await;
+    let reports = [sent, ticks(&mut service, 3).await].concat();
+    none_failed(&reports);
+    assert_eq!(refused(&reports).len(), 1, "{reports:?}");
+    let stands = standing(&reports, Step::Withdrawals);
+    assert_eq!(stands, format!("withdrawal {one}: {NOT_SENDING}"));
+    world.chain.mine_empty(6);
+    none_failed(&ticks(&mut service, 3).await);
+    assert_eq!(world.attempts(one).await.len(), 1, "it is left: no bump");
+    world.chain.mine(6);
+    until_state(&world, &mut service, one, "completed").await;
+}
+
+/// The answer alone is faked: the exchange writes nothing for a repeat of `prepared`, and a test
+/// journal never refuses one.
+#[tokio::test]
+async fn a_refused_repeat_of_prepared_records_nothing() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let mut first = World::custodian(world.client(), holder, world.chain.backend().await);
+    let (user, _) = world.funded_coins(&mut first, 2).await;
+    world.server.may_withdraw(&user).await;
+    let cells = [(None, Found::InFlight), (None, Found::Final)];
+    let made = journal_cells(&world, &mut first, &user, &cells).await;
+    drop(first);
+    world.chain.send_raw(&made[1].3.tx);
+    world.chain.mine(6);
+    world.chain.send_raw(&made[0].3.tx);
+    let rewriter = Rewriter::start(&world.pki, world.server.custody_port).await;
+    rewriter.answer_status("/internal/v1/prepared", 409);
+    rewriter.rewrite("/internal/v1/prepared", |body| {
+        *body = json!({"code": "refused", "reason": "other terms"});
+    });
+    let client = world.pki.client_of(rewriter.port);
+    let mut service = World::custodian(client, holder, world.chain.backend().await);
+    let reports = ticks(&mut service, 3).await;
+    none_failed(&reports);
+    assert_eq!(refused(&reports).len(), 1, "{reports:?}");
+    assert_eq!(world.state(made[1].2).await.as_deref(), Some("completed"));
+    let left = &world.attempts(made[0].2).await[0];
+    assert_eq!(results(left), Vec::<String>::new(), "no broadcast record");
+    assert_eq!(left["sent"], false, "nor a sent: the withdrawal is left");
+}
+
+/// Each answer but a refusal ends the pass at the first of the final withdrawals, whose completion
+/// the exchange has written: the ones after it wait.
+#[tokio::test]
+async fn a_lost_lease_or_answer_still_ends_the_pass() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let mut first = World::custodian(world.client(), holder, world.chain.backend().await);
+    let (user, _) = world.funded_coins(&mut first, 4).await;
+    world.server.may_withdraw(&user).await;
+    let to = world.chain.miner_address().to_string();
+    let mut ids = Vec::new();
+    for n in 1..=4 {
+        ids.push(user.withdraw_with(&to, AMOUNT, n).await);
+    }
+    for id in &ids {
+        until_sent(&world, &mut first, *id, 0).await;
+    }
+    drop(first);
+    world.chain.mine(6);
+    let path = "/internal/v1/completed";
+    let answers = [Some((409, "lease")), Some((503, "unavailable")), None];
+    for (n, answer) in answers.into_iter().enumerate() {
+        let port = if let Some((status, code)) = answer {
+            let rewriter = Rewriter::start(&world.pki, world.server.custody_port).await;
+            rewriter.answer_status(path, status);
+            rewriter.rewrite(path, move |body| *body = json!({"code": code}));
+            rewriter.port
+        } else {
+            let loser = Loser::start(&world.pki, world.server.custody_port).await;
+            loser.lose_next(path);
+            loser.port
+        };
+        let client = world.pki.client_of(port);
+        let mut service = World::custodian(client, holder, world.chain.backend().await);
+        let mut reports = service.tick().await;
+        if reports[0].end == End::NewGeneration {
+            reports = service.tick().await;
+        }
+        let ended = match &reports[0].end {
+            End::LeaseLost => n == 0,
+            End::Failed { step, .. } => n > 0 && *step == Step::Withdrawals,
+            _ => false,
+        };
+        assert!(ended, "{answer:?}: {reports:?}");
+        for (i, id) in ids.iter().enumerate() {
+            let done = world.state(*id).await.as_deref() == Some("completed");
+            assert_eq!(done, i <= n, "{answer:?}: withdrawal {id}: {reports:?}");
+        }
+    }
 }

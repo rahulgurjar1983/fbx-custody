@@ -327,6 +327,17 @@ keeps the last reason. Another part's lease, a drop or a dead thread stops it fo
   service -- an_exchange_restart a_dead_monitor a_pause a_sick_instance a_standby a_suspension`:
   `PASS`; then `check/exchange.sh stop`.
 
+## A refused withdrawal write leaves only its withdrawal (spec 6 slice S6a part 3b-5a)
+
+The exchange's 409 `refused` on `prepared`, `sent`, `completed`, `failed`, `paid_twice` or a reversal
+no longer ends the pass. It pages when new, then once at each new tip; refused twice the same way, it
+stands in the pass's report. A refused `broadcast` record, a lost lease and any other error still end
+the pass. The hot service behaves so too.
+
+- Verify: `eval "$(check/bitcoind.sh)" && eval "$(check/exchange.sh)"`, then `cargo test -p
+  fbx-custody-service --locked --test withdrawals -- a_shortage a_refused a_lost_lease`: `PASS`; then
+  `check/exchange.sh stop`.
+
 ## The token's own decode (spec 6 slice S5c part 2e-2b)
 
 `JournaledAttempt::restored` takes the backend, as `&dyn Restore`, not decoded bytes. It hands the
