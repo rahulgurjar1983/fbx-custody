@@ -2079,6 +2079,42 @@ async fn a_send_the_live_cancel_does_not_take_gets_one_more_cancel() {
     }
 }
 
+/// Three live sends apart, and a stranger's spend of the first one's coin ends their cancel too: the
+/// two that are left get one more.
+#[tokio::test]
+async fn a_dead_cancel_of_sends_apart_gives_way_to_one_more() {
+    let world = World::new().await;
+    let holder = Holder::random();
+    let (id, _to, _user, first) = prepared_and_stopped(&world, holder, 3).await;
+    let (txid, block) = final_stranger(&world, &first, None);
+    let theirs = raw_tx(&world, &txid, &block);
+    let node = NodeProxy::start(&world.chain.node.rpc_url()).await;
+    let mut service = world.service_through(holder, &node).await;
+    until_sent(&world, &mut service, id, 1).await;
+    let second = world.attempts(id).await[1].clone();
+    final_stranger(&world, &second, None);
+    until_sent(&world, &mut service, id, 2).await;
+    world.chain.replace(&block);
+    world.chain.mine_empty(13);
+    none_failed(&ticks(&mut service, 3).await);
+    let mut made = vec!["send", "send", "send", "cancel"];
+    assert_eq!(kinds(&world, id).await, made);
+    world.chain.mine_with(&[theirs]);
+    world.chain.mine_empty(5);
+    for _ in 0..2 {
+        none_failed(&ticks(&mut service, 3).await);
+        world.chain.mine_empty(1);
+    }
+    made.push("cancel");
+    assert_eq!(kinds(&world, id).await, made);
+    let attempts = world.attempts(id).await;
+    let mut coins = [1, 2]
+        .map(|n: usize| spent_by(&world, &attempts[n]["tx"]))
+        .concat();
+    coins.sort();
+    assert_eq!(spent_by(&world, &attempts[4]["tx"]), coins);
+}
+
 /// Ticks `service` until attempt `index` of withdrawal `id` is sent.
 async fn until_sent(world: &World, service: &mut Custodian, id: u64, index: usize) -> Vec<Report> {
     tick_until(
