@@ -15,6 +15,8 @@ use std::time::Duration;
 use common::{
     Answerer, Authority, Pki, Proxy, REGTEST, Redirector, Rewriter, Server, owner_file, poll,
 };
+use fbx_custody_service::pass::{End, Point, Reconciliation, Report, Step};
+use fbx_custody_service::progress::{PROGRESS_BOUND, Progress, START_BOUND};
 use fbx_custody_service::{
     AssetLimits, Clock, Epoch, Exchange, Gate, Generation, HELD_LINE_EVERY, Held, Holder, Journal,
     JournalRail, Lease, MarketLimits, NotHeld, Position, Renewal, SystemClock, TICK, TestClock,
@@ -889,9 +891,16 @@ impl Epochs {
         self.passed(lease.take(&client)).await.expect("taken")
     }
 
+    /// The next answer, which a request not sent within 10 s never gives.
+    async fn answer(&mut self) -> Answer {
+        let answer = tokio::time::timeout(Duration::from_secs(10), self.coming.recv()).await;
+        let answer = answer.expect("a lease request within 10 s");
+        answer.expect("an answer")
+    }
+
     async fn passed<T>(&mut self, call: impl Future<Output = T>) -> T {
         let pass = async {
-            let (answer, back) = self.coming.recv().await.expect("an answer");
+            let (answer, back) = self.answer().await;
             back.send(answer).expect("the answer goes on");
         };
         tokio::join!(call, pass).0
@@ -905,7 +914,7 @@ impl Epochs {
             let renewed = lease.renew_epoch(&client, &epoch).await;
             format!("{renewed:?}")
         });
-        (renewal, self.coming.recv().await.expect("an answer"))
+        (renewal, self.answer().await)
     }
 
     /// Notes `case` as wrong unless `epoch` is not held, its renewal is refused with no request
@@ -1075,7 +1084,7 @@ impl Epochs {
     async fn taking(&mut self) -> (tokio::task::JoinHandle<Result<Epoch, NotHeld>>, Answer) {
         let (mut lease, client) = (self.lease.clone(), self.client.clone());
         let taking = tokio::spawn(async move { lease.take(&client).await });
-        (taking, self.coming.recv().await.expect("an answer"))
+        (taking, self.answer().await)
     }
 
     /// Notes `case` as wrong unless a take answered after a clone took `epoch` gave no epoch and
@@ -1222,7 +1231,7 @@ async fn an_epoch_reads_its_clock_under_the_lock() {
             }
         });
         if answered {
-            let (answer, back) = on.coming.recv().await.expect("an answer");
+            let (answer, back) = on.answer().await;
             clock.set();
             back.send(answer).expect("the answer goes on");
         }
@@ -1235,6 +1244,217 @@ async fn an_epoch_reads_its_clock_under_the_lock() {
         outside.is_empty(),
         "the clock is read outside the lease's lock: {outside:?}"
     );
+}
+
+/// How often the lease's lock was taken, as its `Debug` shows the count without taking it.
+fn locks<C: std::fmt::Debug>(lease: &Lease<C>) -> u64 {
+    let shown = format!("{lease:?}");
+    let count = shown.split_once("locks: ").expect("a test build counts").1;
+    let digits = count.split(|c: char| !c.is_ascii_digit()).next();
+    digits.and_then(|n| n.parse().ok()).expect("a count")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_publishes_and_numbers_its_epoch_in_one_step() {
+    let (_pki, _server, mut on) = epochs().await;
+    let before = locks(&on.lease);
+    on.take().await;
+    let taken = locks(&on.lease).saturating_sub(before);
+    assert_eq!(
+        taken, 2,
+        "once before its request, once for all it does after"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handle_ends_only_the_epoch_it_was_given() {
+    let (_pki, _server, mut on) = epochs().await;
+    let first = on.first().await;
+    let handle = on.lease.handle();
+    assert_eq!(handle.epoch().as_ref(), Some(&first), "it reads the epoch");
+    on.clock.advance(LEASE);
+    assert!(!handle.holds(&first) && handle.epoch().is_none(), "lapsed");
+    let second = on.take().await;
+    let ended = handle.end(&first);
+    assert!(
+        !ended && handle.holds(&second) && handle.epoch().as_ref() == Some(&second),
+        "a stale owner's cleanup leaves the next epoch: {:?}",
+        on.lease.history()
+    );
+    assert!(handle.end(&second), "its own epoch it ends");
+    assert!(!on.lease.holds(&second) && handle.epoch().is_none());
+    assert!(!handle.end(&second), "and only once");
+}
+
+const RAIL: &str = "BTC/bitcoin-regtest";
+
+/// A pass over `rail` that ended with `end`, its gate having answered `backup`.
+fn pass(rail: &str, end: End, backup: Option<Verdict>) -> Vec<Report> {
+    vec![Report {
+        rail: rail.to_owned(),
+        end,
+        pages: Vec::new(),
+        pending: Vec::new(),
+        backup,
+    }]
+}
+
+fn reconciliation(end: End) -> Vec<Reconciliation> {
+    vec![Reconciliation {
+        asset: "BTC".to_owned(),
+        end,
+        reading: None,
+        difference: None,
+        pages: Vec::new(),
+    }]
+}
+
+/// Every way a pass or a reconciliation ends that is not complete.
+fn incomplete() -> [End; 8] {
+    [
+        End::NotHolding,
+        End::LeaseLost,
+        End::NewGeneration,
+        End::TipMoved(Step::Deposits),
+        End::Stopped(Point::Planned),
+        End::OverBound,
+        End::ShortLease { call: "broadcast" },
+        End::Failed {
+            step: Step::Reads,
+            detail: String::new(),
+        },
+    ]
+}
+
+/// The progress of a monitor over `rails`, new at 0 s on a clock of its own.
+fn progress(rails: &[&str]) -> (TestClock, Progress<TestClock>) {
+    let clock = TestClock::default();
+    let lease = Lease::new(Holder::random(), clock.clone());
+    let rails: Vec<String> = rails.iter().map(|&rail| rail.to_owned()).collect();
+    (clock, Progress::new(&lease, &rails).expect("a rail"))
+}
+
+#[test]
+fn only_a_complete_round_is_progress() {
+    let mut wrong = Vec::new();
+    let lease = Lease::new(Holder::random(), TestClock::default());
+    if Progress::new(&lease, &[]).is_ok() {
+        wrong.push("a monitor of no rail is taken".to_owned());
+    }
+    let ends = incomplete().map(|end| (end, None)).into_iter();
+    let unverified = [Verdict::NoVerifiedRun, Verdict::NewGeneration];
+    let clean = unverified.map(|verdict| (End::Clean, Some(verdict)));
+    for (end, backup) in ends.chain(clean) {
+        let case = format!("{end:?}, {backup:?}");
+        let (_, on) = progress(&[RAIL]);
+        on.passes(&pass(RAIL, End::Clean, None));
+        on.passes(&pass(RAIL, end.clone(), backup.clone()));
+        on.reconciled(&reconciliation(End::Clean));
+        if on.deadline() != START_BOUND {
+            wrong.push(format!("the pass, {case}: due at {:?}", on.deadline()));
+        }
+        let (_, on) = progress(&[RAIL]);
+        on.reconciled(&reconciliation(End::Clean));
+        on.reconciled(&reconciliation(end));
+        on.passes(&pass(RAIL, End::Clean, None));
+        if backup.is_none() && on.deadline() != START_BOUND {
+            wrong.push(format!("reconciled, {case}: due at {:?}", on.deadline()));
+        }
+    }
+    let other = "BTC/bitcoin";
+    let (_, on) = progress(&[RAIL, other]);
+    for _ in 0..3 {
+        on.passes(&[]);
+        on.passes(&pass(RAIL, End::Clean, None));
+        on.passes(&pass("ETH/ethereum", End::Clean, None));
+        on.reconciled(&reconciliation(End::Clean));
+    }
+    if on.deadline() != START_BOUND {
+        wrong.push(format!("a rail left out: due at {:?}", on.deadline()));
+    }
+    on.passes(&pass(other, End::Clean, None));
+    assert_eq!(on.deadline(), PROGRESS_BOUND, "control: the rail left out");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_round_is_due_from_its_oldest_check_and_a_passed_deadline_stands() {
+    let (clock, on) = progress(&[RAIL]);
+    assert_eq!(on.backup(), None, "no round yet");
+    on.passes(&pass(RAIL, End::Clean, Some(Verdict::Outside)));
+    clock.advance(Duration::from_secs(40));
+    on.reconciled(&reconciliation(End::Clean));
+    let due = (on.deadline(), on.backup());
+    let behind = (PROGRESS_BOUND, Some(Verdict::Outside));
+    assert_eq!(due, behind, "a backup behind is progress, and is told");
+    clock.advance(Duration::from_secs(60));
+    on.reconciled(&reconciliation(End::Clean));
+    on.passes(&pass(RAIL, End::Clean, Some(Verdict::Inside)));
+    let next = Duration::from_secs(100).saturating_add(PROGRESS_BOUND);
+    assert_eq!((on.deadline(), on.backup()), (next, Some(Verdict::Inside)));
+    clock.advance(PROGRESS_BOUND);
+    on.passes(&pass(RAIL, End::Clean, None));
+    on.reconciled(&reconciliation(End::Clean));
+    assert_eq!(on.deadline(), next, "a round at the deadline is too late");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_renewal_is_published_after_the_progress_deadline() {
+    let (_pki, _server, mut on) = epochs().await;
+    let client = on.client.clone();
+    for (case, whole, due) in [
+        ("a complete round, then none", true, 150),
+        ("none", false, 120),
+    ] {
+        let epoch = on.first().await;
+        let progress = Progress::new(&on.lease, &[RAIL.to_owned()]).expect("a rail");
+        progress.passes(&pass(RAIL, End::Clean, None));
+        if whole {
+            progress.reconciled(&reconciliation(End::Clean));
+        }
+        let mut lease = on.lease.clone();
+        for _ in 1..due / 10 - 1 {
+            on.clock.advance(Duration::from_secs(10));
+            progress.passes(&pass(RAIL, End::Clean, None));
+            let renewed = on.passed(lease.renew_while(&client, &epoch, &progress));
+            renewed.await.expect("renewed before the deadline");
+        }
+        on.clock.advance(Duration::from_secs(10));
+        let (mut last, sent, held) = (lease.clone(), client.clone(), epoch.clone());
+        let renewal = tokio::spawn(async move { last.renew_while(&sent, &held, &progress).await });
+        let (answer, back) = on.answer().await;
+        on.clock.advance(Duration::from_secs(10));
+        assert!(lease.holds(&epoch), "control: the lease itself runs on");
+        back.send(answer).expect("the answer goes on");
+        let renewed = renewal.await.expect("the renewal");
+        if renewed != Err(NotHeld::NoProgress) {
+            on.wrong.push(format!("{case}: the renewal: {renewed:?}"));
+        }
+        let mut read = vec![0];
+        read.extend((30..=due + 10).step_by(10));
+        read.push(0);
+        on.over(case, &epoch, &read).await;
+    }
+
+    let epoch = on.first().await;
+    let progress = Progress::new(&on.lease, &[RAIL.to_owned()]).expect("a rail");
+    let mut lease = on.lease.clone();
+    for _ in 0..5 {
+        on.clock.advance(Duration::from_secs(20));
+        let renewed = on.passed(lease.renew_while(&client, &epoch, &progress));
+        renewed.await.expect("renewed before the deadline");
+    }
+    on.clock.advance(Duration::from_secs(20));
+    let asked = tokio::select! {
+        biased;
+        renewed = lease.renew_while(&client, &epoch, &progress) => format!("{renewed:?}"),
+        _ = on.coming.recv() => "a request was sent".to_owned(),
+    };
+    if asked != "Err(NoProgress)" || lease.holds(&epoch) {
+        on.wrong
+            .push(format!("at the deadline before a request: {asked}"));
+    }
+    assert!(on.wrong.is_empty(), "{}", on.wrong.join("\n"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
