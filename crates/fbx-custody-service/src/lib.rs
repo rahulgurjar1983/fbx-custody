@@ -2309,10 +2309,11 @@ pub enum WalletState {
     Removed,
 }
 
-/// Why no first broadcast of a payment starts, by one [`RailState`].
+/// Why no first broadcast of a payment starts, by one [`RailState`]. A `destination` stops a repeat
+/// too, a pause alone does not (spec 3a-3, 6h).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stop {
-    /// `destination`, or `paused` when the pause alone stops it.
+    /// `destination`, or `paused` when the pause alone is why.
     pub cause: &'static str,
     why: String,
     next: &'static str,

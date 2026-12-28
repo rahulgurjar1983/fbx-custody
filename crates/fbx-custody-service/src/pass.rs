@@ -20,9 +20,9 @@ use fbx_custody_api::{
 use crate::Renewal;
 use crate::{
     Attempt, CallError, Clock, Dispatch, Disposition, Evidence, Exchange, Fenced, Gate,
-    JournaledAttempt, Landing, Lease, Posted, Proven, Reading, Recorded, Restored, Reversal,
-    Sealed, Standing, Verdict, Watch, Watched, Withdrawal, WithdrawalState, dispatch, known,
-    not_recorded,
+    JournaledAttempt, Landing, Lease, Posted, Proven, RailState, Reading, Recorded, Restored,
+    Reversal, Sealed, Standing, Stop, Verdict, Watch, Watched, Withdrawal, WithdrawalState,
+    dispatch, known, not_recorded,
 };
 
 /// Confirmations that make a block final (spec 3, "Finality").
@@ -371,6 +371,8 @@ impl<C: Clock, B: CustodyWrite + Sync> Service<C, B> {
                 refused: HashSet::new(),
                 standing: BTreeMap::new(),
                 pilot_rules: false,
+                state: None,
+                published: Vec::new(),
                 started,
                 stop: self.stop,
                 token: 0,
@@ -811,6 +813,11 @@ struct Run<'a, C, B, P> {
     refused: HashSet<Step>,
     standing: BTreeMap<Step, String>,
     pilot_rules: bool,
+    /// The rail's state as this pass read it last.
+    state: Option<RailState>,
+    /// The payments the network once had, by withdrawal, attempt and txid, that this pass found
+    /// neither final nor dead.
+    published: Vec<(u64, u32, String)>,
     started: Duration,
     stop: Option<Point>,
     token: i64,
@@ -1113,17 +1120,52 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         Ok(())
     }
 
-    /// Whether `rail_state`, read now, stops a first broadcast of `signed` (`RailState::stops`), which
-    /// pages on the cadence of a refused write. That refuses neither `sent` nor a completion. A
-    /// failed read ends the pass. The destination is the address the bytes pay. Only a test journal has
-    /// none to ask for: `watch` shows no withdrawal's authorizations, and `rail_state` no owner wallet
-    /// (spec 3a-3, 6d). The page says what is known of `signed`, from what this pass has read (`has`):
-    /// it asks the node nothing.
-    async fn stopped(&mut self, id: u64, signed: &Signed, has: bool) -> Result<bool, End> {
-        let read = self.exchange.rail_state(&self.rail.id, self.lease.bound());
-        let state = match read.await {
-            Ok(state) => state,
-            Err(e) => return Err(self.exchange_failed(Step::Withdrawals, &e)),
+    /// Whether `rail_state` stops a broadcast of `signed` ([`Self::stop_of`]), which pages on the
+    /// cadence of a refused write. That refuses neither `sent` nor a completion. A state this pass has
+    /// read may keep the bytes; only one read now lets them go. A failed read ends the pass. The page
+    /// says what is known of `signed`, from what this pass has read (`has`): it asks the node nothing.
+    async fn stopped(
+        &mut self,
+        id: u64,
+        signed: &Signed,
+        has: bool,
+        again: bool,
+    ) -> Result<bool, End> {
+        let mut stop = self.stop_of(signed, again)?;
+        if stop.is_none() {
+            self.read_state().await?;
+            stop = self.stop_of(signed, again)?;
+        }
+        let Some(stop) = stop else {
+            return Ok(false);
+        };
+        let (n, txid) = (signed.attempt, &signed.txid);
+        let known = if again {
+            let has = if has { "has" } else { "does not have" };
+            format!(
+                "attempt {n} was broadcast and cannot be taken back, the network may still have it: look up {txid}; the node {has} it now"
+            )
+        } else if self.handed.contains_key(&(id, n)) {
+            format!(
+                "attempt {n} was handed to the node and no broadcast is recorded: look up {txid}"
+            )
+        } else {
+            let first = self.prepared.get(&(id, n)).is_some_and(Posted::first);
+            known(signed, first, has)
+        };
+        let why = format!("{known}; {}", stop.says("this service", has));
+        self.page_at_tip(id, stop.cause, why);
+        Ok(true)
+    }
+
+    /// What the state this pass read last, if any, has against a broadcast of `signed`
+    /// ([`RailState::stops`]). A pause alone stops no bytes the network once had (`again`): holding
+    /// them back would not take them back (spec 3a-3, 6h). The destination is the address the bytes
+    /// pay. Only a test journal has none to ask for: `watch` shows no withdrawal's authorizations, and
+    /// `rail_state` no owner wallet (spec 3a-3, 6d).
+    fn stop_of(&mut self, signed: &Signed, again: bool) -> Result<Option<Stop>, End> {
+        let Some(state) = &self.state else {
+            return Ok(None);
         };
         let to = if self.pilot_rules || !state.wallets.is_empty() {
             match self.rail.backend.payment(signed) {
@@ -1133,25 +1175,48 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         } else {
             None
         };
-        let Some(stop) = state.stops(to.as_ref()) else {
-            return Ok(false);
-        };
-        let (n, txid) = (signed.attempt, &signed.txid);
-        let known = if self.handed.contains_key(&(id, n)) {
-            format!(
-                "attempt {n} was handed to the node and no broadcast is recorded: look up {txid}"
-            )
-        } else {
-            let first = self.prepared.get(&(id, n)).is_some_and(Posted::first);
-            known(signed, first, has)
-        };
-        let why = format!("{known}; {}", stop.says("this service", has));
-        let write = (Step::Withdrawals, id, stop.cause, why.clone());
-        let kept = self.writes.entry(write).or_default();
-        if kept.paged.replace(self.tip.clone()).as_ref() != Some(&self.tip) {
-            self.page(stop.cause, format!("withdrawal {id}: {why}"));
+        let stop = state.stops(to.as_ref());
+        Ok(stop.filter(|stop| !again || stop.cause != "paused"))
+    }
+
+    async fn read_state(&mut self) -> Result<(), End> {
+        let read = self.exchange.rail_state(&self.rail.id, self.lease.bound());
+        match read.await {
+            Ok(state) => self.state = Some(state),
+            Err(e) => return Err(self.exchange_failed(Step::Withdrawals, &e)),
         }
-        Ok(true)
+        Ok(())
+    }
+
+    /// Pages `why` of withdrawal `id` as `cause`, when it is new and then once at each new tip.
+    fn page_at_tip(&mut self, id: u64, cause: &'static str, why: String) {
+        let page = format!("withdrawal {id}: {why}");
+        let kept = self.writes.entry((Step::Withdrawals, id, cause, why));
+        let paged = kept.or_default().paged.replace(self.tip.clone());
+        if paged.as_ref() != Some(&self.tip) {
+            self.page(cause, page);
+        }
+    }
+
+    /// On a paused rail, a page for each payment the network once had and that can still confirm: the
+    /// pause stops none of them, and whoever paused must not think so (spec 3a-3, 6h). It is the pass's
+    /// last step, on the state the pass has, else on one read; a test journal is never paused.
+    async fn told_of_published(&mut self) -> Result<(), End> {
+        let published = std::mem::take(&mut self.published);
+        if self.state.is_none() && self.pilot_rules && !published.is_empty() {
+            self.read_state().await?;
+        }
+        let causes = self.state.as_ref().map(|state| state.paused.join(", "));
+        let Some(causes) = causes.filter(|causes| !causes.is_empty()) else {
+            return Ok(());
+        };
+        for (id, n, txid) in published {
+            let why = format!(
+                "the rail is paused ({causes}), which does not stop attempt {n}: it was broadcast before, so it may be sent again and may confirm: look up {txid}"
+            );
+            self.page_at_tip(id, "paused_repeat", why);
+        }
+        Ok(())
     }
 
     /// Whether a refused write made this pass leave withdrawal `id`.
@@ -1261,7 +1326,8 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         self.withdrawals(&listed).await?;
         self.paid_twice(&watch).await?;
         self.writes_settled(Step::Withdrawals);
-        self.pending().await
+        self.pending().await?;
+        self.told_of_published().await
     }
 
     /// Adds to `listed` each `ambiguous` withdrawal `watch` shows, which `withdrawals` never
@@ -1551,6 +1617,13 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
                 if let Status::InFlight { confirmations, .. } = status {
                     self.flying
                         .push((withdrawal.id, attempt.attempt, confirmations));
+                }
+                if matches!(status, Status::InFlight { .. } | Status::NotSent)
+                    && attempt.kind != AttemptKind::Cancel
+                    && attempt.broadcasts.contains(&Recorded::Broadcast)
+                {
+                    let txid = signed.txid.clone();
+                    self.published.push((withdrawal.id, attempt.attempt, txid));
                 }
                 journaled.push((withdrawal.id, attempt, signed, status));
             }
@@ -3394,10 +3467,11 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
     }
 
     /// The tip at which `attempt`'s bytes may go to the node now. `None` when they went at this tip
-    /// and their record was refused, or when [`Self::stopped`] keeps a first broadcast: on a paused
-    /// rail the writer takes only the record of a cancel or of an attempt with a `broadcast` result,
-    /// its newest or not, and a cancel pays the house. `rail_state` is read last, so only a pause or
-    /// a removal journaled before the node call can meet bytes that are out.
+    /// and their record was refused, or when [`Self::stopped`] keeps them: a first broadcast or a
+    /// repeat to a destination that is not `active`, and a first one on a paused rail. There the writer
+    /// takes only the record of a cancel or of an attempt with a `broadcast` result, its newest or not,
+    /// and a cancel pays the house. `rail_state` is read last, so only a pause or a removal journaled
+    /// before the node call can meet bytes that are out.
     async fn goes_at(
         &mut self,
         id: u64,
@@ -3412,8 +3486,8 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         if matches!(self.handed.get(&(id, attempt.attempt)), Some(Some(at)) if *at == tip) {
             return Ok(None);
         }
-        let first = !attempt.broadcasts.contains(&Recorded::Broadcast);
-        if first && attempt.kind != AttemptKind::Cancel && self.stopped(id, signed, has).await? {
+        let again = attempt.broadcasts.contains(&Recorded::Broadcast);
+        if attempt.kind != AttemptKind::Cancel && self.stopped(id, signed, has, again).await? {
             return Ok(None);
         }
         Ok(Some(tip))
