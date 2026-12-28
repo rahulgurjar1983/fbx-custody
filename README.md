@@ -368,6 +368,18 @@ test journal, which has no owner wallets, pays as before.
   fbx-custody-service --locked --test withdrawals -- a_removed a_rail_state a_cancel_still`: `PASS`;
   then `check/exchange.sh stop`.
 
+## The manual adapter records a payment the node already has (spec 6 slice S6a part 3b-5f)
+
+When the node has the attempt's bytes and the wallet was removed or the rail paused since, the same
+command records them and hands the node nothing: `broadcast` and `sent`, or `sent` alone on the paused
+rail. A closing rail still pays a withdrawal already prepared. A send needs 10 s of lease left. After a
+removal the text says that all the attempt's coins stay locked, that nothing closes it yet, and that
+adding the wallet again makes it payable.
+
+- Verify: `eval "$(check/bitcoind.sh)" && eval "$(check/exchange.sh)"`, then `cargo test -p
+  fbx-custody-manual --locked --test session -- a_payment_the_node a_closing_rail too_little a_removed`:
+  `PASS`; then `check/exchange.sh stop`.
+
 ## The token's own decode (spec 6 slice S5c part 2e-2b)
 
 `JournaledAttempt::restored` takes the backend, as `&dyn Restore`, not decoded bytes. It hands the
