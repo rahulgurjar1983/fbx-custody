@@ -23,7 +23,8 @@ use fbx_custody_service::pass::RPC_BOUND;
 use fbx_custody_service::{
     Attempt, CallError, Clock, Epoch, Exchange, FIRST_CALL_BOUND, Fenced, Gate, Gated,
     JournaledAttempt, Learned, Lease, NotHeld, Posted, Prepared, RailState, Restore, Restored,
-    Sealed, Stop, Verdict, VerifiedRun, Watch, Withdrawal, WithdrawalState, known, not_recorded,
+    Sealed, Stop, Verdict, VerifiedRun, Watch, Withdrawal, WithdrawalState, known, node_has,
+    not_recorded,
 };
 use tokio::sync::watch;
 
@@ -442,11 +443,6 @@ fn stopped(rail: &str, state: &RailState, standing: &str) -> Ended {
     ))
 }
 
-/// Whether the node has the attempt: in its mempool or in a block.
-const fn has(status: &Status) -> bool {
-    matches!(status, Status::InFlight { .. } | Status::Final { .. })
-}
-
 fn detail(error: &CustodyError) -> String {
     match error {
         CustodyError::Decode { detail, .. } => detail.clone(),
@@ -754,7 +750,7 @@ where
         {
             let signed = restored.signed();
             let status = unless_lost(&mut self.seen, self.session.node.status(signed)).await?;
-            if status.is_ok_and(|status| has(&status)) {
+            if status.is_ok_and(|status| node_has(&status)) {
                 return self.record(id, signed, state, &stop).await;
             }
         }
@@ -865,16 +861,16 @@ where
                 "withdrawal {id}: attempt {n} may be on the network: look up {txid}; the node did not say, and this session handed it nothing; run the same command again once it answers"
             ))
         })?;
-        if has(&status) {
+        if node_has(&status) {
             return Err(self.record(id, signed, &state, &stop).await?);
         }
-        let known = known(signed, first, &status);
+        let known = known(signed, first, false);
         let next = if stop.cause == "paused" {
             "; after the resume run the same command again"
         } else {
             ""
         };
-        let why = stop.why;
+        let why = stop.says("this command", false);
         Err(Ended::Refused(format!(
             "withdrawal {id}: {known}; {why}{next}"
         )))
