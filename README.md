@@ -348,6 +348,17 @@ pause in the last gap the page says the bytes are out. The hot service behaves s
   fbx-custody-service --locked --test withdrawals -- a_pause a_refused_broadcast`: `PASS`; then
   `check/exchange.sh stop`.
 
+## No first broadcast from the manual adapter on a paused rail or to a removed destination (spec 6 slice S6a part 3b-5d)
+
+After its wait for the backup, in a fresh session and in a resumed one, the manual adapter reads
+`rail_state` right before the broadcast. On a paused rail, or when the destination is not an `active`
+owner wallet, no bytes go out, and the text says what is known of them and what to do next. The
+service does not check the destination yet (slice 3b-5e).
+
+- Verify: `eval "$(check/bitcoind.sh)" && eval "$(check/exchange.sh)"`, then `cargo test -p
+  fbx-custody-manual --locked --test session -- a_pause a_removed a_rail_state`: `PASS`; then
+  `check/exchange.sh stop`.
+
 ## The token's own decode (spec 6 slice S5c part 2e-2b)
 
 `JournaledAttempt::restored` takes the backend, as `&dyn Restore`, not decoded bytes. It hands the
