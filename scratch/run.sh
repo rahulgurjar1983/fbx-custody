@@ -5,6 +5,14 @@ suite() { cargo +1.96.0 test -p fbx-custody-service --locked --test withdrawals 
 say() { echo "$*" | tee -a "$GITHUB_STEP_SUMMARY"; }
 clean() { git checkout -q HEAD -- crates; }
 case "$1" in
+  red)
+    git fetch -q origin "$2" 2>/dev/null; git checkout -q "$2" -- crates || exit 1
+    # shellcheck disable=SC2086
+    suite $new >red.log; code=$?
+    grep -E "^error|^test |panicked at" -A3 red.log | cut -c1-1500
+    say "red at $2: exit $code: $(grep '^test result' red.log)"
+    clean; [ "$code" = 101 ]
+    ;;
   mutants)
     left=0; n=0
     mapfile -t names < <(python3 scratch/mutate.py list)

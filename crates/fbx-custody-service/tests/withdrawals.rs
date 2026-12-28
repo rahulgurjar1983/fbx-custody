@@ -5426,12 +5426,13 @@ async fn until_state(world: &World, service: &mut Custodian, id: u64, state: &st
     .await;
 }
 
-const SHORTAGE: &str = "prepared: an attempt on a paused asset's rail";
+/// The client withholds every reason with an apostrophe in it.
+const SHORTAGE: &str = "prepared: reason withheld";
 const NO_COMPLETION: &str = "reopened: a reopening of no live completion of the withdrawal";
 const NO_TWICE: &str = "paid_twice_reversed: a reversal of no paid-twice record of the withdrawal";
-const TWICE_FEE: &str = "paid_twice: a network_fee other than the attempt's prepared one";
-const FAILED_FEE: &str = "failed: a network_fee other than our attempts' among the spenders";
-const PAID_FEE: &str = "completed: a network_fee other than the attempt's prepared one";
+const TWICE_FEE: &str = "paid_twice: reason withheld";
+const FAILED_FEE: &str = "failed: reason withheld";
+const PAID_FEE: &str = "completed: reason withheld";
 const NOT_SENDING: &str =
     "sent: a sent from sending naming the newest prepared attempt not yet sent";
 
@@ -5470,8 +5471,8 @@ async fn a_shortage_refuses_one_send_and_completes_the_other() {
     let told = refused(&first);
     assert_eq!(told.len(), 2, "one page for each: {told:?}");
     for (page, id) in told.iter().zip([one, three]) {
-        assert!(page.contains(&format!("withdrawal {id}: ")), "{page}");
-        assert!(page.contains("a paused asset's rail"), "{page}");
+        let named = format!("withdrawal {id}: prepared: ");
+        assert!(page.starts_with(&named), "{page}");
         assert!(world.attempts(id).await.is_empty(), "nothing is journaled");
     }
     assert_eq!(node.count("sendrawtransaction", NodeStep::Arrived), 0);
@@ -5498,7 +5499,10 @@ async fn a_refused_reversal_still_credits_deposits() {
     set(|f, id| f.occurrences.push((WATCH, id)));
     let credited = world.dispositions().await;
     let address = credited[0]["identity"]["to"].as_str().expect("an address");
+    let bytes = |a: Value| a["tx"].as_str().expect("bytes").to_owned();
+    let paying: Vec<String> = world.attempts(id).await.into_iter().map(bytes).collect();
     world.chain.replace(&both);
+    world.chain.mine_with(&paying);
     world.chain.pay(address, PAID);
     world.chain.mine(20);
     let reports = ticks(&mut service, 3).await;
@@ -5617,6 +5621,7 @@ async fn a_refused_sent_leaves_its_withdrawal() {
     let two = user.withdraw_with(&to, AMOUNT, 2).await;
     let block = outcomes[0]["block"]["hash"].as_str().expect("a block");
     world.chain.replace(block);
+    world.chain.mine_empty(8);
     let sent = until_sent(&world, &mut service, two, 0).await;
     let reports = [sent, ticks(&mut service, 3).await].concat();
     none_failed(&reports);
