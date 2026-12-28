@@ -5428,6 +5428,7 @@ async fn until_state(world: &World, service: &mut Custodian, id: u64, state: &st
 
 const SHORTAGE: &str = "prepared: an attempt on a paused asset's rail";
 const NO_COMPLETION: &str = "reopened: a reopening of no live completion of the withdrawal";
+const NO_TWICE: &str = "paid_twice_reversed: a reversal of no paid-twice record of the withdrawal";
 const TWICE_FEE: &str = "paid_twice: a network_fee other than the attempt's prepared one";
 const FAILED_FEE: &str = "failed: a network_fee other than our attempts' among the spenders";
 const PAID_FEE: &str = "completed: a network_fee other than the attempt's prepared one";
@@ -5521,11 +5522,25 @@ async fn a_refused_reversal_still_credits_deposits() {
     let stands = standing(&reports, Step::Withdrawals);
     assert_eq!(stands, format!("withdrawal {id}: {TWICE_FEE}"));
     set(|f, _| f.fees.clear());
+    let mut block = String::new();
     tick_until(&mut service, "the paid twice", async || {
         let outcomes = listed_of(&world, id, "outcomes").await;
-        outcomes.iter().any(|o| o["paid_twice"] == true)
+        let twice = outcomes.iter().find(|o| o["paid_twice"] == true);
+        block = twice.map_or_else(String::new, |o| {
+            o["block"]["hash"].as_str().expect("a block").to_owned()
+        });
+        !block.is_empty()
     })
     .await;
+
+    set(|f, id| f.occurrences.push((WATCH, id)));
+    world.chain.replace(&block);
+    world.chain.mine(30);
+    let reports = ticks(&mut service, 3).await;
+    none_failed(&reports);
+    let stands = standing(&reports, Step::Removals);
+    let first = format!("withdrawal {id}: {NO_TWICE}");
+    assert_eq!(stands, first, "its reopening is not asked for after it");
 }
 
 #[tokio::test]
