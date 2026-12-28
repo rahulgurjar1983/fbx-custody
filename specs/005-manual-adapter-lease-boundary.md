@@ -102,8 +102,9 @@ back from `watch`, after checking that their id is the one it posted.
     `Restored` bytes to the record, as one `Prepared`, only through the same exchange client and
     for the same withdrawal and attempt number, the record the writer answered. From here
     these bytes, not the posted ones, are in memory.
-11. **Backed-up-preparation gate, then the node:** the same check the custody service makes before
-    a broadcast (`Gate::gated` on the `Prepared`, `pass.rs` `broadcast`, points 6 to 8), read every
+11. **Backed-up-preparation gate, then the node:** the gate the custody service asks before a
+    broadcast (`Gate::gated` on the `Prepared`), but not its `rail_state` read after it, which the
+    adapter does not make here yet (spec 6 slice 3b-5d): a pause during this wait is missed. Read every
     5 s while the lease holds; a new generation ends the session. Only the `Gated` bytes go to the
     node, under a fence checked just before and raced against the loss; then fenced `broadcast`
     and, once the node has them, `sent`. A refusal's reason from the node (free text, which could
