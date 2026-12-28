@@ -13,7 +13,8 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use common::{
-    Answerer, Authority, Pki, Proxy, REGTEST, Redirector, Rewriter, Server, owner_file, poll,
+    Answerer, Ask, Asked, Authority, Pki, Proxy, REGTEST, Redirector, Rewriter, Server, lender,
+    owner_file, poll,
 };
 use fbx_custody_service::pass::{
     End, Point, RECONCILE_BOUND, RECONCILE_EVERY, Reconciliation, Report, Step,
@@ -21,7 +22,9 @@ use fbx_custody_service::pass::{
 use fbx_custody_service::progress::{
     Backup, Check, PASS_BOUND, PROGRESS_BOUND, Progress, START_BOUND, Snapshot,
 };
-use fbx_custody_service::supervisor::{Ended, RENEW_EVERY, Reader, State, Supervisor, Why};
+use fbx_custody_service::supervisor::{
+    Ended, PAUSE_AFTER_NO_PROGRESS, RENEW_EVERY, Reader, SHORT_PAUSES, State, Supervisor, Why,
+};
 use fbx_custody_service::{
     AssetLimits, Clock, Epoch, Exchange, FIRST_CALL_BOUND, Gate, Generation, HELD_LINE_EVERY, Held,
     Holder, Journal, JournalRail, Lease, MarketLimits, NotHeld, Position, Renewal, SystemClock,
@@ -1066,7 +1069,13 @@ async fn epochs() -> (Pki, Server, Epochs) {
     let pki = Pki::new();
     let server = Server::start(&pki).await;
     journal_of(&pki, &server).await;
-    let rewriter = Rewriter::start(&pki, server.custody_port).await;
+    let on = epochs_of(&pki, server.custody_port, TestClock::default()).await;
+    (pki, server, on)
+}
+
+/// A lease of the exchange at `port` on `clock`, each answer waiting for the test.
+async fn epochs_of(pki: &Pki, port: u16, clock: TestClock) -> Epochs {
+    let rewriter = Rewriter::start(pki, port).await;
     let (came, coming) = tokio::sync::mpsc::unbounded_channel::<Answer>();
     rewriter.rewrite("/internal/v1/lease", move |answer| {
         let (back, sent_on) = std::sync::mpsc::channel();
@@ -1074,8 +1083,8 @@ async fn epochs() -> (Pki, Server, Epochs) {
             *answer = tokio::task::block_in_place(|| sent_on.recv()).unwrap_or_default();
         }
     });
-    let (holder, clock) = (Holder::random(), TestClock::default());
-    let on = Epochs {
+    let holder = Holder::random();
+    Epochs {
         client: pki.client_of(rewriter.port),
         rewriter,
         coming,
@@ -1083,8 +1092,7 @@ async fn epochs() -> (Pki, Server, Epochs) {
         clock: clock.clone(),
         lease: Lease::new(holder, clock),
         wrong: Vec::new(),
-    };
-    (pki, server, on)
+    }
 }
 
 impl Epochs {
@@ -1314,6 +1322,13 @@ fn pass(rail: &str, end: End, backup: Option<Verdict>) -> Vec<Report> {
 fn pass_from(started: Duration, backup: Option<Verdict>) -> Vec<Report> {
     let mut reports = pass(RAIL, End::Clean, backup);
     reports[0].started = started;
+    reports
+}
+
+/// A pass over [`RAIL`] from `started` that ended with `end`.
+fn pass_ended(started: Duration, end: End) -> Vec<Report> {
+    let mut reports = pass_from(started, None);
+    reports[0].end = end;
     reports
 }
 
@@ -1702,26 +1717,71 @@ async fn no_renewal_is_published_after_the_progress_deadline() {
     assert!(on.wrong.is_empty(), "{}", on.wrong.join("\n"));
 }
 
-/// How a supervisor ended, told within 10 s.
-async fn over<C: Clock>(reader: &mut Reader<C>) -> Ended {
+/// What `pick` finds in a state told from now on, `what`, which must be within 10 s.
+async fn told<C: Clock, T>(
+    reader: &mut Reader<C>,
+    what: &str,
+    pick: impl Fn(State) -> Option<T>,
+) -> T {
     let told = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if let State::Over(ended) = reader.changed().await {
-                return ended;
+            if let Some(found) = pick(reader.changed().await) {
+                return found;
             }
         }
-    });
-    told.await.expect("the supervisor is over within 10 s")
+    })
+    .await;
+    told.unwrap_or_else(|_late| panic!("not {what} within 10 s: {:?}", reader.state()))
 }
 
-/// Ends once `lease` is held to `deadline`, which must be within 10 s.
-async fn published<C: Clock>(lease: &Lease<C>, deadline: Duration) {
+/// How a run ended.
+async fn over<C: Clock>(reader: &mut Reader<C>) -> Ended {
+    let over = |state: State| match state {
+        State::Over(ended) => Some(ended),
+        _ => None,
+    };
+    told(reader, "over", over).await
+}
+
+/// How the supervisor ended for good.
+async fn stopped<C: Clock>(reader: &mut Reader<C>) -> Ended {
+    let stopped = |state: State| match state {
+        State::Stopped(ended) => Some(ended),
+        _ => None,
+    };
+    told(reader, "stopped", stopped).await
+}
+
+/// Since when the supervisor waits for the monitor, in seconds, and after how many ends.
+async fn idle<C: Clock>(reader: &mut Reader<C>) -> (u64, u64) {
+    let idle = |state: State| match state {
+        State::Idle { since, ended } => Some((since.as_secs(), ended)),
+        _ => None,
+    };
+    told(reader, "idle", idle).await
+}
+
+/// Ends once `seen`, which must be within 10 s.
+async fn soon(what: &str, seen: impl Fn() -> bool) {
     let there = tokio::time::timeout(Duration::from_secs(10), async {
-        while lease.holding().map(|held| held.deadline) != Some(deadline) {
+        while !seen() {
             tokio::task::yield_now().await;
         }
     });
-    there.await.expect("the deadline is published within 10 s");
+    let there = there.await;
+    there.unwrap_or_else(|_late| panic!("{what}: not within 10 s"));
+}
+
+/// Ends once a lender has seen `ask`.
+async fn recorded(asked: &Asked, ask: &Ask) {
+    let seen = || asked.lock().expect("the record").contains(ask);
+    soon(&format!("{ask:?}"), seen).await;
+}
+
+/// Ends once `lease` is held to `deadline`.
+async fn published<C: Clock>(lease: &Lease<C>, deadline: Duration) {
+    let there = || lease.holding().map(|held| held.deadline) == Some(deadline);
+    soon(&format!("held to {deadline:?}"), there).await;
 }
 
 /// Every deadline, in seconds, any part could have read of `lease` so far; 0 is not held.
@@ -1736,13 +1796,15 @@ fn renewed_to(last: u64) -> Vec<u64> {
     [0].into_iter().chain(held).chain([0]).collect()
 }
 
-/// A supervisor of `lease` for a monitor over [`RAIL`], and its reader.
+/// A supervisor of `lease` for a monitor over [`RAIL`] that has reported a pass, and its reader.
 fn supervised<C: Clock + Clone + 'static>(
     client: &Exchange,
     lease: &Lease<C>,
 ) -> (Supervisor<C>, Reader<C>) {
     let supervisor = Supervisor::start(client, lease, &[RAIL.to_owned()]).expect("a supervisor");
     let reader = supervisor.reader();
+    let first = pass_ended(lease.now(), End::NotHolding);
+    supervisor.progress().passes(&first);
     (supervisor, reader)
 }
 
@@ -1761,6 +1823,13 @@ impl Epochs {
     async fn granted(&mut self) {
         let (lease, deadline) = (self.lease.clone(), self.clock.now().saturating_add(LEASE));
         self.passed(published(&lease, deadline)).await;
+    }
+
+    /// Fails if the lease was asked for, by the time a call of the test's own is answered.
+    async fn nobody_asked(&mut self, case: &str) {
+        self.client.journal(LEASE).await.expect("the journal");
+        let asked = self.coming.try_recv().ok().map(|(answer, _back)| answer);
+        assert_eq!(asked, None, "{case}: the lease was asked for");
     }
 }
 
@@ -1931,7 +2000,7 @@ async fn a_dead_supervisor_ends_its_epoch() {
     let (answer, back) = on.answer().await;
     clock.dead.store(true, std::sync::atomic::Ordering::SeqCst);
     back.send(answer).expect("the answer goes on");
-    let ended = over(&mut reader).await;
+    let ended = stopped(&mut reader).await;
     assert_eq!((ended.why, ended.stood), (Why::Died, None), "g");
     let read = (clock.time.now(), deadlines(&lease));
     let guard = (RENEW_EVERY, vec![0, 30, 0]);
@@ -1949,10 +2018,9 @@ async fn a_supervisor_is_over_as_soon_as_its_epoch_is() {
     let (_pki, _server, mut on) = epochs().await;
     for case in ["ended by another part", "lapsed", "released"] {
         let (supervisor, mut reader, epoch) = on.epoch().await;
-        let mut why = Why::Lost(NotHeld::Over);
         if case == "released" {
             drop(supervisor);
-            why = Why::Released;
+            assert_eq!(stopped(&mut reader).await.why, Why::Released);
         } else {
             if case == "lapsed" {
                 on.clock.advance(LEASE);
@@ -1961,8 +2029,9 @@ async fn a_supervisor_is_over_as_soon_as_its_epoch_is() {
             }
             let state = reader.state();
             assert!(!matches!(state, State::Held(_)), "{case}: {state:?}");
+            let why = over(&mut reader).await.why;
+            assert_eq!(why, Why::Lost(NotHeld::Over), "{case}");
         }
-        assert_eq!(over(&mut reader).await.why, why, "{case}");
         assert_eq!(deadlines(&on.lease), [0, 30, 0], "{case}");
     }
 }
@@ -1977,6 +2046,8 @@ async fn a_standby_keeps_its_whole_start_bound() {
         let held = serde_json::json!({ "code": "held" });
         back.send(held).expect("the answer goes on");
         on.clock.advance(TICK);
+        let report = pass_ended(on.clock.now(), End::NotHolding);
+        supervisor.progress().passes(&report);
     }
     let _asked_again = on.answer().await;
     let (now, due) = (on.clock.now(), supervisor.progress().deadline());
@@ -1990,9 +2061,310 @@ async fn a_supervisor_leaves_an_epoch_it_did_not_take() {
     let (_pki, _server, mut on) = epochs().await;
     let other = on.first().await;
     let (_supervisor, mut reader) = supervised(&on.client, &on.lease);
-    let why = over(&mut reader).await.why;
+    let why = stopped(&mut reader).await.why;
     assert_eq!(why, Why::NotTaken(NotHeld::AlreadyHeld));
     assert!(on.lease.holds(&other), "the other part's epoch goes on");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_exchange_restart_ends_a_run_and_the_next_starts_by_itself() {
+    let pki = Pki::new();
+    let mut server = Server::start(&pki).await;
+    journal_of(&pki, &server).await;
+    let proxy = Proxy::start(server.custody_port).await;
+    let clock = TestClock::default();
+    let lease = Lease::new(Holder::random(), clock.clone());
+    let (supervisor, mut reader) = supervised(&pki.client_of(proxy.port), &lease);
+    published(&lease, LEASE).await;
+    server.stop().await;
+    clock.advance(RENEW_EVERY);
+    let lost = over(&mut reader).await;
+    clock.advance(SHORT_PAUSES[0]);
+    assert_eq!(idle(&mut reader).await, (15, 1), "it waits for the monitor");
+    clock.advance(TICK);
+    let report = || pass_ended(clock.now(), End::NotHolding);
+    supervisor.progress().passes(&report());
+    let away = over(&mut reader).await;
+    server.restart().await;
+    journal_of(&pki, &server).await;
+    proxy.aim(server.custody_port);
+    clock.advance(SHORT_PAUSES[1].saturating_add(TICK));
+    supervisor.progress().passes(&report());
+    published(&lease, Duration::from_secs(65)).await;
+    let failed = matches!(lost.why, Why::Lost(NotHeld::Failed(_)))
+        && matches!(away.why, Why::NotTaken(NotHeld::Failed(_)));
+    assert!(failed, "{lost:?}, then {away:?}");
+    let runs = reader.runs();
+    assert_eq!((runs.begun, runs.ended, runs.last), (3, 2, Some(away)));
+    assert_eq!(deadlines(&lease), [0, 30, 0, 65], "every deadline");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dead_monitor_gets_no_second_run() {
+    let (_pki, _server, mut on) = epochs().await;
+    let supervisor = Supervisor::start(&on.client, &on.lease, &[RAIL.to_owned()]);
+    let supervisor = supervisor.expect("a supervisor");
+    let (mut reader, monitor) = (supervisor.reader(), supervisor.progress());
+    let waits = |since, ended| State::Idle { since, ended };
+    on.nobody_asked("before a pass").await;
+    assert_eq!(reader.state(), waits(Duration::ZERO, 0), "nor a first");
+    monitor.passes(&pass_ended(on.clock.now(), End::NotHolding));
+    on.granted().await;
+    on.clock.advance(START_BOUND);
+    let why = over(&mut reader).await.why;
+    assert_eq!(why, Why::Lost(NotHeld::NoProgress));
+    on.clock.advance(PAUSE_AFTER_NO_PROGRESS);
+    assert_eq!(idle(&mut reader).await, (260, 1));
+    let since = on.clock.now();
+    for case in ["as the pause ends", "a minute on", "two minutes on"] {
+        let ahead = on.clock.now().saturating_add(Duration::from_nanos(1));
+        monitor.passes(&[]);
+        monitor.passes(&pass_ended(since, End::Clean));
+        monitor.passes(&pass_ended(ahead, End::Clean));
+        monitor.reconciled(&reconciliation_from(on.clock.now(), End::Clean));
+        on.nobody_asked(case).await;
+        on.clock.advance(Duration::from_mins(1));
+    }
+    assert_eq!(reader.state(), waits(since, 1), "it still waits");
+    monitor.passes(&pass_ended(on.clock.now(), End::NotHolding));
+    on.granted().await;
+    let read = [0, 30, 0, on.clock.now().as_secs() + 30];
+    assert_eq!(deadlines(&on.lease), read, "taken only then");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pause_fits_why_the_run_before_it_ended() {
+    let (_pki, _server, mut on) = epochs().await;
+    let (supervisor, mut reader) = supervised(&on.client, &on.lease);
+    let monitor = supervisor.progress();
+    for (ends, (stalled, whole, pause)) in (1..).zip([
+        (false, false, 5),
+        (false, false, 10),
+        (false, false, 20),
+        (false, false, 40),
+        (false, false, 60),
+        (true, false, 40),
+        (false, false, 60),
+        (false, true, 5),
+        (false, false, 10),
+        (true, true, 40),
+        (false, false, 5),
+    ]) {
+        on.granted().await;
+        let epoch = reader.handle().epoch().expect("an epoch");
+        if whole {
+            on.clock.advance(TICK);
+            monitor.passes(&pass_from(on.clock.now(), None));
+            monitor.reconciled(&reconciliation_from(on.clock.now(), End::Clean));
+        }
+        let why = if stalled {
+            let left = monitor.deadline().saturating_sub(on.clock.now());
+            on.clock.advance(left);
+            NotHeld::NoProgress
+        } else {
+            assert!(reader.handle().end(&epoch), "its own epoch");
+            NotHeld::Over
+        };
+        assert_eq!(over(&mut reader).await.why, Why::Lost(why));
+        let since = on.clock.now().as_secs() + pause;
+        on.clock.advance(Duration::from_secs(pause));
+        assert_eq!(idle(&mut reader).await, (since, ends), "after end {ends}");
+        on.clock.advance(TICK);
+        monitor.passes(&pass_ended(on.clock.now(), End::NotHolding));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sick_instance_does_not_take_the_lease_back_from_a_standby() {
+    let (pki, clock) = (Pki::new(), TestClock::default());
+    let (exchange, asked) = lender(&pki, clock.clone()).await;
+    let mut on = epochs_of(&pki, exchange.port, clock.clone()).await;
+    let elsewhere = pki.client_of(Answerer::start(&pki, "{}".to_owned()).await.port);
+    let sick = Lease::new(Holder(1), clock.clone());
+    let [one, two] = [sick.holder(), on.holder].map(|holder| holder.to_string());
+    let (its, mut reader) = supervised(&pki.client_of(exchange.port), &sick);
+    published(&sick, LEASE).await;
+    clock.advance(Duration::from_secs(4));
+    let (standby, _reader) = supervised(&on.client, &on.lease);
+    let began = TICK.saturating_add(Duration::from_nanos(1));
+    let (mut wanted, mut slow) = (vec![(Duration::ZERO, one.clone(), true)], None);
+    for second in 4..=291 {
+        if second == 251 {
+            let due = began.saturating_add(PROGRESS_BOUND);
+            clock.advance(due.saturating_sub(clock.now()));
+            let why = over(&mut reader).await.why;
+            assert_eq!(why, Why::Lost(NotHeld::NoProgress), "just after a renewal");
+        }
+        let now = Duration::from_secs(second);
+        clock.advance(now.saturating_sub(clock.now()));
+        for monitor in [its.progress(), standby.progress()] {
+            monitor.passes(&pass_ended(now, End::NotHolding));
+        }
+        if second == 10 {
+            let reconciled = reconciliation_from(began, End::Clean);
+            its.progress().passes(&pass_from(began, None));
+            its.progress().reconciled(&reconciled);
+        }
+        if (second % 10 == 0 && second <= 250) || second == 291 {
+            wanted.push((now, one.clone(), second != 291));
+            recorded(&asked, &wanted[wanted.len() - 1]).await;
+        }
+        if second >= 280 {
+            let _time_to_ask = elsewhere.journal(LEASE).await;
+        }
+        if second == 288 {
+            let (answer, back): Answer = slow.take().expect("the answer of 279 s");
+            back.send(answer).expect("the answer goes on");
+        }
+        if (second % 5 == 4 && second <= 279) || second == 288 {
+            let (answer, back) = on.answer().await;
+            wanted.push((now, two.clone(), second == 288));
+            if second == 279 {
+                slow = Some((answer, back));
+            } else {
+                back.send(answer).expect("the answer goes on");
+            }
+        }
+        if second == 288 {
+            let asked = asked.lock().expect("the record");
+            let first = asked.iter().find(|ask| ask.2 && ask.0.as_secs() > 250);
+            assert_eq!(first, wanted.last(), "who got the lease after the sick run");
+        }
+    }
+    let asked = asked.lock().expect("the record").clone();
+    assert_eq!(asked, wanted, "every request the exchange saw");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dead_monitor_loses_its_place_in_standby() {
+    let (pki, clock) = (Pki::new(), TestClock::default());
+    let (exchange, asked) = lender(&pki, clock.clone()).await;
+    let client = pki.client_of(exchange.port);
+    client.lease(Holder(1), LEASE).await.expect("the lease");
+    let (supervisor, mut reader) = supervised(&client, &Lease::new(Holder(2), clock.clone()));
+    let asks = |seconds, id, given| (Duration::from_secs(seconds), Holder(id).to_string(), given);
+    let mut wanted = vec![asks(0, 1, true)];
+    for (second, silent) in [(0, 20), (25, 32_400)] {
+        let report = pass_ended(clock.now(), End::NotHolding);
+        supervisor.progress().passes(&report);
+        wanted.push(asks(second, 2, false));
+        recorded(&asked, &wanted[wanted.len() - 1]).await;
+        clock.advance(TICK);
+        assert_eq!(idle(&mut reader).await, (second, 0), "it asks no more");
+        clock.advance(Duration::from_secs(silent));
+    }
+    client.lease(Holder(3), LEASE).await.expect("the lease");
+    wanted.push(asks(32_430, 3, true));
+    let asked = asked.lock().expect("the record").clone();
+    assert_eq!(asked, wanted, "every request: none by the silent one");
+    assert_eq!(reader.runs().begun, 1, "all in one run");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_standby_goes_back_to_the_first_pause() {
+    let (pki, clock) = (Pki::new(), TestClock::default());
+    let (exchange, asked) = lender(&pki, clock.clone()).await;
+    let (proxy, holder) = (Proxy::start(exchange.port).await, Holder(2));
+    let other = pki.client_of(exchange.port);
+    other.lease(Holder(1), LEASE).await.expect("the lease");
+    let lease = Lease::new(holder, clock.clone());
+    let (supervisor, mut reader) = supervised(&pki.client_of(proxy.port), &lease);
+    for (ends, (answers, pause)) in (1..).zip([(true, 5), (false, 10), (false, 20), (true, 5)]) {
+        let report = || pass_ended(clock.now(), End::NotHolding);
+        if answers {
+            other.lease(Holder(1), LEASE).await.expect("the lease");
+            proxy.aim(exchange.port);
+            supervisor.progress().passes(&report());
+            recorded(&asked, &(clock.now(), holder.to_string(), false)).await;
+            proxy.aim(1);
+            clock.advance(TICK);
+        }
+        supervisor.progress().passes(&report());
+        let why = over(&mut reader).await.why;
+        let failed = matches!(why, Why::NotTaken(NotHeld::Failed(_)));
+        assert!(failed, "the exchange is away: {why:?}");
+        let since = clock.now().as_secs() + pause;
+        clock.advance(Duration::from_secs(pause));
+        assert_eq!(idle(&mut reader).await, (since, ends), "after end {ends}");
+        clock.advance(TICK);
+    }
+}
+
+/// A clock that also counts the time `asleep`. Its waits, like a timer's, count only the time
+/// `awake`, so a suspension wakes nobody. The supervisor's reading number `last` from now, if
+/// not 0, is its last before one. Waits that are due end together; one counts once it rests.
+#[derive(Debug, Clone, Default)]
+struct Suspends {
+    awake: TestClock,
+    asleep: TestClock,
+    waits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    last: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Clock for Suspends {
+    fn now(&self) -> Duration {
+        let now = self.awake.now().saturating_add(self.asleep.now());
+        let order = std::sync::atomic::Ordering::SeqCst;
+        if std::thread::current().name() == Some("custody-lease")
+            && self.last.fetch_update(order, order, |n| n.checked_sub(1)) == Ok(1)
+        {
+            self.asleep.advance(START_BOUND);
+        }
+        now
+    }
+
+    fn until(&self, at: Duration) -> impl Future<Output = ()> + Send + use<> {
+        let left = at.saturating_sub(self.now());
+        let (clock, end) = (self.clone(), self.awake.now().saturating_add(left));
+        let (mut wakes, mut new) = (Box::pin(self.awake.until(end)), 1);
+        std::future::poll_fn(move |cx| {
+            let polled = wakes.as_mut().poll(cx);
+            if clock.awake.now() >= end {
+                return std::task::Poll::Ready(());
+            }
+            let order = std::sync::atomic::Ordering::SeqCst;
+            clock.waits.fetch_add(std::mem::take(&mut new), order);
+            polled
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_suspension_ends_the_epoch_within_a_tick_of_the_return() {
+    let (_pki, _server, mut on) = epochs().await;
+    let order = std::sync::atomic::Ordering::SeqCst;
+    for (case, also) in [
+        ("while it waits", "None"),
+        ("between two readings", "Some(Over)"),
+        ("as a renewal fails", "Some(Failed(Decode("),
+    ] {
+        let clock = Suspends::default();
+        let lease = Lease::new(on.holder, clock.clone());
+        let (_supervisor, mut reader) = supervised(&on.client, &lease);
+        let (answer, back) = on.answer().await;
+        if case == "between two readings" {
+            clock.last.store(2, order);
+        }
+        back.send(answer).expect("the answer goes on");
+        if case == "while it waits" {
+            let waits = || clock.waits.load(order) == 2;
+            soon("the renewals and the deadline wait", waits).await;
+            clock.asleep.advance(START_BOUND);
+            assert_eq!(reader.state(), State::Ending, "a reader knows at once");
+            clock.awake.advance(TICK);
+        } else if case == "as a renewal fails" {
+            published(&lease, LEASE).await;
+            clock.awake.advance(RENEW_EVERY);
+            let (_, back) = on.answer().await;
+            clock.last.store(1, order);
+            back.send(serde_json::json!({})).expect("the answer");
+        }
+        let ended = over(&mut reader).await;
+        assert_eq!(ended.why, Why::Lost(NotHeld::NoProgress), "{case}");
+        let told = format!("{:?}", ended.also);
+        assert!(told.starts_with(also), "{case}: also {told}");
+        assert_eq!(deadlines(&lease), [0, 30, 0], "{case}: never renewed");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

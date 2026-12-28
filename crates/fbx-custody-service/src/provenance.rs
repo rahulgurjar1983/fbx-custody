@@ -15,8 +15,8 @@ use crate::{
 /// The next link given out.
 static NEXT_LINK: AtomicU64 = AtomicU64::new(0);
 
-/// One exchange client as [`Exchange::connect`] made it: its clones share it, and no other client
-/// has it.
+/// One exchange client as [`Exchange::connect`] or [`Exchange::apart`] made it: its clones share
+/// it, and no other client has it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Link(u64);
 
@@ -184,8 +184,9 @@ fn rows(
 /// The mutual-TLS client of the exchange's custody listener (spec 1o section 3). It trusts only
 /// the settings' roots for that URL and sends the one client certificate.
 ///
-/// Each [`Exchange::connect`] makes one client, and its clones are the same client: an attempt its
-/// `watch` or `withdrawals` decodes restores through it alone ([`JournaledAttempt::restored`]).
+/// Each [`Exchange::connect`] makes one client, and so does the crate's own `apart`. Its clones are
+/// the same client: an attempt its `watch` or `withdrawals` decodes restores through it alone
+/// ([`JournaledAttempt::restored`]).
 #[derive(Debug, Clone)]
 pub struct Exchange {
     http: reqwest::Client,
