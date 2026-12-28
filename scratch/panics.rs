@@ -44,12 +44,14 @@ impl Clock for Panics {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_panic_with_a_blocked_error_output_still_ends_the_epoch() {
     let (prints, printed) = std::sync::mpsc::channel();
+    let (_unblock, blocked) = std::sync::mpsc::channel::<()>();
+    let blocked = std::sync::Mutex::new(blocked);
     let print = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic| {
         let name = std::thread::current().name().map(str::to_owned);
         let _ended = prints.send(name);
-        while on_its_thread() {
-            std::thread::park();
+        if on_its_thread() {
+            let _ended = blocked.lock().map(|blocked| blocked.recv());
         }
         print(panic);
     }));
