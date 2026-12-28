@@ -24,9 +24,7 @@ const RECONCILE_GAP: Duration = RECONCILE_EVERY
     .saturating_add(PASS_BOUND);
 
 /// From the start of a skipped reconciliation to the next one's end, and a tick to spare.
-const AFTER_A_SKIP: Duration = RECONCILE_GAP
-    .saturating_add(RECONCILE_BOUND)
-    .saturating_add(TICK);
+const AFTER_A_SKIP: Duration = RECONCILE_GAP.saturating_add(RECONCILE_BOUND);
 
 /// How long the first complete round may take, one skipped reconciliation included: another
 /// holder's lease, a tick to the next try, an answer as late as a lease, then a tick and a pass.
@@ -149,7 +147,7 @@ impl<C: Clock> Progress<C> {
     /// [`NotHeld::AlreadyHeld`]: the lease is still held. The run before stays as it is.
     pub fn begin(&self) -> Result<(), NotHeld> {
         self.lease.read(|state, now| {
-            if state.live(now).is_some() {
+            if state.live(now).is_some() && self.expected.is_empty() {
                 return Err(NotHeld::AlreadyHeld);
             }
             *self.round() = Round {
@@ -175,7 +173,7 @@ impl<C: Clock> Progress<C> {
                 Some(Verdict::Inside) | None => Backup::Unknown,
             };
             self.note(&check, report.started, &report.end, complete, |round| {
-                if complete {
+                if !rail.is_empty() {
                     round.refused.retain(|(refused, _), _| refused != rail);
                 }
                 for (step, why) in &report.standing {
@@ -245,7 +243,7 @@ impl<C: Clock> Progress<C> {
     ) {
         let mut round = self.round();
         let now = self.lease.now();
-        let old = round.began.is_some_and(|began| started <= began);
+        let old = round.began.is_some_and(|began| started < began);
         if now >= round.deadline || old || !self.expected.contains(check) {
             return;
         }
@@ -256,7 +254,7 @@ impl<C: Clock> Progress<C> {
             return;
         }
         round.ended.remove(check);
-        round.done.insert(check.clone(), started.min(now));
+        round.done.insert(check.clone(), started);
         if round.done.len() == self.expected.len() {
             let done = std::mem::take(&mut round.done);
             let oldest = done.into_values().min().unwrap_or(now);
@@ -272,10 +270,7 @@ impl<C: Clock> Progress<C> {
 /// too: a stopped monitor would record no reorg either, which needs no backup.
 const fn complete(end: &End, backup: Option<&Verdict>) -> bool {
     match end {
-        End::Clean => matches!(
-            backup,
-            None | Some(Verdict::Inside | Verdict::Outside | Verdict::NoVerifiedRun)
-        ),
+        End::Clean => matches!(backup, None | Some(Verdict::Inside | Verdict::Outside)),
         End::NotHolding
         | End::LeaseLost
         | End::NewGeneration

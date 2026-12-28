@@ -955,7 +955,7 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
         };
         Report {
             rail: self.rail.id.clone(),
-            started: self.started,
+            started: self.started.max(self.lease.now()),
             end,
             pages: self.pages,
             pending: self.pending,
@@ -1330,7 +1330,6 @@ impl<C: Clock, B: CustodyWrite + Sync, P: NewAttempt<C, B>> Run<'_, C, B, P> {
                 "refused",
                 format!("{step:?}: {error}; refused the same way as the pass before"),
             );
-            self.standing.insert(step, reason.clone());
         }
         self.refusals.insert(key, reason);
         self.refused.insert(step);
